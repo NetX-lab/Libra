@@ -89,7 +89,7 @@ def _describe_rank_zero_failure(rank, store, result_dir):
 def test_rank_zero_exception_reaches_every_rank(tmp_path):
     mp.start_processes(
         _describe_rank_zero_failure, args=(tmp_path / "store", tmp_path),
-        nprocs=2, start_method="fork",
+        nprocs=2, start_method="spawn",
     )
     assert [(tmp_path / str(rank)).read_text() for rank in range(2)] == [
         "OSError: heldout output unavailable", "OSError: heldout output unavailable",
