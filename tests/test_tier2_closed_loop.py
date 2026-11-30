@@ -666,3 +666,40 @@ def test_benchmark_ehp_dry_run_and_elastic_lifecycle(tmp_path: Path) -> None:
     assert p3["runs"]["ehp_borrow_1gpu"]["ipc_acks"] == 2
     assert p3["runs"]["ehp_borrow_3gpus"]["ipc_acks"] == 6
 
+
+def test_colab_quickstart_notebook_cells_compile_and_are_py310_safe() -> None:
+    """Validate every code cell in colab_quickstart.ipynb compiles on Python 3.10/3.11."""
+    import ast
+
+    nb_path = REPO_ROOT / "repro" / "tier2_four_gpu_closed_loop" / "colab_quickstart.ipynb"
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in notebook["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) == 4
+
+    for idx, cell in enumerate(code_cells):
+        raw_lines = cell.get("source", [])
+        py_lines: list[str] = []
+        in_shell_cont = False
+        for line in raw_lines:
+            stripped = line.lstrip()
+            if in_shell_cont or stripped.startswith(("!", "%")):
+                indent = line[: len(line) - len(stripped)]
+                newline = "\n" if line.endswith("\n") else ""
+                if not in_shell_cont:
+                    py_lines.append(f"{indent}pass{newline}")
+                elif newline:
+                    py_lines.append(newline)
+                in_shell_cont = line.rstrip("\n").endswith("\\")
+            else:
+                py_lines.append(line)
+        source = "".join(py_lines)
+        tree = compile(source, f"colab_cell_{idx}", "exec", flags=ast.PyCF_ONLY_AST)
+        # Disallow PEP 701 nested identical quotes in f-strings (fails on Colab Python 3.10/3.11).
+        for line_no, line in enumerate(py_lines, start=1):
+            if 'f"' in line and '["' in line and line.index('f"') < line.index('["'):
+                raise AssertionError(
+                    f"Cell {idx} line {line_no} uses PEP 701 nested double quotes in f-string: {line!r}"
+                )
+        compile(tree, f"colab_cell_{idx}", "exec")
+
+
