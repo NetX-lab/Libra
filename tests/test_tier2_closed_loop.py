@@ -563,3 +563,106 @@ def test_8gpu_three_tier_routing_with_seeded_tree(
     assert tp_routes_by_policy["cmlfq_cost"]["medium"] == [1, 2]
     assert tp_routes_by_policy["cmlfq_cost"]["long_unambig"] == [1, 4, 4]
     assert tp_routes_by_policy["cmlfq_cost"]["long_cascading"] == [1, 4, 4]
+
+
+def test_benchmark_grp_dry_run_and_preflight_selection(tmp_path: Path) -> None:
+    """GRP benchmark Phase 1 + Phase 2 dry-run selects 1 train + TP=[4,2,1] on 8 GPUs."""
+    from types import SimpleNamespace
+
+    from repro.tier2_four_gpu_closed_loop import benchmark_grp, launch_4gpu
+
+    args = SimpleNamespace(
+        model=benchmark_grp.DEFAULT_MODEL,
+        dataset=str(launch_4gpu.DEFAULT_DATASET),
+        output_dir=str(tmp_path / "grp_dry"),
+        steps=None,
+        batch_size=None,
+        n_samples=2,
+        sync_interval=None,
+        seed=42,
+        base_port=18920,
+        gpu_memory_utilization=None,
+        max_model_len=None,
+        max_new_tokens=None,
+        timeout_s=60.0,
+        python_bin=sys.executable,
+        plans=None,
+        force=False,
+        plan_only=False,
+        dry_run=True,
+    )
+    summary = benchmark_grp.run_benchmark(args)
+    assert (tmp_path / "grp_dry" / "grp_summary.json").exists()
+
+    phase1 = summary["phase1_preflight_planning"]
+    assert phase1["preflight_applied"] is True
+    assert phase1["best_plan"]["train"]["n_gpus"] == 1
+    assert phase1["best_plan"]["rollout"]["tp_list"] == [4, 2, 1]
+
+    evals = phase1["plan_evaluations"]
+    assert (
+        evals["grp_optimal_1train_7rollout_hetero"]["predicted_t_global_s"]
+        < evals["fixed_2train_6rollout_tp2"]["predicted_t_global_s"]
+        < evals["fixed_4train_4rollout_tp1"]["predicted_t_global_s"]
+    )
+
+    plans = summary["phase2_materialized_plans"]
+    assert set(plans) == {
+        "fixed_4train_4rollout_tp1",
+        "fixed_2train_6rollout_tp2",
+        "grp_optimal_1train_7rollout_hetero",
+    }
+    assert plans["fixed_4train_4rollout_tp1"]["rollout_tp_list"] == [1, 1, 1, 1]
+    assert plans["fixed_4train_4rollout_tp1"]["prefix_affinity"] is True
+    assert plans["fixed_2train_6rollout_tp2"]["rollout_tp_list"] == [2, 2, 2]
+    assert plans["fixed_2train_6rollout_tp2"]["prefix_affinity"] is True
+    assert plans["grp_optimal_1train_7rollout_hetero"]["rollout_tp_list"] == [1, 2, 4]
+    assert plans["grp_optimal_1train_7rollout_hetero"]["prefix_affinity"] is False
+    assert all(p["config_validated"] for p in plans.values())
+
+
+def test_benchmark_ehp_dry_run_and_elastic_lifecycle(tmp_path: Path) -> None:
+    """EHP benchmark Phase 1 + Phase 2 + CPU Phase 3 dry-run checks lifecycle & gradient parity."""
+    from types import SimpleNamespace
+
+    from repro.tier2_four_gpu_closed_loop import benchmark_ehp
+
+    args = SimpleNamespace(
+        model=benchmark_ehp.DEFAULT_MODEL,
+        dataset=str(benchmark_ehp.DEFAULT_DATASET),
+        output_dir=str(tmp_path / "ehp_dry"),
+        steps=2,
+        warmup_steps=0,
+        groups_per_batch=4,
+        group_size=4,
+        seq_len=64,
+        micro_batch_size=2,
+        lr=1e-4,
+        seed=42,
+        dry_run=True,
+    )
+    summary = benchmark_ehp.run_benchmark(args)
+    assert (tmp_path / "ehp_dry" / "ehp_summary.json").exists()
+
+    p1 = summary["phase1_cost_model"]
+    assert p1["passed"] is True
+    assert p1["lending_capacity_checks"]["borrow_3_from_tp1_tp2_reserve_4"] == 3
+    assert p1["lending_capacity_checks"]["borrow_blocked_exceeds_reserve"] == 0
+    assert (
+        p1["bounded_update_time_estimates"]["borrow_3_gpus"]["bounded_update_time_s"]
+        < p1["bounded_update_time_estimates"]["borrow_0_gpus"]["bounded_update_time_s"]
+    )
+
+    p2 = summary["phase2_lifecycle_and_ipc"]
+    assert p2["passed"] is True
+    assert p2["zero_sync_guard_passed"] is True
+    assert p2["ipc_received_count"] == 3
+    assert abs(p2["reduced_mean_verified"] - 2.5) < 1e-5
+
+    p3 = summary["phase3_elastic_training"]
+    assert p3["mode"] == "dry_run_cpu"
+    for mode_name in ("static_core_1gpu", "ehp_borrow_1gpu", "ehp_borrow_3gpus"):
+        assert p3["runs"][mode_name]["grad_norm_diff_vs_static"] < 1e-5
+    assert p3["runs"]["ehp_borrow_1gpu"]["ipc_acks"] == 2
+    assert p3["runs"]["ehp_borrow_3gpus"]["ipc_acks"] == 6
+
