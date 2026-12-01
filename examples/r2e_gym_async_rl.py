@@ -39,7 +39,10 @@ def _normalize_modified_files(value):
     return parsed if isinstance(parsed, list) else [str(parsed)]
 
 
-def main(*, config=None, data_path=None, trainer_factory=AsyncRLTrainer, workflow_env=None):
+def main(
+    *, config=None, data_path=None, trainer_factory=AsyncRLTrainer, workflow_env=None,
+    keep_preprocessed_in_memory=False,
+):
     from datasets import load_dataset
 
     if config is None:
@@ -140,7 +143,11 @@ def main(*, config=None, data_path=None, trainer_factory=AsyncRLTrainer, workflo
             result["test_command"] = test_command
         return result
 
-    dataset = dataset.map(preprocess)
+    dataset = dataset.map(
+        preprocess,
+        keep_in_memory=keep_preprocessed_in_memory,
+        load_from_cache_file=not keep_preprocessed_in_memory,
+    )
     if is_main_process:
         repo_counts = Counter(dataset["repo_name"])
         print(f"Loaded R2E-Gym rows: {len(dataset)}")

@@ -180,8 +180,10 @@ def main(argv=None):
     from examples.r2e_gym_async_rl import main as train
 
     try:
-        train(config=config, data_path=str(args.tasks), trainer_factory=HeldoutTrainer,
-              workflow_env={})
+        train(
+            config=config, data_path=str(args.tasks), trainer_factory=HeldoutTrainer,
+            workflow_env={}, keep_preprocessed_in_memory=True,
+        )
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
