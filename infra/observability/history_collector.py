@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -616,7 +617,24 @@ class HistoryDataCollector:
         if self._file_handle is None:
             return
         line = json.dumps(record.to_dict(), ensure_ascii=False)
-        self._file_handle.write(line + "\n")
+        try:
+            self._file_handle.write(line + "\n")
+        except OSError as exc:
+            self._handle_history_io_error(exc)
+
+    def _handle_history_io_error(self, exc: OSError):
+        if exc.errno != errno.E2BIG:
+            raise exc
+        history, self._file_handle = self._file_handle, None
+        print(
+            f"[HistoryCollector] Stopped writing detailed history at record {self._record_count}: "
+            f"{self._jsonl_path}: {exc}. The file may be incomplete.",
+            flush=True,
+        )
+        try:
+            history.close()
+        except OSError:
+            pass
 
     def _write_length_profile_records(
         self,
@@ -660,7 +678,10 @@ class HistoryDataCollector:
     def _flush(self):
         """Flush."""
         if self._file_handle is not None:
-            self._file_handle.flush()
+            try:
+                self._file_handle.flush()
+            except OSError as exc:
+                self._handle_history_io_error(exc)
         if self._length_profile_handle is not None:
             self._length_profile_handle.flush()
 
