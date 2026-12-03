@@ -59,6 +59,14 @@ class JoinCancelledError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class GradientTensorTransfer:
+    """A tensor layout and a device transfer that starts at the Core merge."""
+
+    layout: tuple[tuple[tuple[int, ...], torch.dtype], ...]
+    receive: Callable[[], Iterable[torch.Tensor]]
+
+
+@dataclass(frozen=True)
 class GradientPayload:
     """Flattened gradient payload routed across the inter-replica domain."""
 
@@ -74,6 +82,8 @@ class GradientPayload:
     sample_count: int = 1
     global_sample_count: int = 0
     stats: dict[str, float] = field(default_factory=dict)
+    transfer: GradientTensorTransfer | None = None
+    normalized_by_global_batch: bool = False
 
     @staticmethod
     def zeros_like(
@@ -520,6 +530,7 @@ class InterReplicaGradientDomain:
         state_version: int = -1,
         in_place: bool = False,
         accepted_hybrid_stats: list[dict[str, float]] | None = None,
+        defer_core_exchange: bool = False,
     ) -> dict[str, tuple[torch.Tensor, ...]]:
         """Reduce local sample means into the fixed global batch gradient.
 
@@ -594,15 +605,24 @@ class InterReplicaGradientDomain:
             if key in seen or (payload.step >= 0 and key in self._consumed_payloads):
                 raise ValueError("duplicate hybrid gradient payload")
             seen.add(key)
-            if len(payload.tensors) != len(effective[target]):
-                raise ValueError("hybrid payload tensor count mismatch")
-            if any(a.shape != b.shape for a, b in zip(effective[target], payload.tensors)):
-                raise ValueError("hybrid payload tensor shape mismatch")
+            transfer = payload.transfer
+            if transfer is not None:
+                if not in_place:
+                    raise ValueError("streamed gradients require in-place reduction")
+                if transfer.layout != tuple((tuple(t.shape), t.dtype) for t in effective[target]):
+                    raise ValueError("hybrid payload tensor shape or dtype mismatch")
+            else:
+                if len(payload.tensors) != len(effective[target]):
+                    raise ValueError("hybrid payload tensor count mismatch")
+                if any(a.shape != b.shape for a, b in zip(effective[target], payload.tensors)):
+                    raise ValueError("hybrid payload tensor shape mismatch")
             if weighted and payload.global_sample_count != global_sample_count:
                 raise ValueError("hybrid global batch size mismatch")
             if payload.sample_count < 0:
                 raise ValueError("negative hybrid sample count")
-            scale = payload.sample_count / global_sample_count if weighted else 1.0
+            scale = 1.0
+            if weighted and not payload.normalized_by_global_batch:
+                scale = payload.sample_count / global_sample_count
             accepted.append((target, payload, scale))
         # Validate the complete payload set before mutating an owned buffer or
         # marking a payload consumed, including failures in a later payload.
@@ -617,15 +637,23 @@ class InterReplicaGradientDomain:
                         for tensor in tensors:
                             tensor.mul_(scales[rid])
                 for target, payload, scale in accepted:
-                    for base, extra in zip(effective[target], payload.tensors):
+                    transfer = payload.transfer
+                    incoming = transfer.receive() if transfer is not None else payload.tensors
+                    for base, extra in zip(effective[target], incoming, strict=True):
+                        if transfer is not None and (base.shape != extra.shape or base.dtype != extra.dtype):
+                            raise ValueError("received hybrid tensor shape or dtype mismatch")
+                        if payload.normalized_by_global_batch:
+                            base.add_(extra.to(device=base.device, dtype=base.dtype))
+                            continue
                         width = max(DEFAULT_CHUNK_BYTES // max(base.element_size(), 1), 1)
                         destination, source = base.view(-1), extra.view(-1)
                         for start in range(0, base.numel(), width):
                             stop = start + width
                             # Preserve multiply-then-add rounding; add_(alpha=)
                             # can fuse them and change the numerical update.
-                            contribution = source[start:stop].to(
-                                device=base.device, dtype=base.dtype, copy=True)
+                            contribution = source[start:stop]
+                            if transfer is None:
+                                contribution = contribution.to(device=base.device, dtype=base.dtype, copy=True)
                             contribution.mul_(scale)
                             destination[start:stop].add_(contribution)
                             del contribution
@@ -636,10 +664,11 @@ class InterReplicaGradientDomain:
                 effective = {rid: tuple(t * scales[rid] for t in tensors)
                              for rid, tensors in effective.items()}
             for target, payload, scale in accepted:
-                effective[target] = tuple(
-                    base + extra.to(device=base.device, dtype=base.dtype) * scale
-                    for base, extra in zip(effective[target], payload.tensors)
-                )
+                merged = []
+                for base, extra in zip(effective[target], payload.tensors):
+                    incoming = extra.to(device=base.device, dtype=base.dtype)
+                    merged.append(base + (incoming if payload.normalized_by_global_batch else incoming * scale))
+                effective[target] = tuple(merged)
         with self._lock:
             self._consumed_payloads.update(k for k in seen if k[2] >= 0)
             if step >= 0:
@@ -654,19 +683,9 @@ class InterReplicaGradientDomain:
         # compute the same reduction explicitly across the in-memory core map.
         if distributed and self.process_group is not None:
             if in_place:
-                with torch.no_grad():
+                if not defer_core_exchange:
                     for tensors in effective.values():
-                        for tensor in tensors:
-                            width = max(DEFAULT_CHUNK_BYTES // max(tensor.element_size(), 1), 1)
-                            flat = tensor.view(-1)
-                            for start in range(0, flat.numel(), width):
-                                chunk = flat[start:start + width]
-                                reduced = self.transport.exchange(
-                                    chunk, group=self.process_group,
-                                    average=self.average_core_replicas and not weighted,
-                                )
-                                chunk.copy_(reduced)
-                                del reduced
+                        self.exchange_core_buffers(tensors, weighted=weighted)
                 return effective
             return {
                 rid: tuple(
@@ -697,6 +716,19 @@ class InterReplicaGradientDomain:
             rid: tuple(t.clone() for t in reduced)
             for rid in provided_core_ids
         }
+
+    @torch.no_grad()
+    def exchange_core_buffers(self, tensors, *, weighted):
+        if self.process_group is None:
+            return
+        for tensor in tensors:
+            width = max(DEFAULT_CHUNK_BYTES // max(tensor.element_size(), 1), 1)
+            for chunk in tensor.view(-1).split(width):
+                reduced = self.transport.exchange(
+                    chunk, group=self.process_group,
+                    average=self.average_core_replicas and not weighted,
+                )
+                chunk.copy_(reduced)
 
     def _validate_core(self, core_id: str):
         if core_id not in self.core_replica_ids:

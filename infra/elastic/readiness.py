@@ -23,7 +23,7 @@ def snapshot_contract(snapshot_path, *, state_version=None, target_core_id=None)
         raise ValueError('Hybrid target core is missing from its state manifest')
     return {'snapshot_path': str(snapshot_path), 'snapshot_id': str(manifest['snapshot_id']),
             'optimizer_revision': revision, 'target_core_id': target_core_id,
-            'lanes': manifest['lanes']}
+            'lanes': manifest['lanes'], 'state_kind': manifest.get('state_kind', 'full')}
 
 
 def read_ready_receipts(task_dir, worker_id, world_size, contract):
@@ -47,6 +47,8 @@ def read_ready_receipts(task_dir, worker_id, world_size, contract):
                 return None
             expected_identity = contract.get('snapshot_id')
             if expected_identity is not None and receipt['snapshot_id'] != expected_identity:
+                return None
+            if receipt.get('state_kind', 'full') != contract.get('state_kind', 'full'):
                 return None
             if int(receipt.get('optimizer_revision', -1)) != revision or int(receipt.get('state_version', -1)) != revision:
                 return None
