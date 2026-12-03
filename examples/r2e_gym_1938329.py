@@ -1,4 +1,4 @@
-"""Train the 100-update elastic R2E example with a fixed heldout cohort."""
+"""Train the elastic R2E example with a fixed heldout cohort."""
 
 from __future__ import annotations
 
@@ -117,7 +117,8 @@ class HeldoutTrainer(AsyncRLTrainer):
         # Evaluation waits with a CPU collective whose deadline exceeds the eval deadline.
         self.control = dist.new_group(backend="gloo", timeout=timedelta(hours=2)) if dist.is_initialized() else None
         self._sync_weights_nccl(0)
-        self._evaluate(workflow, 0)
+        if self._evaluation_interval():
+            self._evaluate(workflow, 0)
 
     def _needs_publication(self, revision):
         if self.train_engine.optimizer_revision != revision:
@@ -134,9 +135,17 @@ class HeldoutTrainer(AsyncRLTrainer):
             return True
         return False
 
+    def _evaluation_interval(self):
+        planner = getattr(self.config, "global_resource_planner", None)
+        return self.config.eval_interval if getattr(planner, "tp4_waterlevel_enabled", False) else 20
+
+    def _evaluation_due(self, step):
+        interval = self._evaluation_interval()
+        return interval > 0 and (step + 1) % interval == 0
+
     def _run_periodic_evaluation(self, workflow, dataset, step):
         revision = step + 1
-        if revision % 20 == 0:
+        if self._evaluation_due(step):
             if self._rank_zero(lambda: self._needs_publication(revision)):
                 publish_with_consensus(self, revision)
                 if self.train_engine.get_version() != revision:
@@ -173,11 +182,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
-    if (config.total_steps != 100 or config.seed != 42 or config.sync_interval != 1
+    valid_steps = config.total_steps > 0 if config.global_resource_planner.tp4_waterlevel_enabled else config.total_steps == 100
+    if (not valid_steps or config.seed != 42 or config.sync_interval != 1
             or config.grpo_objective != "decoupled" or config.weight_sync_mode != "nccl"
             or not config.require_rollout_weight_sync):
-        parser.error("Expected the 100-step R2E configuration with seed 42 and NCCL publication after every update")
-    from examples.r2e_gym_async_rl import main as train
+        parser.error("Expected the formal R2E preset with seed 42 and NCCL publication after every update")
+    from RL_Framework.examples.r2e_gym_async_rl import main as train
 
     try:
         train(
