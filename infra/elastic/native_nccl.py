@@ -193,3 +193,55 @@ def dispatch_install(executor, replica, *, snapshot=None, handle=None):
     if target:
         receipts = dispatch_core_command(executor, "send_native_weights", target=target)
         _check_sent_lanes(target, receipts)
+
+
+def in_step_sender(trainer, loan):
+    from .in_step_lending import _collect
+    from .in_step_training import _broadcast
+
+    # Some replicas can finish draining and installing before the others.
+    # The coordinator polls request files on CPU; only the Core training
+    # threads enter the collective and send a ready replica's model lanes.
+    sent = set()
+
+    def pending(*, wait):
+        joins = loan.starter.result() if wait or loan.starter.done() else loan.joins
+        targets = {}
+        for replica, handle in joins.items():
+            if replica in sent:
+                continue
+            target = _pending_target(trainer.runtime_elastic_executor, replica, handle=handle, wait=wait)
+            if target is not None:
+                targets[replica] = target
+            elif handle.done():
+                handle.result()
+                raise RuntimeError(f"Hybrid {replica} finished joining without its native weight send")
+        return targets
+
+    def at_boundary(*, wait):
+        targets, complete, error = {}, False, None
+        if trainer.is_main_process:
+            try:
+                targets = pending(wait=wait)
+                complete = loan.starter.done() and set(loan.starter.result()) <= sent.union(targets)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        targets, complete, error = _broadcast(trainer, (targets, complete, error))
+        if error:
+            raise RuntimeError(error)
+        for replica, target in targets.items():
+            try:
+                receipt = send_lane(trainer.train_engine, target)
+            except Exception as exc:
+                receipt = {"error": f"{type(exc).__name__}: {exc}"}
+            receipts = _collect(receipt)
+            errors = [r["error"] for r in receipts if "error" in r]
+            if errors:
+                raise RuntimeError(f"Core native weight send failed: {errors}")
+            _check_sent_lanes(target, receipts)
+            sent.add(replica)
+        if complete:
+            trainer.train_engine._in_step_native_send = None
+
+    at_boundary.ready = lambda: bool(pending(wait=False))
+    return at_boundary

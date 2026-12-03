@@ -488,6 +488,27 @@ def test_runtime_executor_does_not_rejoin_hybrids_after_target_is_reached():
     pool.close()
 
 
+def test_retain_two_tp4_hybrids_reports_twelve_training_gpus():
+    cfg = _config()
+    cfg.train_gpus, cfg.train_tp_size, cfg.train_dp_size = 4, 4, 1
+    cfg.rollout_gpus, cfg.n_total_gpus = 12, 16
+    core = SimpleNamespace(role="core_training")
+    replicas = {
+        name: [SimpleNamespace(role="hybrid_training") for _ in range(4)]
+        for name in ("hybrid0", "hybrid1")
+    }
+    pool = SimpleNamespace(snapshot=lambda: {"dp0": core}, replica_snapshot=lambda: replicas)
+    executor = RuntimeElasticExecutor(config=cfg, planner=GlobalResourcePlanner.from_config(cfg))
+    executor.elastic_pool = pool
+
+    actions = executor._reconfigure_training_pool(4, None, SimpleNamespace(), in_step_replicas=2)
+
+    assert actions == [
+        "training_gpus_unchanged:12:active_hybrid_replicas=2",
+        "training_gpus_unchanged:12:active_hybrids=2",
+    ]
+
+
 def test_runtime_executor_auto_creates_pool_and_attaches_train_engine():
     if ElasticHybridPool is None:
         pytest.skip("torch is not installed in this local environment")

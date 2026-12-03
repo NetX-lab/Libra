@@ -184,7 +184,7 @@ def generate_rollout_configs(
 
 # ---------------------------------------------------------------------------
 
-def fits_rollout_hosts(tp_list: list[int] | tuple[int, ...], slots: list[int]) -> bool:
+def fits_rollout_hosts(tp_list, slots):
     """Use the same largest-first placement order as the process launcher."""
     available = list(slots)
     for tp in sorted(tp_list, reverse=True):
@@ -544,14 +544,13 @@ class TwoLevelNestedOptimizer:
         training_sequence_lengths: list[int] | None = None,
         rollout_calls_per_trace: float = 1.0,
         allocation_host_gpus: list[int] | None = None,
+        rollout_host_slots: list[int] | None = None,
     ) -> OptimizationResult:
         start_time = time.perf_counter()
         requests = representative_global_batch(requests, B_global)
         lengths = training_sequence_lengths or [request.training_length or request.total_length
                                                 for request in requests] or [1024]
         result = OptimizationResult()
-        if allocation_host_gpus is not None and sum(allocation_host_gpus) != n_total_gpus:
-            return result
         granularity = max(1, int(allocation_granularity_gpus))
         train_budgets = range(
             max(1, int(min_train_gpus)),
@@ -564,19 +563,20 @@ class TwoLevelNestedOptimizer:
         for n_train in train_budgets:
             if n_train % granularity:
                 continue
-            slots = None
-            if allocation_host_gpus is not None:
-                # Multi-node torchrun uses the same number of Core ranks on each host.
+            slots = rollout_host_slots
+            if allocation_host_gpus:
                 per_node = allocation_host_gpus[0]
                 if n_train > per_node and n_train % per_node:
                     continue
-                remaining_core = n_train
+                used = n_train
                 slots = []
                 for capacity in allocation_host_gpus:
-                    core = min(remaining_core, capacity)
-                    remaining_core -= core
+                    core = min(used, capacity)
+                    used -= core
                     if capacity > core:
                         slots.append(capacity - core)
+            if slots is not None and sum(slots) != n_total_gpus - n_train:
+                continue
             candidates = self.decision_tree_search(
                 n_train,
                 B_global=B_global,

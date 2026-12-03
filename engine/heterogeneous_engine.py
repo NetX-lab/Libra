@@ -299,10 +299,12 @@ class HeterogeneousRolloutEngine:
 
     # ----------------------------------------------------------------
 
-    def wait_for_ready(self, timeout: float = 300.0):
+    def wait_for_ready(self, timeout: float = 300.0, *, exclude_ids=()):
         """Wait for ready."""
         for i, engine in enumerate(self.engines):
             cfg = self.instance_configs[i]
+            if cfg["instance_id"] in exclude_ids:
+                continue
             logger.info(
                 f"Waiting for heterogeneous instance {cfg['instance_id']} "
                 f"(TP={cfg['tp_degree']}) to become ready..."
