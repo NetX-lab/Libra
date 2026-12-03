@@ -133,7 +133,7 @@ def run_source(rank, rendezvous):
 
 
 def test_two_sources_withdraw_together_and_share_freed_credits(tmp_path):
-    mp.start_processes(run_source, args=(str(tmp_path / "init"),), nprocs=2, start_method="fork")
+    mp.start_processes(run_source, args=(str(tmp_path / "init"),), nprocs=2, start_method="spawn")
 
 
 def test_handoff_delivers_first_replica_during_other_service_drain(monkeypatch):

@@ -381,9 +381,10 @@ def _independent_claims(rank, directory):
     from RL_Framework.infra.elastic.streamed_groups import held_core_groups
     import torch.distributed as dist
 
-    dist.init_process_group("gloo", init_method=(directory / "stores").as_uri(), world_size=4, rank=rank,
-                            timeout=timedelta(seconds=15))
-    try:
+    from RL_Framework.tests.gloo_lifecycle import gloo_process_group
+
+    with gloo_process_group(init_method=(directory / "stores").as_uri(), world_size=4, rank=rank,
+                            timeout=timedelta(seconds=15)):
         from RL_Framework.engine.megatron_core_train_engine import MegatronCoreTrainEngine
         dp = rank // 2
         groups = [dist.new_group([i, i + 1]) for i in (0, 2)]
@@ -474,13 +475,11 @@ def _independent_claims(rank, directory):
             all_ids = all_assignments[0] + all_assignments[1] + grants["h1"] + grants["h2"]
             assert sorted(all_ids) == sorted(set(batch)) and len(all_ids) == 10
             assert len(grants["h1"]) >= 2 and len(grants["h2"]) == 1
-    finally:
-        dist.destroy_process_group()
 
 
 def test_busy_core_does_not_block_other_core_or_two_hybrids(tmp_path):
     import torch.multiprocessing as mp
-    mp.start_processes(_independent_claims, args=(tmp_path,), nprocs=4, start_method="fork")
+    mp.start_processes(_independent_claims, args=(tmp_path,), nprocs=4, start_method="spawn")
 
 
 def _claim_error_while_peer_busy(rank, directory):
@@ -531,4 +530,4 @@ def _claim_error_while_peer_busy(rank, directory):
 
 def test_busy_core_receives_terminal_error_after_main_exits(tmp_path):
     import torch.multiprocessing as mp
-    mp.start_processes(_claim_error_while_peer_busy, args=(tmp_path,), nprocs=2, start_method="fork")
+    mp.start_processes(_claim_error_while_peer_busy, args=(tmp_path,), nprocs=2, start_method="spawn")
