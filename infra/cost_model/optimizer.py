@@ -184,6 +184,19 @@ def generate_rollout_configs(
 
 # ---------------------------------------------------------------------------
 
+def fits_rollout_hosts(tp_list: list[int] | tuple[int, ...], slots: list[int]) -> bool:
+    """Use the same largest-first placement order as the process launcher."""
+    available = list(slots)
+    for tp in sorted(tp_list, reverse=True):
+        for index, n_gpu in enumerate(available):
+            if n_gpu >= tp:
+                available[index] -= tp
+                break
+        else:
+            return False
+    return True
+
+
 class TwoLevelNestedOptimizer:
     """Paper-style hierarchical training search plus rollout dynamic program."""
 
@@ -368,27 +381,27 @@ class TwoLevelNestedOptimizer:
         self,
         n_rollout_gpus: int,
         requests: list[RequestInfo],
+        host_slots: list[int] | None = None,
     ) -> tuple[RolloutClusterConfig | None, float, dict]:
         """Solve Algorithm 1's sorted contiguous rollout partition exactly."""
         if n_rollout_gpus <= 0:
             return None, float("inf"), {"reason": "no_rollout_gpus"}
         sorted_requests = sorted(requests, key=lambda request: request.total_length)
         length_count = len(sorted_requests)
-        tp_values = [tp for tp in self.allowed_rollout_tp if tp <= n_rollout_gpus]
+        max_tp = max(host_slots, default=0) if host_slots is not None else n_rollout_gpus
+        tp_values = [tp for tp in self.allowed_rollout_tp if tp <= max_tp]
         if not tp_values:
             return None, float("inf"), {"reason": "no_feasible_tp"}
 
-        # Each dp[g][i] entry is a small map keyed by the TP-set bitmask. The
-        # mask is only needed for the optional heterogeneous-cluster constraint;
-        # without that constraint this reduces to the paper's scalar dp[g][i].
-        dp: list[list[dict[tuple[int, int], float]]] = [
-            [dict() for _ in range(length_count + 1)]
-            for _ in range(n_rollout_gpus + 1)
-        ]
-        back: dict[
-            tuple[int, int, int, int], tuple[int, int, int, int, int, int]
-        ] = {}
-        dp[0][0][(0, 0)] = 0.0
+        # Uniform power-of-two pools can pack any multiset of the supported
+        # power-of-two degrees. On fragmented pools retain the TP multiset so
+        # an unplaceable winner cannot prune a legal alternative of equal size.
+        track_layout = bool(host_slots and not (
+            len(set(host_slots)) == 1 and max_tp.bit_count() == 1
+            and all(tp.bit_count() == 1 for tp in tp_values)))
+        dp = [[{} for _ in range(length_count + 1)] for _ in range(n_rollout_gpus + 1)]
+        back = {}
+        dp[0][0][(0, 0, ())] = 0.0
         segment_cache: dict[tuple[int, int, int], tuple[float, dict]] = {}
         for gpus in range(1, n_rollout_gpus + 1):
             for served in range(length_count + 1):
@@ -404,58 +417,40 @@ class TwoLevelNestedOptimizer:
                         instance_time = segment_cache[segment_key][0]
                         if not math.isfinite(instance_time):
                             continue
-                        for (previous_mask, previous_count), previous_time in dp[gpus - tp][
+                        for previous_state, previous_time in dp[gpus - tp][
                             previous_served
                         ].items():
+                            previous_mask, previous_count, degrees = previous_state
                             instance_count = previous_count + 1
                             if instance_count > self.max_rollout_instances:
                                 continue
                             mask = previous_mask | (1 << tp_index)
                             candidate = max(previous_time, instance_time)
-                            state = (mask, instance_count)
+                            layout = tuple(sorted((*degrees, tp))) if track_layout else ()
+                            state = (mask, instance_count, layout)
                             old = dp[gpus][served].get(state, float("inf"))
                             if candidate < old:
                                 dp[gpus][served][state] = candidate
-                                back[(gpus, served, mask, instance_count)] = (
-                                    gpus - tp,
-                                    previous_served,
-                                    previous_mask,
-                                    previous_count,
-                                    tp,
-                                    previous_served,
+                                back[(gpus, served, state)] = (
+                                    gpus - tp, previous_served, previous_state, tp,
                                 )
 
         terminal = dp[n_rollout_gpus][length_count]
         states = [
-            state
-            for state in terminal
-            for mask, _ in [state]
-            if not self.require_heterogeneous_rollout_tp or mask.bit_count() > 1
+            state for state in terminal
+            if (not self.require_heterogeneous_rollout_tp or state[0].bit_count() > 1)
+            and (not track_layout or fits_rollout_hosts(state[2], host_slots))
         ]
         if not states:
             return None, float("inf"), {"reason": "no_feasible_partition"}
-        best_mask, best_count = min(
-            states, key=lambda state: (terminal[state], state[1], state[0])
-        )
-        makespan = terminal[(best_mask, best_count)]
-        cursor = (n_rollout_gpus, length_count, best_mask, best_count)
+        best = min(states, key=lambda state: (terminal[state], state[1], state[0]))
+        makespan = terminal[best]
+        cursor = (n_rollout_gpus, length_count, best)
         recovered: list[tuple[int, int, int]] = []
         while cursor[0] > 0:
-            (
-                previous_gpus,
-                previous_served,
-                previous_mask,
-                previous_count,
-                tp,
-                start,
-            ) = back[cursor]
+            gpus, start, previous, tp = back[cursor]
             recovered.append((tp, start, cursor[1]))
-            cursor = (
-                previous_gpus,
-                previous_served,
-                previous_mask,
-                previous_count,
-            )
+            cursor = (gpus, start, previous)
         recovered.reverse()
         config = RolloutClusterConfig(
             tp_list=sorted((tp for tp, _, _ in recovered), reverse=True)
@@ -548,12 +543,15 @@ class TwoLevelNestedOptimizer:
         dp_batch_group_size: int = 1,
         training_sequence_lengths: list[int] | None = None,
         rollout_calls_per_trace: float = 1.0,
+        allocation_host_gpus: list[int] | None = None,
     ) -> OptimizationResult:
         start_time = time.perf_counter()
         requests = representative_global_batch(requests, B_global)
         lengths = training_sequence_lengths or [request.training_length or request.total_length
                                                 for request in requests] or [1024]
         result = OptimizationResult()
+        if allocation_host_gpus is not None and sum(allocation_host_gpus) != n_total_gpus:
+            return result
         granularity = max(1, int(allocation_granularity_gpus))
         train_budgets = range(
             max(1, int(min_train_gpus)),
@@ -566,6 +564,19 @@ class TwoLevelNestedOptimizer:
         for n_train in train_budgets:
             if n_train % granularity:
                 continue
+            slots = None
+            if allocation_host_gpus is not None:
+                # Multi-node torchrun uses the same number of Core ranks on each host.
+                per_node = allocation_host_gpus[0]
+                if n_train > per_node and n_train % per_node:
+                    continue
+                remaining_core = n_train
+                slots = []
+                for capacity in allocation_host_gpus:
+                    core = min(remaining_core, capacity)
+                    remaining_core -= core
+                    if capacity > core:
+                        slots.append(capacity - core)
             candidates = self.decision_tree_search(
                 n_train,
                 B_global=B_global,
@@ -604,12 +615,14 @@ class TwoLevelNestedOptimizer:
                 rollout_config = RolloutClusterConfig(
                     tp_list=pattern * (n_rollout // pattern_gpus)
                 )
+                if slots is not None and not fits_rollout_hosts(rollout_config.tp_list, slots):
+                    continue
                 rollout_time, rollout_details = self.evaluate_fixed_rollout_config(
                     rollout_config, requests
                 )
             else:
                 if n_rollout not in rollout_memo:
-                    rollout_memo[n_rollout] = self.rollout_dp(n_rollout, requests)
+                    rollout_memo[n_rollout] = self.rollout_dp(n_rollout, requests, slots)
                 rollout_config, rollout_time, rollout_details = rollout_memo[n_rollout]
             if (
                 rollout_config is not None

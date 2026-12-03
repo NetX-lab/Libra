@@ -89,6 +89,10 @@ class PreflightPlanner:
                 step=0,
                 config=self.config,
                 batch=batch,
+                allocation_host_gpus=(
+                    [self.config.hardware.gpus_per_node] * len(allocation_hosts)
+                    if allocation_hosts is not None else None
+                ),
             )
         finally:
             self.planner.plan_interval = original["plan_interval"]

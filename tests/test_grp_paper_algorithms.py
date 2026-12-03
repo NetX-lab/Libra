@@ -296,3 +296,16 @@ def test_ep_plan_maps_to_megatron_runtime_dp_without_losing_gpu_budget():
     assert config.train_dp_size == 4
     assert config.train_tp_size * config.train_pp_size * config.train_dp_size == 4
     assert config.train_gpus + config.rollout_gpus == 8
+
+
+def test_rollout_search_ranks_legal_partitions_of_fragmented_hosts():
+    class PreferredTP2(TinyExactCostModel):
+        def evaluate_rollout_instance(self, tp, requests):
+            return (0. if not requests else 1. / tp), {}
+
+    optimizer = TwoLevelNestedOptimizer(PreferredTP2(), allowed_rollout_tp=[1, 2])
+    requests = [RequestInfo(10, 2)] * 4
+    assert optimizer.rollout_dp(4, requests)[0].tp_list == [2, 2]
+    # Only one host has two slots; the other two devices are on separate hosts.
+    result = optimizer.rollout_dp(4, requests, host_slots=[2, 1, 1])[0]
+    assert result.tp_list == [2, 1, 1]
