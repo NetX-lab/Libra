@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 from RL_Framework.engine.megatron_core_train_engine import MegatronCoreTrainEngine
 from RL_Framework.infra.elastic.gradient_ipc import ElasticGradientClient, ElasticGradientServer
 from RL_Framework.infra.elastic.hybrid_pool import GradientPayload, InterReplicaGradientDomain
+from RL_Framework.tests.gloo_lifecycle import gloo_process_group
 
 
 def _payload(**changes):
@@ -153,9 +154,8 @@ def test_gradient_only_ack_is_gated_by_the_assigned_merge(fault):
 
 def _deliver_tp_gradient(rank, directory, failed_lane):
     from datetime import timedelta
-    dist.init_process_group("gloo", init_method=(directory / "tp-rendezvous").as_uri(),
-                            rank=rank, world_size=2, timeout=timedelta(seconds=15))
-    try:
+    with gloo_process_group(init_method=(directory / "tp-rendezvous").as_uri(),
+                            rank=rank, world_size=2, timeout=timedelta(seconds=15)):
         lane_groups = [dist.new_group([i]) for i in range(2)]
         domain = InterReplicaGradientDomain(core_replica_ids=["dp0"], replica_world_size=2,
                                             local_replica_rank=rank)
@@ -184,8 +184,6 @@ def _deliver_tp_gradient(rank, directory, failed_lane):
                 engine._apply_elastic_inter_replica_gradients()
         else:
             engine._apply_elastic_inter_replica_gradients()
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("failed_lane", [None, 1])
@@ -276,9 +274,8 @@ def _two_core_updates(rank, store, missing_lane):
     from datetime import timedelta
     from types import SimpleNamespace
 
-    dist.init_process_group("gloo", init_method=store.as_uri(), rank=rank, world_size=2,
-                            timeout=timedelta(seconds=20))
-    try:
+    with gloo_process_group(init_method=store.as_uri(), rank=rank, world_size=2,
+                            timeout=timedelta(seconds=20)):
         core_group = dist.new_group([0, 1])
         class Adam(_AdamAdapter):
             def step(self):
@@ -367,8 +364,6 @@ def _two_core_updates(rank, store, missing_lane):
             for key in ("step", "exp_avg", "exp_avg_sq"):
                 torch.testing.assert_close(core.optimizer.inner.state[weight][key], adam.state[reference][key],
                                            **tolerance)
-    finally:
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("missing_lane", [False, True])
