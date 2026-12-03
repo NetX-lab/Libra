@@ -65,6 +65,12 @@ The checker reports how often both Hybrids contributed and lists the measured he
 
 ## Reference run
 
+Job 2069830 records the planner decisions, GPU loans, service installations and generation load. A separate four-GPU calibration explains the shared capacity used in the run. [Scheduling measurements and calibration](reference-mechanisms.md)
+
 With four nodes of four A800 80 GB GPUs, the reference run completed 100 updates. Each update consumed 24 distinct groups. Across all 2,400 groups, the Core processed 844, the Hybrid borrowing the TP4 service processed 788, and the Hybrid borrowing the two TP2 services processed 768. Both Hybrids contributed in every update. The pool returned all eight borrowed GPUs after updates 10 and 100. All seven generation services acknowledged revision 100.
 
 The 100-update loop took 8,941.8 seconds. Subtracting the five intervals from synchronous publication completion to the corresponding held-out report gives about 6,843.6 seconds, or 68.44 seconds per update (median 59.06). The revision-zero evaluation preceded the loop. The reported mean reward on the same 20 held-out tasks was 0.3105 at revision zero and 0.4489 at revision 100. These are observations from one natural run. The per-update table includes group ownership, post-update action, publication target count, evaluation-excluded wall time and periodic rewards. [Reference updates](reference-updates.csv)
+
+![Stacked bars showing elapsed time and complete groups processed by each worker for updates 1 through 100](reference-training.png)
+
+Read the two panels vertically for the same update. The blue segment from the first complete group to the full batch includes any training that overlaps group collection. The green segment continues from full batch to the Adam update. Publication time ends at the next update boundary when the two overlap. The lower panel shows how the Core and the two Hybrids divided the 24 groups. Rebuild the figure from the CSV with Matplotlib by running `python examples/r2e_qwen3_14b_waterlevel/plot_reference.py` from the repository root.
