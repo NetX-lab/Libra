@@ -9,7 +9,7 @@ import uuid
 
 
 class ServingState:
-    def __init__(self, tp_size, model_path=''):
+    def __init__(self, tp_size, model_path='', *, sleep_enabled=False):
         if int(tp_size) < 1:
             raise ValueError('Expected positive physical TP worker count')
         self.tp_size = int(tp_size)
@@ -22,6 +22,11 @@ class ServingState:
         self.kv_leases = set()
         self.closed = False
         self.failed = None
+        self.sleep_enabled = sleep_enabled
+        self.loan_owner = None
+        self.loan_phase = None
+        self.loan_workers = []
+        self.staged_reload = None
         self.condition = asyncio.Condition()
 
     def status(self):
@@ -29,6 +34,9 @@ class ServingState:
             snapshot_id=self.snapshot_id, optimizer_revision=self.optimizer_revision,
             tp_size=self.tp_size, workers=self.workers, active_requests=self.active_requests,
             kv_leases=len(self.kv_leases), closed=self.closed, failed=self.failed,
+            sleep_enabled=self.sleep_enabled, loan_phase=self.loan_phase,
+            loan_owner_digest=hashlib.sha256(self.loan_owner.encode()).hexdigest() if self.loan_owner else None,
+            loan_workers=self.loan_workers,
             server_generation_verified=self.failed is None and not self.closed,
             server_monotonic=time.monotonic())
 
@@ -49,9 +57,12 @@ class ServingState:
         async with self.condition:
             if lease_id is not None and lease_id not in self.kv_leases:
                 raise RuntimeError('Unknown or expired KV lease')
-            await self.condition.wait_for(lambda: not self.closed or lease_id in self.kv_leases or self.failed)
+            await self.condition.wait_for(lambda: not self.closed or lease_id in self.kv_leases
+                                          or self.failed or self.loan_owner)
             if self.failed:
                 raise RuntimeError('Rollout service is quarantined: ' + self.failed)
+            if self.loan_owner and lease_id not in self.kv_leases:
+                raise RuntimeError('Rollout service is lent')
             self.active_requests += 1
             return self.server_generation
 
@@ -62,11 +73,13 @@ class ServingState:
                 raise RuntimeError('Unbalanced serving request lifetime')
             self.condition.notify_all()
 
-    async def begin_reload(self, timeout):
+    async def begin_reload(self, timeout, *, loan_owner=None):
         async with self.condition:
             if self.closed or self.failed:
                 raise RuntimeError('Rollout service is unavailable for reload')
             self.closed = True
+            self.loan_owner = loan_owner
+            self.condition.notify_all()
             wait = self.condition.wait_for(lambda: self.active_requests == 0 and not self.kv_leases)
             try:
                 if timeout > 0:
@@ -76,8 +89,44 @@ class ServingState:
             except BaseException:
                 # No mutation occurred before the drain; retry is safe.
                 self.closed = False
+                self.loan_owner = None
                 self.condition.notify_all()
                 raise
+
+    def require_loan_identity(self, owner, server_instance_id, server_generation):
+        if (not self.sleep_enabled or not owner or self.failed
+                or server_instance_id != self.server_instance_id or server_generation != self.server_generation
+                or self.loan_owner is not None and owner != self.loan_owner):
+            raise RuntimeError('Rollout loan owner or physical generation does not match')
+
+    def confirm_loan_phase(self, phase, workers):
+        if sorted(worker['rank'] for worker in workers) != list(range(self.tp_size)):
+            raise RuntimeError('All TP workers must confirm the vLLM loan phase')
+        self.loan_phase = phase
+        self.loan_workers = workers
+
+    def require_loan_phase(self, owner, server_instance_id, server_generation, phases):
+        self.require_loan_identity(owner, server_instance_id, server_generation)
+        if self.loan_owner != owner or self.loan_phase not in phases or not self.closed:
+            raise RuntimeError('A verified loan phase is required before continuing the return')
+
+    async def stage_reload(self, snapshot, identity, generation, timeout, *, return_owner=None):
+        if (not snapshot or identity != self.server_instance_id
+                or generation != self.server_generation or self.staged_reload is not None):
+            raise RuntimeError('Publication drain targets a different service or transaction')
+        if return_owner is not None:
+            self.require_loan_phase(return_owner, identity, generation, ('woken',))
+        else:
+            await self.begin_reload(timeout)
+        self.staged_reload = snapshot
+        return dict(snapshot_id=snapshot, server_instance_id=identity, server_generation=generation)
+
+    async def cancel_staged_reload(self, snapshot):
+        if self.staged_reload != snapshot:
+            return
+        self.staged_reload = None
+        if self.loan_owner is None:
+            await self.reopen()
 
     def install(self, *, snapshot_id, optimizer_revision, workers, rank_offset=0, expected_tensor_count=None):
         if not self.closed:
@@ -105,6 +154,9 @@ class ServingState:
         async with self.condition:
             if self.failed:
                 raise RuntimeError('A failed service cannot be reopened')
+            self.loan_owner = self.loan_phase = None
+            self.loan_workers = []
+            self.staged_reload = None
             self.closed = False
             self.condition.notify_all()
 

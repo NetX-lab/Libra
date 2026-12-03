@@ -1306,16 +1306,10 @@ class AsyncRLTrainer:
         """Export collectively, then wait for this request's installation ACKs."""
         if str(getattr(self.train_engine, "train_backend", "")) != "megatron_core":
             raise ValueError("Direct NCCL rollout sync requires train_backend=megatron_core")
-        directory_value = str(self.config.rollout_weight_sync_control_dir or "")
+        directory_value = str(getattr(self.config, "rollout_weight_sync_control_dir", "") or "")
         if not directory_value:
             raise ValueError("NCCL weight synchronization requires rollout_weight_sync_control_dir")
-        directory = Path(directory_value).resolve()
-        from RL_Framework.infra.sync.publication_session import (
-            publication_inventory, publication_targets, prepare_nccl_session, verify_nccl_publication,
-        )
-        from RL_Framework.infra.sync.nccl_weight_sync import NcclReloadSpec, send_weights
-        from RL_Framework.infra.sync.collective_export import stream_export_with_consensus
-        import socket
+        from RL_Framework.infra.sync.nccl_publication import NcclPublication, send_publication
 
         def command(value):
             experiment_command = getattr(self, "command", None)
@@ -1328,113 +1322,31 @@ class AsyncRLTrainer:
                 raise RuntimeError(packet[0]["error"])
             return packet[0]
 
-        prepared = None
+        publication, prepared = None, None
         if self.is_main_process:
             try:
-                targets = (publication_inventory(self)["targets"] if instance_ids is None else
-                           publication_targets(self.config, instance_ids=instance_ids))
-                offsets, next_rank = {}, 0
-                for target in targets:
-                    offsets[target["instance_id"]] = next_rank
-                    next_rank += target["tp_size"]
-                if not targets:
-                    prepared = dict(skip=True)
-                else:
-                    revision = self.train_engine.optimizer_revision
-                    if type(revision) is not int or revision < 0:
-                        raise ValueError("Publication requires the current optimizer revision")
-                    request = dict(mode="nccl", version=int(target_version), snapshot_id=uuid.uuid4().hex,
-                        optimizer_revision=revision,
-                        nccl_host=str(getattr(self.config, "rollout_nccl_host", "") or "")
-                            or os.environ.get("MASTER_ADDR", "") or socket.gethostbyname(socket.gethostname()),
-                        nccl_port=int(getattr(self.config, "rollout_nccl_port", 29620)),
-                        nccl_world_size=1 + next_rank, nccl_rank_offsets=offsets,
-                        nccl_chunk_bytes=int(getattr(self.config, "rollout_nccl_chunk_mb", 256)) * 1024**2,
-                        reload_strategy=str(getattr(self.config, "rollout_weight_reload_strategy", "parallel")),
-                        created_at=time.time())
-                    session, previous = prepare_nccl_session(self, targets, offsets, read_state=read_state)
-                    request.update(session)
-                    directory.mkdir(parents=True, exist_ok=True)
-                    for name in offsets:
-                        for prefix in ("ack", "error"):
-                            (directory / f"{prefix}_{name}_{target_version}.json").unlink(missing_ok=True)
-                    self._write_json_atomic(directory / "reload_request.json", request)
-                    prepared = dict(request=request, snapshot_id=request["snapshot_id"])
+                publication = NcclPublication(self, target_version, instance_ids=instance_ids, read_state=read_state)
+                prepared = dict(request=publication.begin_send() if publication.request else None)
             except Exception as exc:
                 prepared = dict(error=f"Rollout publication preparation failed: {type(exc).__name__}: {exc}")
-        prepared = command(prepared)
-        if prepared.get("skip"):
+        request = command(prepared)["request"]
+        if request is None:
             return None
-        request = prepared["request"]
-        world, offsets = request["nccl_world_size"], request["nccl_rank_offsets"]
-        keepalive = []
-        started = time.perf_counter()
-        transferred_bytes = 0
-
-        def record_tensor(_name, size_bytes):
-            nonlocal transferred_bytes
-            transferred_bytes += size_bytes
-
-        def send_export(weights):
-            send_weights(weights, NcclReloadSpec(host=request["nccl_host"], port=request["nccl_port"],
-                world_size=world, rank=0, device=torch.cuda.current_device(),
-                timeout_s=float(self.config.rollout_weight_sync_timeout_s),
-                chunk_bytes=request["nccl_chunk_bytes"], session_id=request["nccl_session_id"],
-                rate_limit_gbps=float(self.config.rollout_nccl_rate_limit_gbps)),
-                on_tensor=record_tensor, keepalive=keepalive)
 
         try:
-            stream_export_with_consensus(self.train_engine.stream_rollout_weights,
-                is_sender=self.is_main_process, send=send_export,
-                group=getattr(self, "control", None))
+            send_publication(self, request, publication)
             outcome = None
             if self.is_main_process:
                 try:
-                    timeout = float(self.config.rollout_weight_sync_timeout_s)
-                    deadline = time.monotonic() + timeout if timeout > 0 else float("inf")
-                    pending = set(offsets)
-                    records = {}
-                    while pending:
-                        for name in tuple(pending):
-                            failure = directory / f"error_{name}_{target_version}.json"
-                            if failure.exists():
-                                error = json.loads(failure.read_text(encoding="utf-8"))
-                                if (error.get("snapshot_id") == request["snapshot_id"]
-                                        and error.get("optimizer_revision") == request["optimizer_revision"]
-                                        and error.get("instance_id") == name):
-                                    raise RuntimeError(f"{name}: {error['error']}")
-                            ack_path = directory / f"ack_{name}_{target_version}.json"
-                            if ack_path.exists():
-                                record = json.loads(ack_path.read_text())
-                                if record.get("snapshot_id") == request["snapshot_id"]:
-                                    records[name] = record
-                                    pending.remove(name)
-                        if pending:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError(f"Timed out waiting for NCCL reload: {sorted(pending)}")
-                            time.sleep(float(self.config.rollout_weight_sync_poll_interval_s))
-                    rows = verify_nccl_publication(request, targets, previous, read_ack=records.__getitem__)
-                    receipt = dict(version=target_version, snapshot_id=request["snapshot_id"],
-                        optimizer_revision=request["optimizer_revision"], targets=targets,
-                        target_ids=[target["instance_id"] for target in targets], acknowledgements=rows,
-                        expected_service_instance_ids=request["expected_service_instance_ids"], transport="nccl",
-                        **{key: request[key] for key in ("nccl_session_id", "nccl_rank_offsets", "nccl_world_size")})
-                    if instance_ids is None:
-                        self._record_rollout_weight_version(target_version=target_version,
-                            checkpoint_path="", instance_ids=list(offsets))
-                    print(
-                        f"Direct NCCL rollout refresh complete: version={target_version}, "
-                        f"world_size={world}, model_bytes={transferred_bytes}, "
-                        f"fanout_bytes={transferred_bytes * (world - 1)}, "
-                        f"seconds={time.perf_counter() - started:.3f}",
-                        flush=True,
-                    )
+                    while (receipt := publication.poll_installation()) is None:
+                        time.sleep(publication.poll_s)
                     outcome = dict(receipt=receipt)
                 except Exception as exc:
                     outcome = dict(error=f"Rollout publication failed: {type(exc).__name__}: {exc}")
             receipt = command(outcome)["receipt"]
         finally:
-            keepalive.clear()
+            if publication is not None:
+                publication.keepalive.clear()
         if instance_ids is None:
             self.last_publication = receipt
         if dist.is_initialized():
