@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import shlex
 import sys
-import time
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -322,10 +322,14 @@ def test_runtime_executor_applies_grp_signal_with_non_blocking_join():
         rollout_pressure=0.1,
         ttl_steps=10,
     )
-    release_fetch = __import__("threading").Event()
+    fetch_started = Event()
+    release_fetch = Event()
+    fetch_finished = Event()
 
     def slow_fetch(*_args):
-        release_fetch.wait(timeout=2.0)
+        fetch_started.set()
+        release_fetch.wait(timeout=5.0)
+        fetch_finished.set()
         return 1
 
     pool = ElasticHybridPool(
@@ -340,18 +344,18 @@ def test_runtime_executor_applies_grp_signal_with_non_blocking_join():
         elastic_pool=pool,
     )
 
-    started = time.perf_counter()
-    result = executor.execute(decision)
-    elapsed = time.perf_counter() - started
-
-    assert elapsed < 0.1
-    assert any(
-        action.startswith("join_training_submitted:rollout0")
-        for action in result.training_actions
-    )
-    assert executor.hybrid_runtime_state()["joining_hybrid_workers"] == 1
-    release_fetch.set()
-    pool.close()
+    try:
+        result = executor.execute(decision)
+        assert fetch_started.wait(timeout=5.0)
+        assert not fetch_finished.is_set(), "execute must return while the snapshot is still loading"
+        assert any(
+            action.startswith("join_training_submitted:rollout0")
+            for action in result.training_actions
+        )
+        assert executor.hybrid_runtime_state()["joining_hybrid_workers"] == 1
+    finally:
+        release_fetch.set()
+        pool.close()
 
 
 def test_peer_state_does_not_activate_a_joining_hybrid_replica():
