@@ -188,7 +188,8 @@ def test_supervisor_echoes_snapshot_and_revision_into_physical_ack(tmp_path, mon
 
 
 
-def load_serving_app(monkeypatch, tp=4, invalid_ack=False, request_started=None, request_release=None):
+def load_serving_app(monkeypatch, tp=4, invalid_ack=False, request_started=None, request_release=None,
+                     sleep_events=None, invalid_sleep_ack=False):
     """Import the actual FastAPI routes with only the unavailable vLLM runtime stubbed."""
     import argparse
     import types
@@ -224,8 +225,19 @@ def load_serving_app(monkeypatch, tp=4, invalid_ack=False, request_started=None,
         if name == 'reload_weights_nccl':
             rows = workers(tp, offset=args[3])
             return rows[:-1] if invalid_ack else rows
+        if name == 'confirm_loan_phase':
+            return [dict(rank=i) for i in range(tp - int(invalid_sleep_ack))]
         raise AssertionError(name)
     client = NS(collective_rpc=rpc, engine_core=NS(call_utility_async=utility))
+    if sleep_events is not None:
+        async def sleep(level):
+            sleep_events.append(level)
+        async def is_sleeping():
+            return bool(sleep_events) and sleep_events[-1] == 2
+        async def wake_up(tags=None):
+            assert tags is None
+            sleep_events.append('wake')
+        client.sleep, client.is_sleeping, client.wake_up = sleep, is_sleeping, wake_up
     api = modules['vllm.entrypoints.openai.api_server']
     api.build_app = build
     api.engine_client = lambda request: request.app.state.client
@@ -234,9 +246,91 @@ def load_serving_app(monkeypatch, tp=4, invalid_ack=False, request_started=None,
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    app = module.build_app_with_reload_routes(NS(tensor_parallel_size=tp, model='/models/test'))
+    app = module.build_app_with_reload_routes(NS(tensor_parallel_size=tp, model='/models/test',
+                                                  enable_sleep_mode=sleep_events is not None))
     app.state.client = client
     return app
+
+
+@pytest.mark.parametrize('invalid_sleep_ack', [False, True])
+def test_level2_sleep_waits_for_real_requests_and_requires_all_lanes(monkeypatch, invalid_sleep_ack):
+    import httpx
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        sleep_events = []
+        app = load_serving_app(monkeypatch, tp=2, request_started=started, request_release=release,
+                               sleep_events=sleep_events, invalid_sleep_ack=invalid_sleep_ack)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                                     base_url='http://service') as client:
+            status = (await client.get('/publication/status')).json()
+            request = asyncio.create_task(client.post('/v1/completions', json={}))
+            await started.wait()
+            body = dict(owner='return-transaction', server_instance_id=status['server_instance_id'],
+                        server_generation=0, timeout_seconds=120)
+            sleep = asyncio.create_task(client.post('/libra/loan/sleep', json=body))
+            await asyncio.sleep(0)
+            assert sleep_events == []
+            release.set()
+            assert (await request).status_code == 200
+            result = await sleep
+            assert sleep_events == [2]
+            current = (await client.get('/publication/status')).json()
+            assert current['closed'] and not current['server_generation_verified']
+            if invalid_sleep_ack:
+                assert result.status_code == 500
+                assert current['failed']
+            else:
+                assert result.status_code == 200
+                assert sorted(row['rank'] for row in result.json()['loan_workers']) == [0, 1]
+                assert current['loan_phase'] == 'sleeping'
+                assert current['server_instance_id'] == status['server_instance_id']
+                assert (await client.post('/v1/completions', json={})).status_code == 409
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('staged', [False, True])
+def test_woken_service_only_accepts_its_return_owner(monkeypatch, staged):
+    import httpx
+
+    async def run():
+        sleep_events = []
+        app = load_serving_app(monkeypatch, tp=2, sleep_events=sleep_events)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                                     base_url='http://service') as client:
+            status = (await client.get('/publication/status')).json()
+            body = dict(owner='current-return', server_instance_id=status['server_instance_id'],
+                        server_generation=0, timeout_seconds=120)
+            assert (await client.post('/libra/loan/sleep', json=body)).status_code == 200
+            assert (await client.post('/libra/loan/wake', json=dict(body, owner='stale'))).status_code == 409
+            assert (await client.post('/libra/loan/wake', json=body)).status_code == 200
+            assert sleep_events == [2, 'wake']
+            assert (await client.post('/v1/completions', json={})).status_code == 409
+            reload = dict(host='training', port=29620, world_size=3, rank_offset=0,
+                          snapshot_id='new-snapshot', optimizer_revision=1, expected_tensor_count=7,
+                          session_id='session', expected_service_instance_id=status['server_instance_id'],
+                          timeout_seconds=120)
+            assert (await client.post('/reload_weights_nccl', json=reload)).status_code == 409
+            auth = dict(return_owner=body['owner'], expected_service_generation=0)
+            assert (await client.post('/reload_weights_nccl', json=dict(reload, **dict(auth, expected_service_generation=1)))).status_code == 409
+            if staged:
+                drain = dict(snapshot_id=reload['snapshot_id'], server_instance_id=body['server_instance_id'],
+                             server_generation=0, timeout_seconds=120, return_owner=body['owner'])
+                assert (await client.post('/publication/drain', json=drain)).status_code == 200
+                assert (await client.post('/reload_weights_nccl', json=dict(reload, **auth))).status_code == 409
+                reload['staged'] = True
+                stale_owner = dict(auth, return_owner='previous-loan')
+                assert (await client.post('/reload_weights_nccl', json=dict(reload, **stale_owner))).status_code == 409
+            result = await client.post('/reload_weights_nccl', json=dict(reload, **auth))
+            assert result.status_code == 200
+            assert result.json()['return_owner'] == body['owner']
+            generated = await client.post('/v1/completions', json={})
+            assert generated.status_code == 200
+            assert generated.headers['x-libra-optimizer-revision'] == '1'
+            assert generated.headers['x-libra-service-instance'] == body['server_instance_id']
+
+    asyncio.run(run())
 
 
 def test_real_http_routes_drain_requests_and_attest_physical_workers(monkeypatch):

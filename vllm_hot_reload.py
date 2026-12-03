@@ -10,6 +10,13 @@ from typing import Any
 class InplaceReloadWorkerExtension:
     """Extend a vLLM GPU worker with checkpoint-based weight replacement."""
 
+    def confirm_loan_phase(self) -> dict[str, int]:
+        """Acknowledge this TP worker's completed sleep or wake operation."""
+        import torch
+
+        torch.cuda.synchronize()
+        return {"rank": int(self.rank)}
+
     def reload_weights(self, checkpoint_path: str) -> dict[str, Any]:
         """Load a compatible Hugging Face checkpoint into the resident model."""
         import torch
