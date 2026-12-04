@@ -17,6 +17,7 @@ from RL_Framework.infra.scheduling.factory import SchedulerFactory
 from RL_Framework.infra.scheduling.cmlfq_cost_scheduler import CMLFQCostScheduler, NoAvailableRolloutError
 from RL_Framework.engine.cmlfq_backend import CMLFQGenerationBackend
 from RL_Framework.infra.scheduling.cmlfq_kv_cost_scheduler import CMLFQDynamicKVCostScheduler
+from RL_Framework.infra.scheduling.pd_cmlfq_scheduler import PDCMLFQScheduler
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,9 @@ class HeterogeneousRolloutEngine:
         port: int,
         tp_degree: int,
         gpu_ids: list[int] | None = None,
+        role: str = "colocated",
+        kv_port: int = 0,
+        dp_hosts: list[str] | None = None,
     ):
         """Add instance."""
         engine = VLLMRolloutEngine(
@@ -207,6 +211,9 @@ class HeterogeneousRolloutEngine:
             "port": port,
             "tp_degree": tp_degree,
             "gpu_ids": gpu_ids or [],
+            "role": role,
+            "kv_port": int(kv_port or 0),
+            "dp_hosts": list(dp_hosts) if dp_hosts else [],
         })
         self._refresh_metrics_endpoints()
 
@@ -215,11 +222,14 @@ class HeterogeneousRolloutEngine:
             index=idx,
             instance_id=instance_id,
             tp_degree=tp_degree,
+            role=role,
+            host=host,
+            kv_port=int(kv_port or 0),
         )
         self._configure_cost_runtime()
         logger.info(
             f"Added heterogeneous instance {instance_id}: TP={tp_degree}, "
-            f"address={host}:{port}, GPUs={gpu_ids}"
+            f"role={role}, address={host}:{port}, kv_port={kv_port}, GPUs={gpu_ids}"
         )
 
     @property
@@ -288,6 +298,8 @@ class HeterogeneousRolloutEngine:
                     port=int(inst_cfg.port or (base_port + i)),
                     tp_degree=inst_cfg.tp,
                     gpu_ids=inst_cfg.gpus,
+                    role=getattr(inst_cfg, "role", "colocated"),
+                    kv_port=int(getattr(inst_cfg, "kv_port", 0) or 0),
                 )
 
             logger.info(
@@ -423,6 +435,13 @@ class HeterogeneousRolloutEngine:
                 n_samples=n_samples, epoch=epoch, request_id=request_id, **kwargs,
             )
 
+        if isinstance(self.scheduler, PDCMLFQScheduler):
+            return await self._generate_pd_disaggregated(
+                prompt=prompt, max_new_tokens=max_new_tokens, temperature=temperature,
+                top_p=top_p, n=n, input_tokens=input_tokens, prompt_id=prompt_id,
+                n_samples=n_samples, epoch=epoch, request_id=request_id, **kwargs,
+            )
+
         if input_tokens <= 0:
             # Cheap chars-based fallback only: every bundled workflow now
             # passes its exact token count, so this path serves unknown
@@ -552,6 +571,152 @@ class HeterogeneousRolloutEngine:
                             output_tokens=output_tokens,
                             **completion_kwargs,
                         )
+
+    async def _generate_pd_disaggregated(
+        self,
+        prompt: str,
+        max_new_tokens: int = 1024,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        n: int = 1,
+        input_tokens: int = 0,
+        prompt_id: str = "",
+        n_samples: int = 1,
+        epoch: int = -1,
+        request_id: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Execute two-stage PD-disaggregated generation with KV transfer."""
+        if input_tokens <= 0:
+            input_tokens = max(1, int(len(prompt) / 4))
+
+        with self._lock:
+            result = (
+                self.scheduler.get_request_route(request_id)
+                if request_id
+                else None
+            )
+            if result is None:
+                result = self.scheduler.schedule(
+                    input_tokens=input_tokens,
+                    prompt_id=prompt_id,
+                    n_samples=n_samples,
+                    epoch=epoch,
+                    max_new_tokens=max_new_tokens,
+                )
+
+            p_idx = result.prefill_instance_index
+            d_idx = result.decode_instance_index
+            if p_idx < 0 or d_idx < 0:
+                raise RuntimeError(f"PD-CMLFQ routing failed: {result.reason}")
+
+            p_engine = self.engines[p_idx]
+            d_engine = self.engines[d_idx]
+            p_cfg = dict(self.instance_configs[p_idx])
+            d_cfg = dict(self.instance_configs[d_idx])
+
+        kv_backend = getattr(self.scheduler, "kv_transfer_backend", "vllm_kv_transfer")
+        effective_backend = "none" if p_idx == d_idx else kv_backend
+        bootstrap_room = (
+            abs(hash(result.request_id)) % (2**31 - 1)
+            if effective_backend == "sglang_bootstrap"
+            else None
+        )
+        output_tokens = 0
+
+        try:
+            prefill_kv_params = None
+            if effective_backend != "none":
+                if effective_backend == "sglang_bootstrap":
+                    remote_host = p_cfg["host"]
+                    remote_port = int(p_cfg.get("kv_port") or p_cfg["port"])
+                else:
+                    remote_host = d_cfg["host"]
+                    remote_port = int(d_cfg.get("kv_port") or d_cfg["port"])
+
+                prefill_res = await p_engine.prefill_only(
+                    prompt=prompt,
+                    kv_transfer_backend=effective_backend,
+                    remote_host=remote_host,
+                    remote_port=remote_port,
+                    bootstrap_room=bootstrap_room,
+                    temperature=temperature,
+                    top_p=top_p,
+                    n=n,
+                    input_tokens=input_tokens,
+                    **kwargs,
+                )
+                prefill_kv_params = prefill_res.get("kv_transfer_params")
+                if isinstance(prefill_kv_params, dict):
+                    remote_bs = prefill_kv_params.get("remote_block_size")
+                    if isinstance(remote_bs, int) and 0 < remote_bs < 32:
+                        # Avoid vLLM HMA EngineCore block_size=2 mismatch with Worker kernel_size=32.
+                        prefill_kv_params.pop("remote_block_size", None)
+                    dp_hosts = p_cfg.get("dp_hosts") or []
+                    if dp_hosts:
+                        base_kv = int(p_cfg.get("kv_port") or p_cfg["port"])
+                        tp_deg = max(1, int(p_cfg.get("tp_degree") or 8))
+                        rport = int(prefill_kv_params.get("remote_port") or base_kv)
+                        dp_rank = max(0, (rport - base_kv) // tp_deg)
+                        if dp_rank < len(dp_hosts):
+                            target_host = dp_hosts[dp_rank]
+                            prefill_kv_params["remote_host"] = target_host
+                            mapping = prefill_kv_params.get("remote_multi_nodes_meta_mapping")
+                            if isinstance(mapping, dict):
+                                for entry in mapping.values():
+                                    if isinstance(entry, dict) and "host" in entry:
+                                        entry["host"] = target_host
+                self.scheduler.release_prefill(result.request_id)
+
+                b_host = p_cfg["host"]
+                b_port = int(p_cfg.get("kv_port") or p_cfg["port"])
+
+                gen_result = await d_engine.decode_with_kv(
+                    prompt=prompt,
+                    max_new_tokens=max_new_tokens,
+                    kv_transfer_backend=effective_backend,
+                    prefill_kv_params=prefill_kv_params,
+                    bootstrap_host=b_host,
+                    bootstrap_port=b_port,
+                    bootstrap_room=bootstrap_room,
+                    temperature=temperature,
+                    top_p=top_p,
+                    n=n,
+                    input_tokens=input_tokens,
+                    **kwargs,
+                )
+            else:
+                self.scheduler.release_prefill(result.request_id)
+                gen_result = await d_engine.generate(
+                    prompt=prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    n=n,
+                    input_tokens=input_tokens,
+                    **kwargs,
+                )
+
+            output_tokens = len(gen_result.get("tokens", []))
+            gen_result["_schedule_info"] = {
+                "instance_index": d_idx,
+                "instance_id": d_cfg["instance_id"],
+                "tp_degree": d_cfg["tp_degree"],
+                "prefill_instance_index": p_idx,
+                "prefill_instance_id": p_cfg["instance_id"],
+                "decode_instance_index": d_idx,
+                "decode_instance_id": d_cfg["instance_id"],
+                "kv_transfer_backend": effective_backend,
+                "predicted_remaining_tokens": result.predicted_remaining_tokens,
+                "category": result.category,
+                "is_fallback": result.is_fallback,
+                "reason": result.reason,
+                "prompt_id": prompt_id,
+                "request_id": request_id or result.request_id,
+            }
+            return gen_result
+        finally:
+            self.scheduler.finish_request(result.request_id, output_tokens)
 
     def _configure_cost_runtime(self):
         if isinstance(self.scheduler, CMLFQCostScheduler):
@@ -971,6 +1136,8 @@ class HeterogeneousRolloutEngine:
                 port=port,
                 tp_degree=inst_cfg.tp,
                 gpu_ids=gpu_ids,
+                role=getattr(inst_cfg, "role", "colocated"),
+                kv_port=int(getattr(inst_cfg, "kv_port", 0) or 0),
             )
 
         logger.info(

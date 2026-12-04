@@ -12,6 +12,7 @@ from .length_aware import LengthAwareScheduler, HeterogeneousScheduler
 from .la_mlfq import LAMLFQScheduler
 from .cmlfq_scheduler import CMLFQScheduler
 from .cmlfq_cost_scheduler import CMLFQCostScheduler
+from .pd_cmlfq_scheduler import PDCMLFQScheduler
 from .load_balance import LoadBalanceScheduler
 from .factory import SchedulerFactory
 
@@ -27,6 +28,7 @@ __all__ = [
     "LAMLFQScheduler",
     "CMLFQScheduler",
     "CMLFQCostScheduler",
+    "PDCMLFQScheduler",
     "LoadBalanceScheduler",
     "SchedulerFactory",
 ]

@@ -273,6 +273,8 @@ class HeterogeneousInstanceConfig:
     description: str = ""
     host: str = ""
     port: int = 0
+    role: str = "colocated"  # colocated / prefill / decode
+    kv_port: int = 0
 
     @classmethod
     def from_dict(cls, d: dict) -> "HeterogeneousInstanceConfig":
@@ -283,7 +285,7 @@ class HeterogeneousInstanceConfig:
 class SchedulingConfig:
     """Scheduling config implementation."""
 
-    scheduler_type: str = "length_aware"  # length_aware / la_mlfq / cmlfq / cmlfq_cost / cmlfq_cost_kv_dynamic / load_balance
+    scheduler_type: str = "length_aware"  # length_aware / la_mlfq / cmlfq / cmlfq_cost / cmlfq_cost_kv_dynamic / pd_cmlfq / load_balance
 
 
 
@@ -402,6 +404,14 @@ class SchedulingConfig:
 
     cmlfq_payload_small_threshold: int = 500
     cmlfq_payload_large_threshold: int = 5000
+
+    # PD disaggregation & two-level decoupled C-MLFQ settings
+    pd_disaggregation_enabled: bool = False
+    pd_kv_transfer_backend: str = "vllm_kv_transfer"  # vllm_kv_transfer / sglang_bootstrap / none
+    pd_prefill_prefix_cache_max_entries: int = 8192
+    pd_decode_growth_budget_tokens: int = 2048
+    pd_decode_long_tail_threshold_tokens: int = 4096
+    pd_kv_transfer_timeout_s: float = 60.0
 
     @classmethod
     def from_dict(cls, d: dict) -> "SchedulingConfig":

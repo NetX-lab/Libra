@@ -59,6 +59,49 @@ class MockRolloutEngine:
             "finish_reason": "mock",
         }
 
+    async def prefill_only(
+        self,
+        prompt: str,
+        *,
+        kv_transfer_backend: str = "vllm_kv_transfer",
+        remote_host: str = "",
+        remote_port: int = 0,
+        bootstrap_room: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del prompt, kwargs
+        res: dict[str, Any] = {
+            "text": "",
+            "tokens": [],
+            "logprobs": [],
+            "finish_reason": "prefill",
+        }
+        if kv_transfer_backend == "vllm_kv_transfer":
+            res["kv_transfer_params"] = {
+                "remote_engine_id": "mock_prefill",
+                "remote_block_ids": [0],
+                "remote_host": remote_host,
+                "remote_port": int(remote_port),
+            }
+        elif kv_transfer_backend == "sglang_bootstrap":
+            res["bootstrap_room"] = bootstrap_room
+        return res
+
+    async def decode_with_kv(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int = 1024,
+        kv_transfer_backend: str = "vllm_kv_transfer",
+        prefill_kv_params: dict[str, Any] | None = None,
+        bootstrap_host: str = "",
+        bootstrap_port: int = 0,
+        bootstrap_room: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kv_transfer_backend, prefill_kv_params, bootstrap_host, bootstrap_port, bootstrap_room
+        return await self.generate(prompt=prompt, max_new_tokens=max_new_tokens, **kwargs)
+
 
 class VLLMRolloutEngine:
     """V l l m rollout engine implementation."""
@@ -221,12 +264,25 @@ class VLLMRolloutEngine:
         if "ignore_eos" in kwargs:
             ignore_eos = kwargs.pop("ignore_eos")
             payload["ignore_eos"] = bool(ignore_eos)
+        if "min_tokens" in kwargs:
+            min_tokens = kwargs.pop("min_tokens")
+            if min_tokens is not None:
+                payload["min_tokens"] = int(min_tokens)
         kv_transfer_params = kwargs.pop("kv_transfer_params", None)
         if kv_transfer_params is not None:
             if not isinstance(kv_transfer_params, dict):
                 error = SamplingEvidenceError if capture_behavior else ValueError
                 raise error("kv_transfer_params must be a dictionary")
             payload["kv_transfer_params"] = kv_transfer_params
+        bootstrap_host = kwargs.pop("bootstrap_host", None)
+        bootstrap_port = kwargs.pop("bootstrap_port", None)
+        bootstrap_room = kwargs.pop("bootstrap_room", None)
+        if bootstrap_host:
+            payload["bootstrap_host"] = str(bootstrap_host)
+        if bootstrap_port is not None and int(bootstrap_port) > 0:
+            payload["bootstrap_port"] = int(bootstrap_port)
+        if bootstrap_room is not None:
+            payload["bootstrap_room"] = int(bootstrap_room)
         # Keep the engine forward-compatible with workflow-level generation
         # options that are not understood by the OpenAI-compatible endpoint.
         # Known endpoint options are promoted explicitly above; unknown options
@@ -249,6 +305,22 @@ class VLLMRolloutEngine:
                     raise
                 logger.warning("Retrying completion once after HTTP disconnect: %r (url=%s)",
                                error, self.completions_url)
+                response = await self.http_client.post(
+                    self.completions_url,
+                    json=payload, **request_options,
+                )
+
+            if (
+                response.status_code == 400
+                and "not JSON compliant: nan" in response.text
+                and "logprobs" in payload
+                and not capture_behavior
+            ):
+                logger.warning(
+                    "Retrying completion without logprobs after JSON NaN error (url=%s)",
+                    self.completions_url,
+                )
+                payload.pop("logprobs", None)
                 response = await self.http_client.post(
                     self.completions_url,
                     json=payload, **request_options,
@@ -349,6 +421,67 @@ class VLLMRolloutEngine:
             parsed["sample_revision"] = int(revision)
         return parsed
 
+    async def prefill_only(
+        self,
+        prompt: str,
+        *,
+        kv_transfer_backend: str = "vllm_kv_transfer",
+        remote_host: str = "",
+        remote_port: int = 0,
+        bootstrap_room: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run single-token Prefill stage and initiate KV cache transfer."""
+        call_kwargs = dict(kwargs)
+        if kv_transfer_backend == "vllm_kv_transfer":
+            call_kwargs["min_tokens"] = 1
+            call_kwargs["kv_transfer_params"] = {
+                "do_remote_decode": True,
+                "do_remote_prefill": False,
+                "remote_engine_id": None,
+                "remote_block_ids": None,
+                "remote_host": remote_host,
+                "remote_port": int(remote_port),
+            }
+        elif kv_transfer_backend == "sglang_bootstrap":
+            call_kwargs["bootstrap_host"] = remote_host
+            call_kwargs["bootstrap_port"] = int(remote_port)
+            if bootstrap_room is not None:
+                call_kwargs["bootstrap_room"] = int(bootstrap_room)
+        return await self.generate(prompt=prompt, max_new_tokens=1, **call_kwargs)
+
+    async def decode_with_kv(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int = 1024,
+        kv_transfer_backend: str = "vllm_kv_transfer",
+        prefill_kv_params: dict[str, Any] | None = None,
+        bootstrap_host: str = "",
+        bootstrap_port: int = 0,
+        bootstrap_room: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Decode stage pulling remote KV cache produced by Prefill."""
+        call_kwargs = dict(kwargs)
+        if kv_transfer_backend == "vllm_kv_transfer":
+            decode_kv_params = dict(prefill_kv_params or {})
+            decode_kv_params.update({
+                "do_remote_prefill": True,
+                "do_remote_decode": False,
+            })
+            call_kwargs["kv_transfer_params"] = decode_kv_params
+        elif kv_transfer_backend == "sglang_bootstrap":
+            call_kwargs["bootstrap_host"] = bootstrap_host
+            call_kwargs["bootstrap_port"] = int(bootstrap_port)
+            if bootstrap_room is not None:
+                call_kwargs["bootstrap_room"] = int(bootstrap_room)
+        return await self.generate(
+            prompt=prompt,
+            max_new_tokens=max_new_tokens,
+            **call_kwargs,
+        )
+
     async def generate_batch(
         self,
         prompts: list[str],
@@ -439,6 +572,9 @@ class VLLMRolloutEngine:
             "logprobs": token_logprobs,
             "finish_reason": choice.get("finish_reason", "length"),
         }
+        usage = response.get("usage")
+        if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+            parsed["completion_tokens"] = int(usage["completion_tokens"])
         if isinstance(response.get("kv_transfer_params"), dict):
             parsed["kv_transfer_params"] = response["kv_transfer_params"]
         return parsed
