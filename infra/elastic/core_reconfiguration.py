@@ -14,16 +14,20 @@ from RL_Framework.infra.elastic.runtime_boundary import read_record, write_recor
 
 def _run_operation(engine, command, trainer=None):
     operation = command["operation"]
+    weight_args = {"weights_only": True} if command.get("target", {}).get("state_kind") == "weights" else {}
     if operation == "capture":
-        revision = int(engine.capture_elastic_state_snapshot("boundary", "all"))
+        revision = int(engine.capture_elastic_state_snapshot("boundary", "all", **weight_args))
         return {
             "optimizer_revision": revision,
-            "snapshot_uri": engine.get_elastic_state_snapshot_path(revision),
+            "snapshot_uri": engine.get_elastic_state_snapshot_path(revision, **weight_args),
             "lane": engine.get_elastic_lane_state(),
         }
+    if operation == "send_native_weights":
+        from .native_nccl import send_lane
+        return send_lane(engine, command["target"])
     if operation == "release":
         for revision in command.get("revisions", []):
-            engine.release_elastic_state_snapshot(int(revision))
+            engine.release_elastic_state_snapshot(int(revision), **weight_args)
         return {}
     if operation == "publish":
         if trainer is None:

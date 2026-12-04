@@ -8,15 +8,16 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterable
 
 import torch
 
-from RL_Framework.infra.elastic.hybrid_pool import GradientPayload
+from RL_Framework.infra.elastic.hybrid_pool import GradientPayload, GradientTensorTransfer
 
 
 _HEADER = struct.Struct("!Q")
 _ACK = b"\x01"
+_START_NCCL = b"\x02"
 
 
 @dataclass(frozen=True)
@@ -47,18 +48,26 @@ class ElasticGradientClient:
         self.endpoint = endpoint
         self.timeout = timeout
 
-    def send(self, payload: GradientPayload, *, expect_update: bool = False):
+    def send(self, payload: GradientPayload, *, expect_update: bool = False,
+             nccl_session: str = "", send_nccl: Callable[[tuple[torch.Tensor, ...]], None] | None = None):
+        if bool(nccl_session) != (send_nccl is not None) or (send_nccl is not None and not expect_update):
+            raise ValueError("NCCL gradient delivery requires an installed session and a merge ACK")
         with socket.create_connection(
             (self.endpoint.host, self.endpoint.port), timeout=self.timeout or None
         ) as sock:
             sock.settimeout(self.timeout or None)
-            metadata = self._serialize_metadata(payload, expect_update=expect_update)
+            metadata = self._serialize_metadata(payload, expect_update=expect_update, nccl_session=nccl_session)
             sock.sendall(_HEADER.pack(len(metadata)))
             sock.sendall(metadata)
-            for tensor in payload.tensors:
-                data = self._serialize_tensor(tensor)
-                sock.sendall(_HEADER.pack(len(data)))
-                sock.sendall(data)
+            if send_nccl is not None:
+                if self._recv_exact(sock, 1) != _START_NCCL:
+                    raise ConnectionError("Core rejected the NCCL gradient transfer")
+                send_nccl(payload.tensors)
+            else:
+                for tensor in payload.tensors:
+                    data = self._serialize_tensor(tensor)
+                    sock.sendall(_HEADER.pack(len(data)))
+                    sock.sendall(data)
             sock.shutdown(socket.SHUT_WR)
             if self._recv_exact(sock, 1) != _ACK:
                 raise ConnectionError("gradient receiver rejected the payload")
@@ -66,28 +75,34 @@ class ElasticGradientClient:
                 return self._recv_update(sock)
         return None
 
-    def _serialize_metadata(self, payload: GradientPayload, *, expect_update: bool) -> bytes:
+    def _serialize_metadata(self, payload: GradientPayload, *, expect_update: bool, nccl_session: str) -> bytes:
+        protocol = 5 if nccl_session else 4
+        # Older receivers interpret every payload as a local mean. A distinct
+        # version prevents them from applying the sample weight a second time.
+        if payload.normalized_by_global_batch:
+            protocol = 6
+        metadata = {
+            "protocol_version": protocol,
+            "authkey": self.endpoint.authkey,
+            "replica_id": payload.replica_id,
+            "target_core_id": payload.target_core_id,
+            "tensor_count": len(payload.tensors),
+            "zero_placeholder": payload.zero_placeholder,
+            "replica_rank": payload.replica_rank,
+            "replica_world_size": payload.replica_world_size,
+            "step": payload.step,
+            "state_version": payload.state_version,
+            "membership_epoch": payload.membership_epoch,
+            "expect_update": bool(expect_update),
+            "sample_count": payload.sample_count,
+            "global_sample_count": payload.global_sample_count,
+            "stats": payload.stats,
+        }
+        if nccl_session:
+            metadata["nccl_session"] = nccl_session
+            metadata["tensor_layout"] = tuple((tuple(t.shape), t.dtype) for t in payload.tensors)
         buffer = io.BytesIO()
-        torch.save(
-            {
-                "protocol_version": 4,
-                "authkey": self.endpoint.authkey,
-                "replica_id": payload.replica_id,
-                "target_core_id": payload.target_core_id,
-                "tensor_count": len(payload.tensors),
-                "zero_placeholder": payload.zero_placeholder,
-                "replica_rank": payload.replica_rank,
-                "replica_world_size": payload.replica_world_size,
-                "step": payload.step,
-                "state_version": payload.state_version,
-                "membership_epoch": payload.membership_epoch,
-                "expect_update": bool(expect_update),
-                "sample_count": payload.sample_count,
-                "global_sample_count": payload.global_sample_count,
-                "stats": payload.stats,
-            },
-            buffer,
-        )
+        torch.save(metadata, buffer)
         return buffer.getvalue()
 
     @staticmethod
@@ -145,12 +160,14 @@ class ElasticGradientServer:
         authkey: str = "",
         on_payload: Callable[[GradientPayload], None],
         update_timeout: float = 300.0,
+        receive_nccl: Callable[[str], Iterable[torch.Tensor]] | None = None,
     ):
         self.host = host
         self.port = int(port)
         self.authkey = authkey
         self.on_payload = on_payload
         self.update_timeout = float(update_timeout)
+        self.receive_nccl = receive_nccl
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -229,7 +246,8 @@ class ElasticGradientServer:
                 try:
                     payload, expect_update = self._recv_payload(conn)
                     self.on_payload(payload)
-                    self._received += 1
+                    if payload.transfer is None:
+                        self._received += 1
                     update = self._wait_for_update(payload) if expect_update else None
                     conn.sendall(_ACK)
                     if update is not None:
@@ -282,12 +300,26 @@ class ElasticGradientServer:
         data = torch.load(io.BytesIO(self._recv_exact(conn, length)), map_location="cpu", weights_only=False)
         if self.authkey and data.get("authkey") != self.authkey:
             raise PermissionError("invalid elastic gradient authkey")
-        if int(data.get("protocol_version", 0)) not in {2, 3, 4}:
-            raise ValueError("unsupported elastic gradient protocol")
+        protocol = int(data.get("protocol_version", 0))
+        expect_update = bool(data.get("expect_update", False))
+        transfer = None
         tensors = []
-        for _ in range(int(data["tensor_count"])):
-            (tensor_length,) = _HEADER.unpack(self._recv_exact(conn, _HEADER.size))
-            tensors.append(torch.load(io.BytesIO(self._recv_exact(conn, tensor_length)), map_location="cpu", weights_only=False))
+        if protocol in (5, 6) and data.get("nccl_session") and self.receive_nccl is not None and expect_update:
+            session = str(data["nccl_session"])
+
+            def receive():
+                incoming = self.receive_nccl(session)
+                conn.sendall(_START_NCCL)
+                yield from incoming
+                self._received += 1
+
+            transfer = GradientTensorTransfer(layout=data["tensor_layout"], receive=receive)
+        elif protocol in {2, 3, 4, 6} and not data.get("nccl_session") and self.receive_nccl is None:
+            for _ in range(int(data["tensor_count"])):
+                (tensor_length,) = _HEADER.unpack(self._recv_exact(conn, _HEADER.size))
+                tensors.append(torch.load(io.BytesIO(self._recv_exact(conn, tensor_length)), map_location="cpu", weights_only=False))
+        else:
+            raise ValueError("unsupported elastic gradient protocol for this backend")
         return GradientPayload(
             replica_id=str(data["replica_id"]),
             target_core_id=str(data["target_core_id"]),
@@ -301,7 +333,9 @@ class ElasticGradientServer:
             sample_count=int(data.get("sample_count", 1)),
             global_sample_count=int(data.get("global_sample_count", 0)),
             stats=data.get("stats", {}),
-        ), bool(data.get("expect_update", False))
+            transfer=transfer,
+            normalized_by_global_batch=protocol == 6,
+        ), expect_update
 
     @staticmethod
     def _recv_exact(conn: socket.socket, n_bytes: int) -> bytes:
