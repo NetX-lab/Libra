@@ -74,6 +74,9 @@ def create_train_engine(config: AsyncRLConfig) -> TrainEngine:
             fully_parallel_save=config.megatron_fully_parallel_save,
             async_save=config.megatron_async_save,
             streaming_export=config.megatron_streaming_export,
+            hybrid_weight_transport=(
+                "nccl" if getattr(config.global_resource_planner, "tp4_waterlevel_enabled", False) else "tcp"
+            ),
             use_transformer_engine=config.megatron_use_transformer_engine,
             use_cpu_initialization=config.megatron_use_cpu_initialization,
             recompute_num_layers=config.megatron_recompute_num_layers,

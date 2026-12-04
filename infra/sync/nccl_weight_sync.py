@@ -42,6 +42,7 @@ class NcclReloadSpec:
     chunk_bytes: int = 256 * 1024 * 1024
     rate_limit_gbps: float = 0.0
     session_id: str = ""
+    rendezvous_store: object | None = None
 
     def __post_init__(self):
         if not self.host.strip():
@@ -61,6 +62,11 @@ def _group(spec: NcclReloadSpec):
     if not math.isfinite(timeout_s) or timeout_s < 0:
         raise ValueError("NCCL store timeout must be finite non-negative seconds")
     timeout_s = timeout_s if timeout_s > 0 else _UNBOUNDED_STORE_TIMEOUT_S
+    if spec.rendezvous_store is not None:
+        # A native Hybrid lane hosts its own store on a kernel-assigned port.
+        namespaced = torch.distributed.PrefixStore(spec.session_id, spec.rendezvous_store)
+        return StatelessProcessGroup(rank=spec.rank, world_size=spec.world_size,
+                                     store=namespaced, socket=None)
     if spec.session_id:
         # Keep one TCP listener across member replacement. A new namespace must
         # reset metadata counters/NCCL IDs without rebinding the occupied port.
@@ -268,16 +274,13 @@ def send_weights(
     *,
     on_tensor: Callable[[str, int], None] | None = None,
     keepalive: list[object] | None = None,
+    src: int = 0,
+    communicator=None,
 ) -> int:
-    """Broadcast full HF-format tensors from rank zero to vLLM workers.
-
-    The caller must invoke this on every Megatron rank because the bridge
-    export performs TP/PP collectives on every rank. Only rank zero enters the
-    NCCL sender; other ranks still consume the generator and discard tensors.
-    """
-    if spec.rank != 0:
-        raise ValueError("send_weights must run with rank=0")
-    comm = _communicator(spec)
+    """Broadcast a named tensor stream, optionally on an already installed communicator."""
+    if spec.rank != src:
+        raise ValueError(f"send_weights must run with rank={src}")
+    comm = communicator if communicator is not None else _communicator(spec)
     if keepalive is not None:
         # The receivers may still be consuming the final metadata marker after
         # this function returns. Keep the TCPStore alive until their RPC acks.
@@ -306,15 +309,15 @@ def send_weights(
             "dtype": _dtype_name(tensor.dtype),
             "chunk_numel": chunk_numel,
         }
-        comm.group.broadcast_obj(metadata, src=0)
+        comm.group.broadcast_obj(metadata, src=src)
         flat = tensor.view(-1)
         for start in range(0, flat.numel(), chunk_numel):
             chunk = flat[start : start + chunk_numel]
             chunk_started = time.perf_counter()
             if stream is None:
-                comm.broadcast(chunk, src=0)
+                comm.broadcast(chunk, src=src)
             else:
-                comm.broadcast(chunk, src=0, stream=stream)
+                comm.broadcast(chunk, src=src, stream=stream)
             if spec.rate_limit_gbps > 0:
                 if stream is not None:
                     stream.synchronize()
@@ -335,16 +338,16 @@ def send_weights(
             on_tensor(str(name), int(tensor.numel() * tensor.element_size()))
     while pending:
         drain_one()
-    comm.group.broadcast_obj({"done": True}, src=0)
+    comm.group.broadcast_obj({"done": True}, src=src)
     return count
 
 
-def receive_weights(spec: NcclReloadSpec) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield NCCL-received HF tensors for vLLM's ``load_weights`` method."""
-    comm = _communicator(spec)
+def receive_weights(spec: NcclReloadSpec, *, src: int = 0, communicator=None) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield tensors in sender order, ready for use on the consumer CUDA stream."""
+    comm = communicator if communicator is not None else _communicator(spec)
     stream = _cuda_stream(spec.device)
     while True:
-        metadata = comm.group.broadcast_obj(None, src=0)
+        metadata = comm.group.broadcast_obj(None, src=src)
         if metadata.get("done", False):
             return
         shape = tuple(int(value) for value in metadata["shape"])
@@ -361,9 +364,9 @@ def receive_weights(spec: NcclReloadSpec) -> Iterator[tuple[str, torch.Tensor]]:
         for start in range(0, flat.numel(), chunk_numel):
             chunk = flat[start : start + chunk_numel]
             if stream is None:
-                comm.broadcast(chunk, src=0)
+                comm.broadcast(chunk, src=src)
             else:
-                comm.broadcast(chunk, src=0, stream=stream)
+                comm.broadcast(chunk, src=src, stream=stream)
         if stream is not None:
             event = torch.cuda.Event()
             event.record(stream)

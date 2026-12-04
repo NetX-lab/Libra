@@ -13,10 +13,11 @@ from pathlib import Path
 import torch
 
 from RL_Framework.infra.elastic.gradient_ipc import ElasticGradientClient, GradientEndpoint
+from RL_Framework.infra.elastic.held_group_protocol import HeldGroupChannel
 from RL_Framework.infra.elastic.hybrid_pool import GradientPayload
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker-id", required=True)
     parser.add_argument("--replica-id", default="")
@@ -27,7 +28,7 @@ def parse_args():
     parser.add_argument("--gradient-host", required=True)
     parser.add_argument("--gradient-port", type=int, required=True)
     parser.add_argument("--authkey", default="")
-    parser.add_argument("--gradient-transport", choices=["tcp", "native_rdma"], default="tcp")
+    parser.add_argument("--gradient-transport", choices=["tcp", "native_rdma", "nccl"], default="tcp")
     parser.add_argument("--native-rdma-device", default="mlx5_0")
     parser.add_argument("--native-rdma-gid-index", type=int, default=0)
     parser.add_argument("--native-rdma-ib-port", type=int, default=1)
@@ -40,7 +41,9 @@ def parse_args():
     parser.add_argument("--config", default="")
     parser.add_argument("--gradient-endpoint-dir", default="")
     parser.add_argument("--initialize-only", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--gradient-only", action="store_true")
+    parser.add_argument("--parkable", action="store_true")
+    return parser.parse_args(argv)
 
 
 def _load_payload_file(path: Path, *, worker_id: str, target_core_id: str, args) -> GradientPayload | None:
@@ -94,22 +97,17 @@ def _touch_ready(task_dir: Path, worker_id: str, snapshot_path: str, receipt=Non
 
 def _install_state_and_prepare(args, engine, snapshot):
     receipt = engine.load_elastic_state_snapshot(
-        snapshot, target_core_id=args.target_core_id,
-        replica_rank=int(os.environ.get("RANK", "0")))
+        snapshot, target_core_id=args.target_core_id, replica_rank=int(os.environ.get("RANK", "0")))
     engine.prepare_elastic_gradient_communication()
     return receipt
 
 
-def _initialize_megatron_worker(args):
-    if not args.config:
+def _replica_config(path, width):
+    if not path:
         raise ValueError("--config is required for --worker-mode megatron_core")
     from RL_Framework.config import AsyncRLConfig
-    from RL_Framework.engine.train_factory import create_train_engine
 
-    config = AsyncRLConfig.from_yaml(args.config)
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA worker requested but CUDA is unavailable")
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    config = AsyncRLConfig.from_yaml(path)
     if config.train_backend != "megatron_core":
         raise ValueError("elastic hybrid workers currently require Megatron-Core")
     model_width = (int(getattr(config, "train_tp_size", 1))
@@ -117,7 +115,7 @@ def _initialize_megatron_worker(args):
                    * int(getattr(config, "train_cp_size", 1)))
     expert_width = int(getattr(config, "train_ep_size", 1))
     replica_world = model_width * expert_width
-    launched_world = int(os.environ.get("WORLD_SIZE", getattr(args, "replica_world_size", replica_world)))
+    launched_world = int(os.environ.get("WORLD_SIZE", width or replica_world))
     if launched_world != replica_world:
         raise ValueError(f"Hybrid launch must contain one complete model replica: {launched_world} != {replica_world}")
     # In MCore, EP subdivides the dense-DP dimension. One dense replica uses
@@ -125,8 +123,27 @@ def _initialize_megatron_worker(args):
     config.train_dp_size = expert_width
     config.train_gpus = replica_world
     config.tp_size = int(getattr(config, "train_tp_size", 1))
+    return config
+
+
+def _initialize_megatron_worker(args):
+    from RL_Framework.engine.train_factory import create_train_engine
+
+    config = _replica_config(args.config, getattr(args, "replica_world_size", None))
+    expert_width = config.train_dp_size
+    launched_world = config.train_gpus
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA worker requested but CUDA is unavailable")
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     engine = create_train_engine(config)
-    engine.initialize(max_seq_length=config.max_seq_length)
+    if getattr(args, "parkable", False):
+        # Logical loan owners change on every borrow. This process keeps its
+        # receiver store and NCCL pair until the node controller shuts it down.
+        engine._native_runtime_id = os.environ["LIBRA_HYBRID_LAUNCH_OWNER"]
+    if getattr(args, "gradient_only", False):
+        engine.initialize(max_seq_length=config.max_seq_length, gradient_only=True)
+    else:
+        engine.initialize(max_seq_length=config.max_seq_length)
     actual = engine.get_parallel_state()
     if int(actual["train_dp"]) != expert_width or int(getattr(engine, "world_size", launched_world)) != launched_world:
         raise RuntimeError("Hybrid factory initialized a different replica topology")
@@ -140,6 +157,7 @@ def _initialize_megatron_worker(args):
     else:
         _install_state_and_prepare(args, engine, args.snapshot_path)
     engine.hybrid_lockstep_gradient_sync = bool(getattr(config.global_resource_planner, "hybrid_lockstep_gradient_sync", True))
+    engine.elastic_gradients_on_device = getattr(args, "gradient_transport", "tcp") == "nccl"
     return engine
 
 
@@ -167,7 +185,7 @@ def _gradient_client(args, endpoint_data):
     return ElasticGradientClient(endpoint)
 
 
-def _prepare_training_task(engine, data):
+def _check_training_task(engine, data):
     """Check the task's policy contract before recomputing its local anchor."""
     objective = getattr(engine, "grpo_objective", "legacy")
     if data.get("grpo_objective", "legacy") != objective:
@@ -175,15 +193,85 @@ def _prepare_training_task(engine, data):
     if objective == "decoupled":
         if int(data["state_version"]) != engine.optimizer_revision:
             raise ValueError("Hybrid anchor requires the task's installed optimizer revision")
-    engine.recompute_logprobs(data["trajectories"])
 
 
-def main():
-    args = parse_args()
+def _held_groups(engine, group, channel, args):
+    sequence = 1
+    while group is not None:
+        engine.recompute_logprobs(group)
+        yield group
+        if int(os.environ.get("RANK", "0")) == 0:
+            channel.request(sequence)
+        group = channel.wait_for_reply(sequence, min(args.poll_interval, .05))
+        sequence += 1
+
+
+def _retire_task(task_path, channel=None):
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+    if int(os.environ.get("RANK", "0")) == 0:
+        task_path.rename(task_path.with_suffix(task_path.suffix + ".done"))
+        if channel is not None:
+            channel.cleanup()
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+
+
+def main(args=None):
+    if args is None:
+        args = parse_args()
+    if getattr(args, "gradient_only", False) and args.worker_mode != "megatron_core":
+        raise ValueError("--gradient-only requires --worker-mode megatron_core")
+    native_gradients = args.gradient_transport == "nccl"
+    if native_gradients and (not args.gradient_only or args.payload_file):
+        raise ValueError("NCCL gradients require a gradient-only Megatron worker with a native weight session")
+    if getattr(args, "parkable", False) and not native_gradients:
+        raise ValueError("a parked Hybrid requires bidirectional NCCL")
     snapshot = args.snapshot_path
     if not snapshot.startswith("ehp://") and not Path(snapshot).exists() and not args.initialize_only:
         raise FileNotFoundError(f"snapshot does not exist: {snapshot}")
     engine = _initialize_megatron_worker(args) if args.worker_mode == "megatron_core" else None
+    if not getattr(args, "parkable", False):
+        return _serve_tasks(args, engine)
+
+    from RL_Framework.infra.elastic.parked_runtime import ParkedStorage, loan_directory
+    from RL_Framework.infra.elastic.runtime_boundary import read_record, write_record
+
+    storage = None
+    rank = int(os.environ["RANK"])
+    try:
+        while True:
+            identity = worker_identity()
+            directory = loan_directory(args.task_dir, identity["launch_owner"])
+            command = _serve_tasks(args, engine, directory)
+            if command != "park":
+                break
+            if storage is None:
+                storage = ParkedStorage(engine)
+            storage.park(engine)
+            write_record(directory / f"parked-{rank}.json", dict(**identity, rank=rank, pid=os.getpid()))
+            while not (request := read_record(directory / "wake.json")):
+                if (directory / "shutdown").exists():
+                    return
+                time.sleep(.05)
+            os.environ.update({"LIBRA_HYBRID_" + key.upper(): str(request[key]) for key in identity})
+            args = parse_args(request["worker_argv"])
+            storage.wake()
+            _install_state_and_prepare(args, engine, args.snapshot_path)
+    finally:
+        from RL_Framework.infra.sync.nccl_weight_sync import clear_communicator_cache
+
+        engine.close_elastic_communication_domain()
+        clear_communicator_cache()
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+def _serve_tasks(args, engine, residency=None):
+    snapshot = args.snapshot_path
+    native_gradients = args.gradient_transport == "nccl"
+    if native_gradients:
+        from RL_Framework.infra.elastic.native_nccl import send_gradients
     if args.initialize_only:
         _touch_ready(Path(args.task_dir), args.worker_id, str(snapshot))
         return
@@ -210,7 +298,8 @@ def main():
         )
     else:
         client = ElasticGradientClient(endpoint)
-    if engine is not None and args.gradient_transport == "native_rdma" and getattr(engine, "hybrid_lockstep_gradient_sync", True):
+    if engine is not None and args.gradient_transport == "native_rdma" and (
+            getattr(engine, "gradient_only", False) or getattr(engine, "hybrid_lockstep_gradient_sync", True)):
         raise RuntimeError("lockstep EHP requires TCP GradientUpdate ACK; native_rdma transport is one-way")
     if args.payload_file:
         payload = _load_payload_file(Path(args.payload_file), worker_id=args.worker_id, target_core_id=args.target_core_id, args=args)
@@ -227,54 +316,80 @@ def main():
     while True:
         tasks = sorted(task_dir.glob(f"{args.worker_id}.*.pt"))
         if not tasks:
+            if residency is not None:
+                if (residency / "shutdown").exists():
+                    return
+                if (residency / "park").exists():
+                    return "park"
             time.sleep(args.poll_interval)
             continue
         for task_path in tasks:
+            owns_task = True
+            channel = None
             try:
                 data = torch.load(task_path, map_location="cpu", weights_only=False)
                 if isinstance(data, dict):
+                    owns_task = False
                     worker_identity(data)
+                    owns_task = True
                 if isinstance(data, dict) and data.get("shutdown"):
-                    task_path.rename(task_path.with_suffix(task_path.suffix + ".done"))
+                    _retire_task(task_path)
                     return
                 if engine is not None and isinstance(data, dict) and data.get("install_state"):
                     installed_snapshot = str(data["snapshot_path"])
                     receipt = _install_state_and_prepare(args, engine, installed_snapshot)
                     snapshot = installed_snapshot
                     _touch_ready(task_dir, args.worker_id, snapshot, receipt)
-                    if torch.distributed.is_initialized():
-                        torch.distributed.barrier()
-                    if int(os.environ.get("RANK", "0")) == 0:
-                        task_path.rename(task_path.with_suffix(task_path.suffix + ".done"))
-                    if torch.distributed.is_initialized():
-                        torch.distributed.barrier()
+                    _retire_task(task_path)
                     continue
                 if engine is not None and isinstance(data, dict) and "trajectories" in data:
                     task_snapshot = str(data.get("snapshot_path", ""))
                     if task_snapshot and task_snapshot != str(snapshot):
                         _install_state_and_prepare(args, engine, task_snapshot)
                         snapshot = task_snapshot
-                    data["trajectories"] = [dict(row) for row in data["trajectories"]]
-                    _prepare_training_task(engine, data)
-                    payload = engine.compute_elastic_gradient_payload(data["trajectories"], worker_id=args.replica_id or args.worker_id, target_core_id=args.target_core_id, step=int(data["step"]), state_version=int(data["state_version"]), membership_epoch=int(data["membership_epoch"]), global_sample_count=int(data.get("global_sample_count", 0)))
+                    _check_training_task(engine, data)
+                    group = [dict(row) for row in data.pop("trajectories")]
+                    metadata = dict(worker_id=args.replica_id or args.worker_id,
+                                    target_core_id=args.target_core_id, step=int(data["step"]),
+                                    state_version=int(data["state_version"]),
+                                    membership_epoch=int(data["membership_epoch"]),
+                                    global_sample_count=int(data.get("global_sample_count", 0)))
+                    if data.get("claim_groups"):
+                        channel = HeldGroupChannel(task_path, data)
+                        groups = _held_groups(engine, group, channel, args)
+                        payload = engine.compute_elastic_grouped_gradient_payload(groups, **metadata)
+                    else:
+                        engine.recompute_logprobs(group)
+                        payload = engine.compute_elastic_gradient_payload(group, **metadata)
                 else:
                     payload = _load_payload_file(task_path, worker_id=args.worker_id, target_core_id=args.target_core_id, args=args)
                 if payload is not None:
-                    expect_update = bool(engine is not None and getattr(engine, "hybrid_lockstep_gradient_sync", True))
-                    update = client.send(payload, expect_update=expect_update)
-                    if expect_update and update is None:
-                        raise RuntimeError("Hybrid did not receive its required post-AllReduce update")
-                    if update is not None:
-                        if update.replica_id != payload.replica_id or update.step != payload.step or update.membership_epoch != payload.membership_epoch or update.state_version != payload.state_version + 1:
-                            raise RuntimeError("received mismatched post-AllReduce update")
-                        engine.apply_elastic_gradient_update(update.tensors, state_version=update.state_version)
-                if torch.distributed.is_initialized():
-                    torch.distributed.barrier()
-                if int(os.environ.get("RANK", "0")) == 0:
-                    task_path.rename(task_path.with_suffix(task_path.suffix + ".done"))
-                if torch.distributed.is_initialized():
-                    torch.distributed.barrier()
+                    gradient_only = getattr(engine, "gradient_only", False)
+                    expect_update = engine is not None and (gradient_only or getattr(engine, "hybrid_lockstep_gradient_sync", True))
+                    if native_gradients:
+                        update = client.send(
+                            payload, expect_update=expect_update,
+                            nccl_session=engine._elastic_state_receipt["nccl_session"],
+                            send_nccl=lambda tensors: send_gradients(engine, tensors),
+                        )
+                    else:
+                        update = client.send(payload, expect_update=expect_update)
+                    if expect_update:
+                        expected_revision = payload.state_version if gradient_only else payload.state_version + 1
+                        if (update is None or update.replica_id != payload.replica_id
+                                or update.step != payload.step or update.membership_epoch != payload.membership_epoch
+                                or update.state_version != expected_revision):
+                            raise RuntimeError("missing or mismatched Core gradient acknowledgement")
+                        if gradient_only:
+                            if update.tensors:
+                                raise RuntimeError("gradient-only delivery cannot return optimizer gradients")
+                        else:
+                            engine.apply_elastic_gradient_update(update.tensors, state_version=update.state_version)
+                _retire_task(task_path, channel)
             except Exception:
+                if not owns_task:
+                    # A cancelled launch must never rename a replacement launch's input.
+                    raise
                 # Only the lane that retires the input writes the diagnostic.
                 try:
                     task_path.rename(task_path.with_suffix(task_path.suffix + ".failed"))

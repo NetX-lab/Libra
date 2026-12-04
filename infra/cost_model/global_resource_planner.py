@@ -772,6 +772,7 @@ class GlobalResourcePlanner:
         config: AsyncRLConfig,
         batch: list[Any] | None = None,
         runtime_metrics: RuntimeResourceMetrics | None = None,
+        allocation_host_gpus: list[int] | None = None,
     ) -> PlannerDecision:
         if batch is not None:
             self.observe_batch(batch)
@@ -841,7 +842,9 @@ class GlobalResourcePlanner:
             or bool(getattr(config.global_resource_planner, "runtime_forced_train_gpus", 0))
             or force_runtime_reconfigure
         )
-        if (self.runtime_capabilities is not None and self.elastic_hybrid_planning_enabled
+        waterlevel = getattr(config.global_resource_planner, "tp4_waterlevel_enabled", False)
+        live_core = self.runtime_capabilities if waterlevel else None
+        if (not waterlevel and self.runtime_capabilities is not None and self.elastic_hybrid_planning_enabled
                 and not explicit_repartition):
             costs = self._member_planning_costs(config, workload)
             current = self._build_current_plan(config, workload, costs=costs)
@@ -870,15 +873,23 @@ class GlobalResourcePlanner:
             ),
         )
         forced_candidate = forced_rollout_tp is not None or forced_train is not None
+        slots = None
+        if live_core:
+            devices = {}
+            for service in config.heterogeneous_rollout.instances:
+                devices.setdefault(service.host, set()).update(service.gpus)
+            slots = [len(gpus) for gpus in devices.values()]
         result = self.optimizer.optimize(
             n_total_gpus=self.n_total_gpus,
             requests=workload,
             B_global=config.batch_size,
-            allowed_train_tp=self.allowed_train_tp,
-            allowed_train_ep=self.allowed_train_ep,
-            allowed_train_pp=self.allowed_train_pp,
-            micro_batch_sizes=self.micro_batch_sizes,
-            fixed_train_gpus=(
+            allocation_host_gpus=allocation_host_gpus,
+            rollout_host_slots=slots,
+            allowed_train_tp=[live_core.tp] if live_core else self.allowed_train_tp,
+            allowed_train_ep=[live_core.ep] if live_core else self.allowed_train_ep,
+            allowed_train_pp=[live_core.pp] if live_core else self.allowed_train_pp,
+            micro_batch_sizes=[config.micro_batch_size] if live_core else self.micro_batch_sizes,
+            fixed_train_gpus=live_core.world_size if live_core else (
                 0
                 if self.initial_allocation_strategy == "grp"
                 else self.fixed_train_gpus
@@ -890,7 +901,7 @@ class GlobalResourcePlanner:
                 config.global_resource_planner.rollout_node_tp_pattern or []
             ),
             train_cp_size=max(1, int(config.train_cp_size or 1)),
-            dp_batch_group_size=max(1, int(config.n_samples or 1)),
+            dp_batch_group_size=1 if waterlevel else max(1, int(config.n_samples or 1)),
             training_sequence_lengths=self._training_workload_lengths(workload, config.batch_size),
             rollout_calls_per_trace=self._rollout_calls_per_trace(config),
         )
@@ -971,6 +982,12 @@ class GlobalResourcePlanner:
         elastic_candidate = candidate
         capabilities = self.runtime_capabilities
         rejected = capabilities.incompatibility(candidate) if capabilities is not None else ""
+        # The ordinary online search has already placed this layout in slots.
+        # Overrides and searches against a new allocation bypass that placement.
+        if slots and not rejected and (forced_candidate or allocation_host_gpus):
+            from .optimizer import fits_rollout_hosts
+            if not fits_rollout_hosts(candidate.rollout_tp_list, slots):
+                rejected = "rollout_layout_does_not_fit_hosts"
         if rejected:
             unconstrained = candidate.to_dict()
             if not forced_candidate:
@@ -1010,7 +1027,7 @@ class GlobalResourcePlanner:
         candidate.reconfiguration_cost_s = self.reconfiguration_cost_s
 
         same_plan = self._same_plan(current, candidate)
-        elastic_signal = self._build_elastic_hybrid_signal(
+        elastic_signal = None if waterlevel else self._build_elastic_hybrid_signal(
             step=step,
             config=config,
             current=current,
