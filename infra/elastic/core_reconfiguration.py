@@ -14,16 +14,20 @@ from RL_Framework.infra.elastic.runtime_boundary import read_record, write_recor
 
 def _run_operation(engine, command, trainer=None):
     operation = command["operation"]
+    weight_args = {"weights_only": True} if command.get("target", {}).get("state_kind") == "weights" else {}
     if operation == "capture":
-        revision = int(engine.capture_elastic_state_snapshot("boundary", "all"))
+        revision = int(engine.capture_elastic_state_snapshot("boundary", "all", **weight_args))
         return {
             "optimizer_revision": revision,
-            "snapshot_uri": engine.get_elastic_state_snapshot_path(revision),
+            "snapshot_uri": engine.get_elastic_state_snapshot_path(revision, **weight_args),
             "lane": engine.get_elastic_lane_state(),
         }
+    if operation == "send_native_weights":
+        from .native_nccl import send_lane
+        return send_lane(engine, command["target"])
     if operation == "release":
         for revision in command.get("revisions", []):
-            engine.release_elastic_state_snapshot(int(revision))
+            engine.release_elastic_state_snapshot(int(revision), **weight_args)
         return {}
     if operation == "publish":
         if trainer is None:
@@ -38,12 +42,15 @@ def _run_operation(engine, command, trainer=None):
             publish_with_consensus(trainer, revision, instance_ids=ids, reopen_restored=False)
             return {"optimizer_revision": revision, "acknowledged": True}
         target["unavailable_rollout_ids"] = ids
-        target["restored_rollout_ids"] = ids
+        held = set(target.get("held_rollout_ids", ()))
+        target["restored_rollout_ids"] = [name for name in ids if name not in held]
         trainer._apply_runtime_reconfiguration_state(target, rebind=False)
         publish_with_consensus(trainer, revision, reopen_restored=False)
         engine.set_version(revision)
         trainer._rebind_rollout_engine_from_config(reason="core_boundary_publication")
         trainer._reopen_restored_rollouts()
+        if "held_rollout_ids" in target:
+            trainer._layout_published_revision = revision
         return {"optimizer_revision": revision, "acknowledged": True}
     raise ValueError(f"unknown collective core operation: {operation}")
 

@@ -82,7 +82,11 @@ def reload_nccl(
     timeout: float,
 ) -> dict:
     """Ask a resident vLLM server to receive weights over NCCL."""
-    endpoint = health_url.rsplit("/", 1)[0] + "/reload_weights_nccl"
+    return post_to_service(health_url, "/reload_weights_nccl", payload, timeout)
+
+
+def post_to_service(health_url, path, payload, timeout):
+    endpoint = health_url.rsplit("/", 1)[0] + path
     request = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -91,8 +95,33 @@ def reload_nccl(
     )
     with urllib.request.urlopen(request, timeout=timeout + 10 if timeout > 0 else None) as response:
         if response.status != 200:
-            raise RuntimeError(f"vLLM NCCL reload returned HTTP {response.status}")
+            raise RuntimeError(f"{path} returned HTTP {response.status}")
         return json.loads(response.read().decode("utf-8"))
+
+
+def wait_for_publication_send(args, control_dir, request):
+    snapshot = request["snapshot_id"]
+    target = args.instance_id
+    payload = dict(
+        snapshot_id=snapshot, server_instance_id=request["expected_service_instance_ids"][target],
+        server_generation=request["expected_service_generations"][target],
+        timeout_seconds=args.ready_timeout,
+        return_owner=request.get("rollout_return_grants", {}).get(target, {}).get("return_owner"),
+    )
+    try:
+        state = post_to_service(args.health_url, "/publication/drain", payload, args.ready_timeout)
+        write_json_atomic(control_dir / f"drained_{target}_{snapshot}.json", state)
+        # Once drained, only the collective coordinator may abort the send.
+        while True:
+            if (control_dir / f"send_{snapshot}").exists():
+                return True
+            if (control_dir / f"abort_{snapshot}").exists():
+                return False
+            time.sleep(max(.05, args.poll_interval))
+    finally:
+        if not (control_dir / f"send_{snapshot}").exists():
+            post_to_service(args.health_url, "/publication/cancel_drain", payload, args.ready_timeout)
+            (control_dir / f"cancelled_{target}_{snapshot}").touch()
 
 
 def stop_process(process: subprocess.Popen | None) -> None:
@@ -228,6 +257,8 @@ def main() -> int:
                     current_version = requested_version
                     reload_started_at = time.time()
                     response: dict = {}
+                    staged = reload_mode == "nccl" and request.get("staged", False)
+                    receiving = not staged
                     try:
                         reload_guard = (
                             node_reload_lock(control_dir)
@@ -237,6 +268,10 @@ def main() -> int:
                         with reload_guard:
                             guard_acquired_at = time.time()
                             if reload_mode == "nccl":
+                                if staged and not wait_for_publication_send(args, control_dir, request):
+                                    current_snapshot, current_session_id = requested_snapshot, requested_session_id
+                                    continue
+                                receiving = True
                                 stopped_at = guard_acquired_at
                                 response = reload_nccl(
                                     args.health_url,
@@ -254,6 +289,8 @@ def main() -> int:
                                         **(dict(session_id=request['nccl_session_id'],
                                             expected_service_instance_id=request['expected_service_instance_ids'][args.instance_id])
                                            if request.get('nccl_session_id') else {}),
+                                        **request.get('rollout_return_grants', {}).get(args.instance_id, {}),
+                                        **({"staged": True} if staged else {}),
                                     },
                                     args.ready_timeout,
                                 )
@@ -283,7 +320,10 @@ def main() -> int:
                                 "failed_at": time.time(),
                             },
                         )
-                        raise
+                        if receiving:
+                            raise
+                        current_snapshot, current_session_id = requested_snapshot, requested_session_id
+                        continue
                     ack_path = control_dir / f"ack_{args.instance_id}_{current_version}.json"
                     ready_at = time.time()
                     write_json_atomic(

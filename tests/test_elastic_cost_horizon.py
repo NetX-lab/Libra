@@ -392,3 +392,26 @@ def test_expansion_prices_only_added_service_and_preserves_existing_replicas(
     assert expand_ab['core_train_s'] == keep['core_train_s']
     assert len(expand_ab['activation_train_s']) == 2 - active
     assert expand_ab['activation_ready_times_s'] == expected_ready_times
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["retain-layout", "apply-layout"])
+def test_waterlevel_search_uses_initialized_core_without_member_estimation(monkeypatch, forced):
+    config, evaluator, current = elastic_fixture()
+    config.global_resource_planner.tp4_waterlevel_enabled = True
+    evaluator.runtime_capabilities = planner.CoreRuntimeCapabilities(world_size=2, tp=2, ep=1, pp=1, dp=1, cp=1)
+    evaluator.warmup_steps = 0
+    evaluator.plan_interval = evaluator.min_history_size = 1
+    evaluator.min_gain_ratio = 100.
+    monkeypatch.setattr(evaluator, "_build_elastic_hybrid_signal",
+                        lambda **kwargs: pytest.fail("cost member forecast ran in waterlevel mode"))
+    if forced:
+        monkeypatch.setenv("GRP_FORCE_ROLLOUT_TP_LIST", "2,2,2")
+    decision = evaluator.plan_if_needed(1, config)
+    assert decision.elastic_hybrid_signal is None
+    assert decision.resource_should_reconfigure is forced
+    assert decision.candidate_plan.train_config.tp == current.train_config.tp
+    assert decision.candidate_plan.train_config.dp == current.train_config.dp
+    if forced:
+        evaluator.apply_plan_to_config(decision.candidate_plan, config)
+        assert config.heterogeneous_rollout.tp_list == [2, 2, 2]
+        assert config.train_gpus == 2

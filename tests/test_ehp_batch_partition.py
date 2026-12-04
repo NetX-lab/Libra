@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from RL_Framework.config import AsyncRLConfig, GlobalResourcePlannerConfig
 from RL_Framework.infra.elastic.batch_partition import (
     complete_group_sample_counts, partition_complete_grpo_groups,
 )
+from RL_Framework.tests.gloo_lifecycle import gloo_process_group
 from RL_Framework.trainer.async_rl_trainer import AsyncRLTrainer
 
 
@@ -145,22 +145,8 @@ def test_actual_train_collects_fixed_batch_and_dispatches_complete_groups(tmp_pa
 
 
 def _gloo_collection_worker(rank, rendezvous, directory):
-    dist.init_process_group("gloo", rank=rank, world_size=4,
-                            init_method=f"file://{rendezvous}", timeout=timedelta(seconds=30))
-    # Gloo's async all-gather destructor can need the GIL to free tensors.
-    # Keep them alive while the Python thread holds the GIL and joins its workers.
-    from torch.distributed import distributed_c10d
-
-    all_gather = distributed_c10d.all_gather
-    collective_tensors = []
-
-    def gather_with_owned_tensors(outputs, tensor, *args, **kwargs):
-        collective_tensors.extend(outputs)
-        collective_tensors.append(tensor)
-        return all_gather(outputs, tensor, *args, **kwargs)
-
-    distributed_c10d.all_gather = gather_with_owned_tensors
-    try:
+    with gloo_process_group(rank=rank, world_size=4, init_method=f"file://{rendezvous}",
+                            timeout=timedelta(seconds=30)):
         path = Path(directory)
         results = []
         # Each case is a separately initialized fixed Core layout. These do
@@ -181,9 +167,6 @@ def _gloo_collection_worker(rank, rendezvous, directory):
         trainer._collect_complete_grpo_batch = lambda generator, count: trajectories("partial", 0 if trainer.train_engine.dp_rank == 1 else count)
         with pytest.raises(RuntimeError, match="incomplete fixed batch"):
             trainer._collect_fixed_global_batch(None, trainer._source_batch_sample_count(), [])
-    finally:
-        distributed_c10d.all_gather = all_gather
-        dist.destroy_process_group()
 
 
 def test_real_gloo_dp_sources_survive_tp_followers(tmp_path):

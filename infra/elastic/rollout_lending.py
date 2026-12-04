@@ -1,14 +1,53 @@
 """Lend complete live rollout engines to EHP without applying a GRP layout."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import combinations
+import hashlib
 import json
 from pathlib import Path
 import time
+import urllib.error
+import urllib.request
 import uuid
+
+
+def _loan_endpoint(meta):
+    host = meta.host if meta.host and meta.host != '0.0.0.0' else '127.0.0.1'
+    return f"http://{host}:{meta.port}"
+
+
+def _loan_status(meta):
+    with urllib.request.urlopen(_loan_endpoint(meta) + '/publication/status', timeout=130) as reply:
+        return json.load(reply)
+
+
+def _loan_service(meta, action, grant, timeout):
+    request = urllib.request.Request(_loan_endpoint(meta) + '/libra/loan/' + action,
+        data=json.dumps(dict(grant, timeout_seconds=timeout)).encode(), method='POST',
+        headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=timeout + 5 if timeout > 0 else None) as reply:
+        return json.load(reply)
+
+
+def _confirm_hot_loan(meta, grant, reply, phase):
+    if (reply.get('failed') or reply.get('closed') is not True or reply.get('loan_phase') != phase
+            or any(reply.get(key) != grant[key] for key in ('server_instance_id', 'server_generation'))
+            or sorted(worker['rank'] for worker in reply.get('loan_workers', ())) != list(range(meta.tp))):
+        raise RuntimeError(f'All TP workers of {meta.instance_id} must confirm {phase}')
+
+
+def _verified_hot_grant(meta, owner):
+    status = _loan_status(meta)
+    if (status.get('sleep_enabled') is not True or status.get('server_generation_verified') is not True
+            or status.get('tp_size') != meta.tp or not status.get('server_instance_id')
+            or type(status.get('server_generation')) is not int):
+        raise RuntimeError(f'No verified level-2 sleep support for {meta.instance_id}')
+    return dict(owner=owner, server_instance_id=status['server_instance_id'],
+                server_generation=status['server_generation'])
 
 
 def _set_unavailable(executor, instance_ids):
@@ -33,6 +72,116 @@ def loan_replica_capacity(instances, selected, width, reserve):
     return sum(len(gpus) // width for gpus in by_host.values())
 
 
+def devices(services):
+    return {(meta.host, int(gpu)) for meta in services for gpu in meta.gpus}
+
+
+def survivor_capacity(cfg, routes):
+    routes = frozenset(routes)
+    capacities = getattr(cfg, "trajectory_capacity_by_routes", {})
+    capacity = capacities.get(",".join(sorted(routes)))
+    if capacity is None and routes == set(getattr(cfg, "tp4_survivor_service_ids", ())):
+        capacity = getattr(cfg, "tp4_survivor_capacity", 0)
+    return int(capacity or 0)
+
+
+@dataclass(frozen=True)
+class WaterlevelCandidate:
+    targets: tuple[str, ...]
+    routes: frozenset[str]
+    replicas: int
+    capacity: int
+    physical: frozenset
+    owners: tuple
+
+    def still_owned(self, executor, blocked):
+        current = executor._process_meta
+        return (not self.physical.intersection(blocked) and all(name in current for name in self.targets)
+                and self.owners == tuple(_owner_key(current[name]) for name in self.targets))
+
+
+def _owner_key(meta):
+    return (meta.instance_id, meta.host, tuple(meta.gpus), meta.port,
+            getattr(meta, "incarnation_id", ""), getattr(meta, "service_generation", None))
+
+
+def choose_waterlevel_candidate(executor, source_routes, blocked_devices=()):
+    """Select once against actual service ownership and each source's usable routes."""
+    cfg = executor.config.global_resource_planner
+    executor._adopt_existing_rollout_processes()
+    owners = executor._process_meta
+    routes = frozenset().union(*source_routes)
+    width = executor._elastic_replica_size_gpus()
+    reserve = cfg.elastic_hybrid_min_rollout_gpus
+    limit = cfg.waterlevel_max_replicas
+    explicit = cfg.tp4_loan_target
+    names = sorted(routes.intersection(owners))
+    all_services = list(owners.values())
+    eligible = []
+    for name in names:
+        meta = owners[name]
+        physical = devices([meta])
+        if (explicit and name != explicit or len(physical) != meta.tp
+                or physical.intersection(blocked_devices)
+                or physical.intersection(devices(other for other in all_services if other is not meta))):
+            continue
+        eligible.append(meta)
+    permitted = {meta.instance_id for meta in eligible}
+    best = None
+    best_score = None
+    # Only combinations with matching measured capacity can be candidates.
+    # Enumerating these directly avoids all subsets of a large TP1 pool.
+    measured = {frozenset(key.split(",")) for key in cfg.trajectory_capacity_by_routes}
+    if cfg.tp4_survivor_service_ids:
+        measured.add(frozenset(cfg.tp4_survivor_service_ids))
+    for survivors in measured:
+        if not survivors < routes or not all(survivors.intersection(source) for source in source_routes):
+            continue
+        targets = tuple(sorted(routes - survivors))
+        if not set(targets) <= permitted:
+            continue
+        selected = [owners[name] for name in targets]
+        capacity = survivor_capacity(cfg, survivors)
+        replicas = min(limit, loan_replica_capacity(all_services, selected, width, reserve))
+        if not capacity or not replicas or any(
+                loan_replica_capacity(all_services, selected[:i] + selected[i+1:], width, reserve) >= replicas
+                for i in range(len(selected))):
+            continue
+        physical = frozenset(devices(selected))
+        score = (-replicas, len(physical), len(targets), targets)
+        if best_score is None or score < best_score:
+            best_score = score
+            best = WaterlevelCandidate(targets, routes, replicas, capacity, physical,
+                                      tuple(_owner_key(meta) for meta in selected))
+    return best
+
+
+def waterlevel_return_targets(executor, *, reclaim_devices=(), reclaim_gpu_count=0):
+    """Close the return set over complete physical services and actual training replicas."""
+    loan = executor._lent_rollout
+    services = {meta.instance_id: devices([meta]) for meta in loan["engines"]}
+    held = set(services)
+    required = set(reclaim_devices).intersection(set.union(*services.values()))
+    if not required and not reclaim_gpu_count:
+        return set()
+    replicas = [set(group) for group in loan["replica_devices"].values()]
+    survivors = set(executor._process_meta) - held
+    best, score = held, None
+    for count in range(1, len(held)):
+        for subset in combinations(sorted(held), count):
+            released = set.union(*(services[name] for name in subset))
+            if len(released) < reclaim_gpu_count or not required <= released:
+                continue
+            if any(group.intersection(released) and not group <= released for group in replicas):
+                continue
+            if not survivor_capacity(executor.config.global_resource_planner, survivors.union(subset)):
+                continue
+            ranking = (len(released), count, subset)
+            if score is None or ranking < score:
+                best, score = set(subset), ranking
+    return best
+
+
 def can_expand_loan(instances, current_ids, target_ids, width):
     """New services must be able to supply the extra full replicas."""
     current, target = set(current_ids), set(target_ids)
@@ -55,7 +204,8 @@ def supports_local_lending(executor):
                       getattr(executor.config, "train_dp_size", 1))
     ranks = getattr(trainer, "_rollout_source_ranks", (0,))
     return (getattr(trainer, "_bounded_rollout_production", True)
-            and sources == 1 and tuple(ranks) == (0,)
+            and ((sources == 1 and tuple(ranks) == (0,)) or
+                 callable(getattr(executor, "_await_source_drains", None)))
             and getattr(scheduling, "scheduler_type", None) == "cmlfq_cost"
             and getattr(scheduling, "cmlfq_kv_backend", None) == "recompute"
             and callable(getattr(scheduler, "withdraw_instances", None))
@@ -121,9 +271,50 @@ def _restart_engines(executor, saved):
     return list(restored)
 
 
+def _recover_uncertain_sleep(executor, pending, meta):
+    name = meta.instance_id
+    grant = pending["hot_grants"][name]
+    state = _loan_status(meta)
+    if (state.get("failed") or state.get("tp_size") != meta.tp
+            or any(state.get(key) != grant[key] for key in ("server_instance_id", "server_generation"))):
+        raise RuntimeError(f"Cannot verify original rollout incarnation for {name}")
+    if (name in pending["sleep_rejected"] and state.get("server_generation_verified") is True
+            and state.get("closed") is False and state["loan_owner_digest"] is None and state["loan_phase"] is None):
+        return
+    phase = state.get("loan_phase")
+    if state.get("loan_owner_digest") != hashlib.sha256(grant["owner"].encode()).hexdigest() or phase not in ("sleeping", "woken"):
+        raise RuntimeError(f"Cannot verify the recorded sleep owner and phase for {name}")
+    _confirm_hot_loan(meta, grant, state, phase)
+    if phase == "woken":
+        executor._rollout_return_grants[name] = grant
+    else:
+        _wake_services(executor, pending, {name})
+
+
 def _rollback_expansion(executor):
     pending = executor._rollout_loan_rollback
     if pending is None:
+        return
+    if "hot_grants" in pending:
+        affected = set(pending["uncertain"] + pending["stopped"])
+        remaining, errors, restored = [], [], []
+        for meta in pending["engines"]:
+            if meta.instance_id in affected:
+                try:
+                    if meta.instance_id in pending["uncertain"]:
+                        _recover_uncertain_sleep(executor, pending, meta)
+                    else:
+                        _wake_services(executor, pending, {meta.instance_id})
+                except Exception as exc:
+                    remaining.append(meta)
+                    errors.append(exc)
+                    continue
+            restored.append(meta)
+        _stage_return(executor.trainer, restored)
+        pending["engines"] = remaining
+        if errors:
+            raise RuntimeError(f"unconfirmed rollout return: {[m.instance_id for m in remaining]}") from errors[0]
+        executor._rollout_loan_rollback = None
         return
     # A failed stop may have signalled a process without proving its exit.
     # Resolve that same ownership before launching replacement CUDA workers.
@@ -149,7 +340,94 @@ def _rollback_expansion(executor):
         executor.dispatcher.resume()
 
 
-def lend_rollout(executor, required_gpu_count, *, instance_ids=None):
+def _lend_hot_services(executor, selected, namespace, slots, pending, on_acquired):
+    """Commit each service after every source and every TP worker acknowledges it."""
+    scheduler = executor.rollout_engine.scheduler
+    timeout = executor.config.global_resource_planner.runtime_drain_timeout_s
+    generation = uuid.uuid4().hex
+    saved = dict(engines=[], slots={}, stopped=[], restored=[], generation=generation,
+                 physical_slots=namespace, hot_grants={}, replica_devices={})
+    pending["hot_grants"] = {}
+    pending["sleep_rejected"] = set()
+    executor._rollout_loan_rollback = pending
+    executor._reserved_loan_routes = None
+
+    def sleep_service(meta):
+        name = meta.instance_id
+        peer_drain = getattr(executor, "_await_source_drains", None)
+        if peer_drain:
+            peer_drain(name)
+        else:
+            indices = [h.index for h in scheduler._instances if h.instance_id == name]
+            scheduler.wait_for_generations(indices, timeout=timeout or None)
+        grant = _verified_hot_grant(meta, generation)
+        pending["hot_grants"][name] = grant
+        pending["uncertain"].append(name)
+        try:
+            reply = _loan_service(meta, "sleep", grant, timeout)
+        except (ConnectionRefusedError, urllib.error.URLError) as exc:
+            # A refusal before HTTP dispatch or the server's explicit 409
+            # cannot turn into a delayed sleep after a healthy status read.
+            if (isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)
+                    or isinstance(exc, urllib.error.HTTPError) and exc.code == 409):
+                pending["sleep_rejected"].add(name)
+            raise
+        _confirm_hot_loan(meta, grant, reply, "sleeping")
+        return grant
+
+    errors = []
+    join_error = None
+    with ThreadPoolExecutor(max_workers=len(selected), thread_name_prefix="rollout-handoff") as pool:
+        futures = {pool.submit(sleep_service, meta): meta for meta in selected}
+        for future in as_completed(futures):
+            meta = futures[future]
+            name = meta.instance_id
+            try:
+                grant = future.result()
+            except Exception as exc:
+                errors.append((name, exc))
+                continue
+            pending["uncertain"].remove(name)
+            pending["engines"] = [m for m in pending["engines"] if m.instance_id != name]
+            saved["engines"].append(meta)
+            saved["stopped"].append(name)
+            saved["hot_grants"][name] = grant
+            for address in devices([meta]):
+                wid = namespace[address]
+                saved["slots"][wid] = slots[wid]
+            executor._lent_rollout = saved
+            if on_acquired is not None and join_error is None:
+                try:
+                    on_acquired(saved)
+                except Exception as exc:
+                    join_error = exc
+
+    if errors:
+        saved["return_after_handoff_error"] = True
+        # Known transferred services stay owned even if an independent target
+        # failed. A ready replica can finish its work before POST releases it.
+        # With no training owner the entire failed handoff can be rolled back.
+        if not saved["replica_devices"]:
+            pending["engines"].extend(saved["engines"])
+            pending["stopped"].extend(saved["stopped"])
+            executor._lent_rollout = None
+        try:
+            _rollback_expansion(executor)
+        except Exception:
+            if on_acquired is None:
+                raise
+            # Uncertain devices remain isolated in the original record. POST
+            # retries before selecting the publication targets.
+        if on_acquired is None:
+            raise RuntimeError(f"rollout handoff failed for {errors[0][0]}") from errors[0][1]
+    else:
+        executor._rollout_loan_rollback = None
+    if join_error is not None:
+        raise join_error
+    return deepcopy(saved["slots"]) if executor._lent_rollout else {}
+
+
+def lend_rollout(executor, required_gpu_count, *, instance_ids=None, on_acquired=None):
     """Grow the loan to a total GPU target without replacing active Hybrids.
 
     Only newly selected whole engines are stopped. Their physical slots become
@@ -168,6 +446,11 @@ def lend_rollout(executor, required_gpu_count, *, instance_ids=None):
         return deepcopy(previous["slots"]) if previous else {}
     if getattr(executor, "_rollout_loan_rollback", None):
         raise RuntimeError("an incomplete rollout loan expansion must be recovered before retry")
+    cfg = executor.config.global_resource_planner
+    hot = getattr(cfg, "tp4_waterlevel_enabled", False)
+    if hot and (executor._reserved_loan_routes != target_ids
+                or not supports_local_lending(executor)):
+        raise RuntimeError("hot handoff requires ownership of the reserved rollout routes")
     executor._adopt_existing_rollout_processes()
     selected = _choose_engines(executor, required, target_ids)
     if not selected:
@@ -175,7 +458,7 @@ def lend_rollout(executor, required_gpu_count, *, instance_ids=None):
 
     trainer = getattr(executor, "trainer", None)
     source_ranks = getattr(trainer, "_rollout_source_ranks", ())
-    if any(rank != 0 for rank in source_ranks):
+    if any(rank != 0 for rank in source_ranks) and not hot:
         coord_id = executor._active_runtime_coord_id
         if not coord_id or executor._peer_drain_completed_coord_id != coord_id:
             raise RuntimeError("rollout loan requires peer source drain before stopping shared services")
@@ -194,6 +477,8 @@ def lend_rollout(executor, required_gpu_count, *, instance_ids=None):
                "readiness": {handle.instance_id: handle.is_ready
                              for handle in getattr(scheduler, "_instances", [])
                              if handle.instance_id in selected_ids}}
+    if hot:
+        return _lend_hot_services(executor, selected, namespace, slots, pending, on_acquired)
     executor._rollout_loan_rollback = pending
     dispatcher = getattr(executor, "dispatcher", None)
     timeout = float(executor.config.global_resource_planner.runtime_drain_timeout_s)
@@ -220,8 +505,7 @@ def lend_rollout(executor, required_gpu_count, *, instance_ids=None):
             _set_unavailable(executor, selected_ids)
         for meta in selected:
             pending["uncertain"].append(meta.instance_id)
-            stopped = executor._stop_rollout_process(meta.instance_id)
-            if not stopped:
+            if not executor._stop_rollout_process(meta.instance_id):
                 raise RuntimeError(f"rollout stop did not confirm ownership: {meta.instance_id}")
             pending["stopped"].append(meta.instance_id)
             pending["uncertain"].remove(meta.instance_id)
@@ -266,14 +550,15 @@ def wait_hybrid_stopped(executor, worker_id, request_id=None):
         if done.exists():
             record = json.loads(done.read_text())
             if ((request_id is None or record.get("request_id") == request_id)
-                    and record.get("worker_id") == worker_id and record.get("exited") is True):
+                    and record.get("worker_id") == worker_id
+                    and (record.get("exited") is True or record.get("parked") is True)):
                 return record
         if time.monotonic() >= deadline:
             raise TimeoutError(f"hybrid exit not acknowledged: {worker_id}")
         time.sleep(.05)
 
 
-def return_rollout(executor):
+def return_rollout(executor, instance_ids=None):
     """Restart borrowed allocations only after Hybrid stop acknowledgements.
 
     Returned engines remain unavailable until the caller publishes the current
@@ -283,7 +568,11 @@ def return_rollout(executor):
     saved = executor._lent_rollout
     if not saved:
         return []
-    physical = {(meta.host, int(gpu)) for meta in saved["engines"] for gpu in meta.gpus}
+    selected = [meta for meta in saved["engines"] if instance_ids is None or meta.instance_id in instance_ids]
+    released_ids = {meta.instance_id for meta in selected}
+    physical = devices(selected)
+    returned_slots = {wid for wid, slot in saved["slots"].items()
+                      if (slot["host"], int(slot["gpus"][0])) in physical}
     for worker_id, meta in list(executor._hybrid_worker_meta.items()):
         if not any((meta.host, int(gpu)) in physical for gpu in meta.gpus):
             continue
@@ -291,10 +580,13 @@ def return_rollout(executor):
         # a local process wait) completes. It also withdraws replica aliases.
         if worker_id in executor._hybrid_worker_meta:
             executor.wait_for_hybrid_training_tasks(worker_id)
-            executor._stop_hybrid_worker_process(worker_id)
+            if "hot_grants" in saved and executor.config.global_resource_planner.tp4_loan_target:
+                executor._stop_hybrid_worker_process(worker_id, park=True)
+            else:
+                executor._stop_hybrid_worker_process(worker_id)
     # A preceding pool release may already have withdrawn the local metadata.
     directory = Path(executor._hybrid_worker_control_dir())
-    for worker_id in saved["slots"]:
+    for worker_id in returned_slots:
         for suffix in ("json", "running"):
             pending = directory / f".stop_{worker_id}.{suffix}"
             try:
@@ -302,14 +594,55 @@ def return_rollout(executor):
             except FileNotFoundError:
                 continue
             wait_hybrid_stopped(executor, worker_id, request.get("request_id"))
-    _set_unavailable(executor, {meta.instance_id for meta in saved["engines"]})
-    restored = _restart_engines(executor, saved)
-    executor._lent_rollout = None
-    trainer = getattr(executor, "trainer", None)
-    if trainer is not None:
-        from .rollout_lifecycle import apply_availability
-        pending = set(getattr(trainer, "_restored_rollouts_pending_publication", ()))
-        pending.update(meta.instance_id for meta in restored)
-        trainer._restored_rollouts_pending_publication = pending
-        apply_availability(trainer, pending)
+    _set_unavailable(executor, released_ids)
+    if "hot_grants" in saved:
+        restored = _wake_services(executor, saved, released_ids)
+    else:
+        restored = _restart_engines(executor, saved)
+    if released_ids == {meta.instance_id for meta in saved["engines"]}:
+        executor._lent_rollout = None
+    else:
+        saved["engines"] = [meta for meta in saved["engines"] if meta.instance_id not in released_ids]
+        saved["stopped"] = [name for name in saved["stopped"] if name not in released_ids]
+        for name in released_ids:
+            saved["hot_grants"].pop(name)
+        for wid in returned_slots:
+            saved["slots"].pop(wid)
+        saved["replica_devices"] = {wid: group for wid, group in saved["replica_devices"].items()
+                                   if not physical.intersection(group)}
+    executor._cluster_swap_training_slots = deepcopy(saved["slots"]) if executor._lent_rollout else {}
+    if getattr(executor, "trainer", None) is not None:
+        _stage_return(executor.trainer, restored)
     return restored
+
+
+def _stage_return(trainer, restored):
+    from .rollout_lifecycle import apply_availability
+
+    pending = set(getattr(trainer, "_restored_rollouts_pending_publication", ()))
+    pending.update(meta.instance_id for meta in restored)
+    trainer._restored_rollouts_pending_publication = pending
+    apply_availability(trainer, set(getattr(trainer, "_rollout_unavailable_ids", ())) | pending)
+
+
+def _wake_services(executor, record, targets):
+    restored = []
+    for meta in record["engines"]:
+        name = meta.instance_id
+        if name not in targets:
+            continue
+        grant = record["hot_grants"][name]
+        if executor._rollout_return_grants.get(name) != grant:
+            reply = _loan_service(meta, "wake", grant, executor.config.global_resource_planner.vllm_ready_timeout_s)
+            _confirm_hot_loan(meta, grant, reply, "woken")
+            executor._rollout_return_grants[name] = grant
+        restored.append(executor._process_meta[name])
+    return restored
+
+
+def cancel_reserved_routes(executor):
+    if executor._reserved_loan_routes:
+        # Even services whose sleep was never requested remain closed until
+        # the next publication confirms the current version on every target.
+        _stage_return(executor.trainer, [executor._process_meta[name] for name in executor._reserved_loan_routes])
+        executor._reserved_loan_routes = None

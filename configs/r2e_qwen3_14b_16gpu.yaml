@@ -95,7 +95,14 @@ heterogeneous_rollout:
   vllm_base_port: 8000
   max_model_len: 8192
   gpu_memory_utilization: 0.9
-  instances: []
+  instances:
+    - {instance_id: rollout-0, tp: 4}
+    - {instance_id: rollout-1, tp: 2}
+    - {instance_id: rollout-2, tp: 2}
+    - {instance_id: rollout-3, tp: 1}
+    - {instance_id: rollout-4, tp: 1}
+    - {instance_id: rollout-5, tp: 1}
+    - {instance_id: rollout-6, tp: 1}
   scheduling:
     scheduler_type: cmlfq_cost
     cmlfq_kv_backend: recompute
@@ -153,7 +160,6 @@ global_resource_planner:
   elastic_hybrid_require_planner_signal: true
   decouple_communication_domains: true
   elastic_hybrid_require_isolated_ccl: true
-  elastic_hybrid_replica_size_gpus: 4
   elastic_hybrid_min_rollout_gpus: 4
   hybrid_worker_task_dir: resource/elastic-tasks
   hybrid_worker_remote_control_enabled: true

@@ -1,0 +1,20 @@
+# One TP4 Core can borrow two TP4 Hybrid replicas for complete GRPO groups.
+base_config: r2e_qwen3_14b_16gpu.yaml
+total_steps: 100
+eval_interval: 20
+global_resource_planner:
+  tp4_waterlevel_enabled: true
+  tp4_borrow_threshold: 80
+  tp4_retain_threshold: 80
+  waterlevel_max_replicas: 2
+  gradient_transport_backend: nccl
+  initial_allocation_strategy: grp
+  min_train_gpus: 4
+  min_rollout_gpus: 12
+  allowed_train_tp: [4]
+  rollout_node_tp_pattern: [4, 2, 2, 1, 1, 1, 1]
+  # Outstanding trajectories supported by the services that still generate.
+  trajectory_capacity_by_routes:
+    rollout-3,rollout-4,rollout-5,rollout-6: 192
+    rollout-1,rollout-2,rollout-3,rollout-4,rollout-5,rollout-6: 80
+    rollout-0,rollout-3,rollout-4,rollout-5,rollout-6: 64

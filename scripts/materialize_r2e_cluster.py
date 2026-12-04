@@ -22,7 +22,7 @@ def _hosts(hosts, gpus_per_host):
     return result
 
 
-def _materialize(config, hosts, gpus_per_host):
+def _materialize(config, hosts, gpus_per_host, *, configured=False):
     """Bind a selected logical partition to disjoint physical GPU slots."""
     planned = deepcopy(config)
     hosts = _hosts(hosts, gpus_per_host)
@@ -49,15 +49,20 @@ def _materialize(config, hosts, gpus_per_host):
         raise ValueError("Rollout instance IDs must be globally unique")
     # Allocate large engines first so a valid TP4/TP2/TP1 partition cannot be
     # fragmented by the optimizer's presentation order. Keep instance order/ID.
-    for instance in sorted(instances, key=lambda item: int(item.tp), reverse=True):
+    for instance in sorted(instances, key=lambda item: (
+            not (configured and item.host and item.gpus), not (configured and item.host), -int(item.tp))):
         tp = int(instance.tp)
         if tp < 1 or tp > gpus_per_host:
             raise ValueError("Every rollout TP engine must fit within one allocated host")
-        host = next((host for host, available in pools.items() if len(available) >= tp), None)
-        if host is None:
+        host = instance.host if configured and instance.host else next(
+            (host for host, available in pools.items() if len(available) >= tp), None)
+        if host not in pools:
             raise ValueError("The rollout TP partition cannot be packed into allocated GPU slots")
-        instance.host, instance.gpus = host, pools[host][:tp]
-        del pools[host][:tp]
+        devices = list(instance.gpus) if configured and instance.gpus else pools[host][:tp]
+        if len(set(devices)) != tp or len(devices) != tp or not set(devices).issubset(pools[host]):
+            raise ValueError(f"Invalid or overlapping configured GPU placement for {instance.instance_id}")
+        instance.host, instance.gpus = host, devices
+        pools[host] = [gpu for gpu in pools[host] if gpu not in devices]
     if any(pools.values()):
         raise ValueError("The rollout plan left allocated GPUs unused")
     # Ports only need to be unique within a host; assign globally unique ones
@@ -66,7 +71,11 @@ def _materialize(config, hosts, gpus_per_host):
     if not 0 < base_port <= 65535 - len(instances) + 1:
         raise ValueError("The configured rollout port range is invalid")
     for index, instance in enumerate(instances):
-        instance.port = base_port + index
+        if not configured or not instance.port:
+            instance.port = base_port + index
+    endpoints = {(instance.host, instance.port) for instance in instances}
+    if len(endpoints) != len(instances) or any(not 0 < port < 65536 for _, port in endpoints):
+        raise ValueError("Invalid or duplicate rollout endpoint")
     planned.num_nodes = len(train_hosts)  # torchrun Core nodes, not Slurm nodes.
     planned.gpus_per_node_override = gpus_per_host
     planned.train_gpus_per_node = min(gpus_per_host, int(planned.train_gpus))
@@ -78,7 +87,7 @@ def _materialize(config, hosts, gpus_per_host):
     hetero.available_gpus = list(range(gpus_per_host))  # IDs are host-local.
     planned.vllm_num_instances = len(instances)
     planned.vllm_endpoints = ",".join(f"{item.host}:{item.port}" for item in instances)
-    placement = dict(strategy="grp", allocation_hosts=hosts, allocation_nodes=len(hosts),
+    placement = dict(strategy="configured" if configured else "grp", allocation_hosts=hosts, allocation_nodes=len(hosts),
         n_total_gpus=total, gpus_per_host=gpus_per_host,
         train_hosts=train_hosts, rollout_hosts=rollout_hosts,
         rollout_controller_hosts=list(rollout_hosts),
@@ -103,16 +112,25 @@ def seed_cluster_config(config, hosts, gpus_per_host=4):
     planner.initial_allocation_strategy = "grp"
     planner.initial_allocation_applied = False
     planner.fixed_train_gpus = 0
-    core_unit = min(gpus_per_host, int(seeded.train_gpus))
-    planner.allocation_granularity_gpus = max(core_unit, int(planner.allocation_granularity_gpus))
-    planner.min_train_gpus = max(core_unit, int(planner.min_train_gpus))
-    # TP degrees greater than a physical node were never launchable in this
-    # cluster entry; reject them rather than silently shrinking the search.
-    allowed = planner.allowed_rollout_tp or [1, 2, 4, 8]
-    if not any(0 < int(tp) <= gpus_per_host for tp in allowed):
+    allowed = [tp for tp in planner.allowed_rollout_tp or [1, 2, 4, 8] if 0 < tp <= gpus_per_host]
+    if not allowed:
         raise ValueError("The rollout search has no host-local TP degree")
-    if any(int(tp) > gpus_per_host for tp in allowed):
-        raise ValueError("The rollout TP search includes degrees wider than one host")
+    planner.allowed_rollout_tp = allowed
+    if seeded.train_backend == "megatron_core" and seeded.megatron_model_family == "default":
+        if planner.allowed_train_pp and 1 not in planner.allowed_train_pp:
+            raise ValueError("The selected Megatron-Core backend requires a PP=1 candidate")
+        planner.allowed_train_pp = [1]
+    if planner.tp4_waterlevel_enabled:
+        if planner.allowed_train_ep and 1 not in planner.allowed_train_ep:
+            raise ValueError("Gradient-only Megatron-Core requires an EP=1 candidate")
+        planner.allowed_train_ep = [1]
+        choices = planner.allowed_train_tp or [1, 2, 4, 8]
+        width = planner.elastic_hybrid_replica_size_gpus
+        planner.allowed_train_tp = [tp for tp in choices if 0 < tp <= gpus_per_host
+                                    and tp % seeded.expert_tensor_parallel_size == 0
+                                    and (not width or tp == width)]
+        if not planner.allowed_train_tp:
+            raise ValueError("The complete configured Hybrid replica must fit on one host")
     existing = list(seeded.heterogeneous_rollout.instances)
     pattern = []
     if existing:
@@ -122,9 +140,7 @@ def seed_cluster_config(config, hosts, gpus_per_host=4):
         preferred = max(int(tp) for tp in allowed if 0 < int(tp) <= gpus_per_host
                         and gpus_per_host % int(tp) == 0)
         pattern = [preferred] * (gpus_per_host // preferred)
-    if existing and sum(int(item.tp) for item in existing) == seeded.rollout_gpus:
-        degrees = [int(item.tp) for item in existing]
-    else:
+    if not existing or sum(int(item.tp) for item in existing) != seeded.rollout_gpus:
         count, remaining = divmod(seeded.rollout_gpus, gpus_per_host)
         degrees = pattern * count
         while remaining:
@@ -133,15 +149,15 @@ def seed_cluster_config(config, hosts, gpus_per_host=4):
                 raise ValueError("The rollout search cannot cover the remaining GPU slots")
             degrees.append(tp)
             remaining -= tp
-    seeded.heterogeneous_rollout.instances = [HeterogeneousInstanceConfig(
-        instance_id=f"seed_tp{tp}_{index}", tp=tp, gpus=list(range(tp)))
-        for index, tp in enumerate(degrees)]
+        seeded.heterogeneous_rollout.instances = [HeterogeneousInstanceConfig(
+            instance_id=f"seed_tp{tp}_{index}", tp=tp, gpus=list(range(tp)))
+            for index, tp in enumerate(degrees)]
     return _materialize(seeded, hosts, gpus_per_host)[0]
 
 
-def materialize_planned_cluster(config, hosts, gpus_per_host=4):
+def materialize_planned_cluster(config, hosts, gpus_per_host=4, *, configured=False):
     """Materialize a GRP-selected configuration without changing its decisions."""
-    return _materialize(config, hosts, gpus_per_host)
+    return _materialize(config, hosts, gpus_per_host, configured=configured)
 
 
 def materialize_cluster(config, hosts, *, history, gpus_per_host=4):

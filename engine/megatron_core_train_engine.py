@@ -8,6 +8,8 @@ import json
 import uuid
 import threading
 import time
+from collections.abc import Iterable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,7 @@ class MegatronCoreTrainEngine:
         recompute_num_layers: int = 1,
         sync_path: str = "./logs/async_rl_weights",
         grpo_objective: str = "legacy",
+        hybrid_weight_transport: str = "tcp",
     ):
         if grpo_objective not in {"legacy", "decoupled"}:
             raise ValueError(f"Unknown grpo_objective: {grpo_objective}")
@@ -121,8 +124,13 @@ class MegatronCoreTrainEngine:
         self.is_main_process = self.rank == 0
         self.current_version = 0
         self.optimizer_revision = 0
+        if hybrid_weight_transport not in {"tcp", "nccl"}:
+            raise ValueError(f"Unknown native Hybrid weight transport: {hybrid_weight_transport}")
+        self.hybrid_weight_transport = hybrid_weight_transport
+        self._native_weight_snapshots = {}
         self._elastic_state_server = None
         self._elastic_snapshot_urls = {}
+        self._elastic_model_lock = threading.RLock()
         self._elastic_batch_partition = None
         self._elastic_expected_state_version = 0
         self._elastic_seen_payloads = set()
@@ -131,6 +139,7 @@ class MegatronCoreTrainEngine:
         self.provider = None
         self.model: list[Any] = []
         self.optimizer = None
+        self.gradient_only = False
         self.tokenizer = None
         self.max_seq_length = 0
         self.elastic_gradient_domain: InterReplicaGradientDomain | None = None
@@ -157,6 +166,7 @@ class MegatronCoreTrainEngine:
         self,
         max_seq_length: int = 2048,
         initialize_optimizer: bool = True,
+        *, gradient_only: bool = False,
     ):
         def init_phase(name: str) -> None:
             print(
@@ -165,6 +175,12 @@ class MegatronCoreTrainEngine:
             )
 
         init_phase("start")
+        self.gradient_only = gradient_only
+        if gradient_only:
+            if self.world_size != self.train_tp_size or self.train_ep_size != 1 or self.train_cp_size != 1:
+                raise ValueError("gradient-only Hybrid requires dense TP with DP, EP and CP equal to one")
+            initialize_optimizer = False
+            self.use_distributed_optimizer = False
         if not 0.0 <= self.optimizer_offload_fraction <= 1.0:
             raise ValueError("optimizer_offload_fraction must be between 0 and 1")
         if (
@@ -214,7 +230,9 @@ class MegatronCoreTrainEngine:
         self.bridge = self._load_bridge(AutoBridge)
         init_phase("bridge_load_complete")
         init_phase("provider_build_start")
-        self.provider = self.bridge.to_megatron_provider(load_weights=True)
+        self.provider = self.bridge.to_megatron_provider(load_weights=not gradient_only)
+        if gradient_only:
+            self.provider.perform_initialization = False
         if not self.use_transformer_engine:
             self.provider.transformer_layer_spec = torch_sdpa_layer_spec
         self._configure_provider(max_seq_length)
@@ -238,15 +256,16 @@ class MegatronCoreTrainEngine:
         )
         self.model = self.provider.provide_distributed_model(
             ddp_config=ddp_config,
-            wrap_with_ddp=initialize_optimizer,
+            wrap_with_ddp=initialize_optimizer or gradient_only,
             bf16=True,
             use_cpu_initialization=self.use_cpu_initialization,
             data_parallel_random_init=False,
         )
         init_phase("model_build_complete")
-        self._validate_conversion_coverage()
-        if self.is_main_process:
-            print("MCORE_INIT_PHASE conversion_validation_complete", flush=True)
+        if not gradient_only:
+            self._validate_conversion_coverage()
+            if self.is_main_process:
+                print("MCORE_INIT_PHASE conversion_validation_complete", flush=True)
 
         if initialize_optimizer:
             if self.is_main_process:
@@ -436,18 +455,19 @@ class MegatronCoreTrainEngine:
     def align_distributed_trajectories(
         self,
         trajectories: list[dict[str, Any]],
+        *,
+        shared_shapes: bool = False,
     ) -> list[dict[str, Any]]:
         if not dist.is_initialized() or self.world_size <= 1:
             return trajectories
-        lengths = torch.tensor(
-            [int(item["input_ids"].shape[-1]) for item in trajectories],
-            device=self._device(),
-            dtype=torch.long,
-        )
-        dist.all_reduce(lengths, op=dist.ReduceOp.MAX)
+        lengths = [int(item["input_ids"].shape[-1]) for item in trajectories]
+        if not shared_shapes:
+            distributed_lengths = torch.tensor(lengths, device=self._device(), dtype=torch.long)
+            dist.all_reduce(distributed_lengths, op=dist.ReduceOp.MAX)
+            lengths = distributed_lengths.tolist()
         alignment = self._sequence_parallel_alignment()
         pad_token_id = int(self.tokenizer.pad_token_id)
-        for trajectory, target_length in zip(trajectories, lengths.tolist()):
+        for trajectory, target_length in zip(trajectories, lengths):
             current_length = int(trajectory["input_ids"].shape[-1])
             aligned_length = self._round_sequence_length(int(target_length), alignment)
             pad_width = aligned_length - current_length
@@ -561,8 +581,6 @@ class MegatronCoreTrainEngine:
         trajectories: list[dict[str, Any]],
         ppo_epochs: int = 1,
     ) -> dict[str, float]:
-        from megatron.core.distributed import finalize_model_grads
-
         if is_decoupled(self):
             if ppo_epochs != 1:
                 raise ValueError("Decoupled PPO requires ppo_epochs=1")
@@ -574,34 +592,73 @@ class MegatronCoreTrainEngine:
             self._set_train_mode(True)
             local_stats: list[dict[str, float]] = []
             for micro_batch in micro_batches:
-                logits = self._forward(micro_batch)
-                loss, stats = self._loss(micro_batch, logits)
-                del logits
-                scaled_loss = self.optimizer.scale_loss(
-                    loss * (len(micro_batch["trajectories"]) / max(len(trajectories), 1))
-                    * self._elastic_core_loss_scale()
-                )
-                scaled_loss.backward()
-                del loss, scaled_loss
-                local_stats.append(stats)
+                scale = len(micro_batch["trajectories"]) / max(len(trajectories), 1)
+                local_stats.append(self._backward_core_micro_batch(
+                    micro_batch, scale, core_scale=self._elastic_core_loss_scale(),
+                ))
+            epoch_stats.append(self._finalize_core_update(local_stats))
+        result = self._merge_stats(epoch_stats)
+        result["version"] = self.current_version
+        return result
 
-            finalize_model_grads(self.model)
-            hybrid_stats = self._apply_elastic_inter_replica_gradients()
+    def grpo_update_grouped(
+        self,
+        groups: Iterable[list[dict[str, Any]]],
+        *,
+        global_sample_count: int,
+    ) -> tuple[dict[str, float], float]:
+        """Anchor and accumulate each still-owned group against one fixed revision."""
+        self._zero_grad()
+        revision = self.optimizer_revision
+        # MCore's first collective averages across Core DP lanes.
+        sample_scale = self.get_data_parallel_world_size() / global_sample_count
+        recompute_s = 0.
+        local_stats = []
+        for group in groups:
+            started = time.monotonic()
+            self.recompute_logprobs(group)
+            anchored = time.monotonic()
+            recompute_s += anchored - started
+            if is_decoupled(self):
+                validate_anchor_rows(group, revision)
+            for micro_batch in self._iter_micro_batches(group):
+                scale = len(micro_batch["trajectories"]) * sample_scale
+                local_stats.append(self._backward_core_micro_batch(micro_batch, scale))
+
+        result = self._finalize_core_update(local_stats)
+        result["version"] = self.current_version
+        return result, recompute_s
+
+    def _backward_core_micro_batch(self, micro_batch, scale, *, core_scale=1.0):
+        logits = self._forward(micro_batch)
+        loss, stats = self._loss(micro_batch, logits)
+        del logits
+        scaled_loss = loss * scale
+        if core_scale != 1.0:
+            scaled_loss = scaled_loss * core_scale
+        self.optimizer.scale_loss(scaled_loss).backward()
+        return stats
+
+    def _finalize_core_update(self, local_stats):
+        from megatron.core.distributed import finalize_model_grads
+
+        finalize_model_grads(self.model)
+        hybrid_stats = self._apply_elastic_inter_replica_gradients()
+        grad_norm = self._commit_optimizer_step()
+        merged = self._merge_stats(local_stats + (hybrid_stats or []))
+        # Hybrid adds samples to this update, not additional Core norm observations.
+        merged["n_updates"] = sum(float(item.get("n_updates", 1.0)) for item in local_stats)
+        merged["grad_norm"] = float(grad_norm.detach().item() if isinstance(grad_norm, torch.Tensor)
+                                    else grad_norm or 0.)
+        return self._reduce_stats(merged)
+
+    def _commit_optimizer_step(self):
+        with getattr(self, "_elastic_model_lock", nullcontext()):
             update_successful, grad_norm, _ = self.optimizer.step()
             if not update_successful:
                 raise FloatingPointError("Megatron optimizer rejected the update")
             self.optimizer_revision += 1
-            merged = self._merge_stats(local_stats + (hybrid_stats or []))
-            # Hybrid adds samples to this update, not additional Core norm observations.
-            merged["n_updates"] = sum(float(item.get("n_updates", 1.0)) for item in local_stats)
-            if isinstance(grad_norm, torch.Tensor):
-                merged["grad_norm"] = float(grad_norm.detach().item())
-            else:
-                merged["grad_norm"] = float(grad_norm or 0.0)
-            epoch_stats.append(self._reduce_stats(merged))
-        result = self._merge_stats(epoch_stats)
-        result["version"] = self.current_version
-        return result
+        return grad_norm
 
     def save_weights(self, path: str, version: int):
         if Path(path) != self.checkpoints.sync_path:
@@ -787,7 +844,8 @@ class MegatronCoreTrainEngine:
         if self._elastic_state_server is not None:
             self._elastic_state_server.close()
             self._elastic_state_server = None
-            self._elastic_snapshot_urls.clear()
+        self._elastic_snapshot_urls.clear()
+        self._native_weight_snapshots.clear()
         group = self._elastic_gradient_process_group
         self._elastic_gradient_process_group = None
         self._elastic_gradient_group_ranks = ()
@@ -916,32 +974,68 @@ class MegatronCoreTrainEngine:
         target_core_id: str, step: int, state_version: int, membership_epoch: int,
         global_sample_count: int = 0,
     ) -> GradientPayload:
+        return self._accumulate_elastic_gradient(
+            (trajectories,), max(len(trajectories), 1), worker_id=worker_id,
+            target_core_id=target_core_id, step=step, state_version=state_version,
+            membership_epoch=membership_epoch, global_sample_count=global_sample_count,
+            normalized_by_global_batch=False,
+        )
+
+    def compute_elastic_grouped_gradient_payload(
+        self, groups: Iterable[list[dict[str, Any]]], *, worker_id: str,
+        target_core_id: str, step: int, state_version: int, membership_epoch: int,
+        global_sample_count: int,
+    ) -> GradientPayload:
+        """Accumulate granted groups against the same installed weights until closure."""
+        return self._accumulate_elastic_gradient(
+            groups, global_sample_count, worker_id=worker_id, target_core_id=target_core_id,
+            step=step, state_version=state_version, membership_epoch=membership_epoch,
+            global_sample_count=global_sample_count, normalized_by_global_batch=True,
+        )
+
+    def _accumulate_elastic_gradient(
+        self, groups, denominator, *, worker_id, target_core_id, step, state_version,
+        membership_epoch, global_sample_count, normalized_by_global_batch,
+    ) -> GradientPayload:
         from megatron.core.distributed import finalize_model_grads
+
         if int(state_version) != self.optimizer_revision:
             raise ValueError("hybrid task optimizer revision does not match installed state")
-        if is_decoupled(self):
-            validate_anchor_rows(trajectories, state_version)
-        micro_batches = list(self._iter_micro_batches(trajectories))
         self._zero_grad()
         self._set_train_mode(True)
         local_stats = []
-        for micro_batch in micro_batches:
-            loss, stats = self._loss(micro_batch, self._forward(micro_batch))
-            self.optimizer.scale_loss(loss * (len(micro_batch["trajectories"]) / max(len(trajectories), 1))).backward()
-            del loss
-            local_stats.append(stats)
+        sample_count = 0
+        for group in groups:
+            if is_decoupled(self):
+                validate_anchor_rows(group, state_version)
+            for micro_batch in self._iter_micro_batches(group):
+                count = len(micro_batch["trajectories"])
+                loss, stats = self._loss(micro_batch, self._forward(micro_batch))
+                scaled_loss = loss * (count / denominator)
+                if self.optimizer is not None:
+                    scaled_loss = self.optimizer.scale_loss(scaled_loss)
+                scaled_loss.backward()
+                del loss, scaled_loss
+                local_stats.append(stats)
+            sample_count += len(group)
         finalize_model_grads(self.model)
-        tensors = tuple(grad.detach().cpu() for grad in self._model_main_gradients())
-        payload = GradientPayload(
+        grads = self._model_main_gradients()
+        if getattr(self, "elastic_gradients_on_device", False):
+            # The Hybrid owns these buffers until the transport and merge ACK
+            # finish. Its next task may then reset them in place.
+            tensors = tuple(grad.detach() for grad in grads)
+        else:
+            tensors = tuple(grad.detach().cpu() for grad in grads)
+        return GradientPayload(
             replica_id=worker_id, target_core_id=target_core_id,
             tensors=tensors,
             replica_rank=int(os.environ.get("RANK", "0")),
             replica_world_size=int(os.environ.get("WORLD_SIZE", "1")),
             step=int(step), state_version=int(state_version), membership_epoch=int(membership_epoch),
-            sample_count=len(trajectories), global_sample_count=int(global_sample_count),
+            sample_count=sample_count, global_sample_count=int(global_sample_count),
+            normalized_by_global_batch=normalized_by_global_batch,
             stats=self._merge_stats(local_stats),
         )
-        return payload
 
     def apply_elastic_gradient_update(self, tensors: tuple[torch.Tensor, ...], *, state_version: int) -> None:
         local = self._model_main_gradients()
@@ -1034,57 +1128,88 @@ class MegatronCoreTrainEngine:
             torch.cuda.synchronize(self._device())
 
     def restore_elastic_state(self, payload):
-        if payload.get("format_version") != 1 or "optimizer" not in payload:
+        weights_only = payload.get("state_kind") == "weights"
+        if weights_only != getattr(self, "gradient_only", False):
+            raise ValueError("live EHP snapshot kind differs from its worker mode")
+        if payload.get("format_version") != 1 or (not weights_only and "optimizer" not in payload):
             raise ValueError("live EHP snapshot is missing optimizer state")
+        if weights_only:
+            if int(payload["optimizer_revision"]) < self.optimizer_revision:
+                raise ValueError("cannot install an older Hybrid model revision")
+            parallel = self.get_parallel_state()
+            if any(parallel[dimension] != payload["parallel_state"][dimension]
+                   for dimension in ("train_tp", "train_pp", "train_cp", "train_ep")):
+                raise ValueError("live EHP model shard has a different model-parallel shape")
         if len(payload["model"]) != len(self.model):
             raise ValueError("live EHP model chunk count mismatch")
         for chunk, state in zip(self.model, payload["model"]):
             chunk.load_state_dict(state, strict=True)
-        from RL_Framework.engine.optimizer_state import optimizer_state_load_context
-        # Keep MCore's real optimizer step visible while restoring master/Adam tensors.
-        with optimizer_state_load_context(self.optimizer):
-            self.optimizer.load_state_dict(payload["optimizer"])
-            parameter_state = payload.get("distributed_optimizer")
-            if payload.get("has_distributed_optimizer", parameter_state is not None):
-                self._restore_optimizer_parameter_state(self.optimizer, parameter_state)
-        bound_default_torch_adam_memory(self.optimizer,
-            release_main_gradients=(getattr(self, 'use_distributed_optimizer', False)
-                and not getattr(self, 'grad_reduce_in_fp32', False)
-                and not getattr(self, 'optimizer_cpu_offload', False)))
+        if not weights_only:
+            from RL_Framework.engine.optimizer_state import optimizer_state_load_context
+            # Keep MCore's real optimizer step visible while restoring master/Adam tensors.
+            with optimizer_state_load_context(self.optimizer):
+                self.optimizer.load_state_dict(payload["optimizer"])
+                parameter_state = payload.get("distributed_optimizer")
+                if payload.get("has_distributed_optimizer", parameter_state is not None):
+                    self._restore_optimizer_parameter_state(self.optimizer, parameter_state)
+            bound_default_torch_adam_memory(self.optimizer,
+                release_main_gradients=(getattr(self, 'use_distributed_optimizer', False)
+                    and not getattr(self, 'grad_reduce_in_fp32', False)
+                    and not getattr(self, 'optimizer_cpu_offload', False)))
         self.optimizer_revision = int(payload["optimizer_revision"])
         self.current_version = int(payload["version"])
         self._synchronize_optimizer_parameters()
         receipt = {"acknowledged": True, "snapshot_id": payload["snapshot_id"],
                    "state_version": self.optimizer_revision,
                    "optimizer_revision": self.optimizer_revision}
+        if weights_only:
+            receipt["state_kind"] = "weights"
         self._elastic_state_receipt = receipt
         return receipt
 
-    def capture_elastic_state_snapshot(self, worker_id, target_core_id):
+    def capture_elastic_state_snapshot(self, worker_id, target_core_id, *, weights_only=False):
         del worker_id, target_core_id
         from RL_Framework.infra.elastic.state_transfer import LiveStateServer
-        if self._elastic_state_server is None:
-            self._elastic_state_server = LiveStateServer()
-        revision = int(self.optimizer_revision)
-        signature = tuple(sorted((key, repr(value)) for key, value in self.get_parallel_state().items()))
-        if getattr(self, "_elastic_snapshot_topology", signature) != signature:
-            for previous in list(self._elastic_snapshot_urls):
-                self.release_elastic_state_snapshot(previous)
-        self._elastic_snapshot_topology = signature
-        if revision not in self._elastic_snapshot_urls:
-            self._elastic_snapshot_urls[revision] = self._elastic_state_server.publish(self.capture_elastic_state())
-        return revision
+        with self._elastic_model_lock:
+            revision = int(self.optimizer_revision)
+            parallel = self.get_parallel_state()
+            signature = tuple(sorted((key, repr(value)) for key, value in parallel.items()))
+            if getattr(self, "_elastic_snapshot_topology", signature) != signature:
+                if self._elastic_state_server is not None:
+                    for uri in self._elastic_snapshot_urls.values():
+                        if not uri.startswith("ehp-nccl://"):
+                            self._elastic_state_server.release(uri)
+                self._native_weight_snapshots.clear()
+                self._native_source_id = None
+                self._elastic_snapshot_urls.clear()
+            self._elastic_snapshot_topology = signature
+            key = (revision, "weights") if weights_only else revision
+            if key not in self._elastic_snapshot_urls:
+                if weights_only:
+                    from RL_Framework.infra.elastic.native_nccl import capture_lane
+                    uri = capture_lane(self, revision, parallel)
+                else:
+                    if self._elastic_state_server is None:
+                        self._elastic_state_server = LiveStateServer()
+                    uri = self._elastic_state_server.publish(self.capture_elastic_state())
+                self._elastic_snapshot_urls[key] = uri
+            return revision
 
-    def get_elastic_state_snapshot_path(self, version):
+    def get_elastic_state_snapshot_path(self, version, *, weights_only=False):
+        key = (int(version), "weights") if weights_only else int(version)
         try:
-            return self._elastic_snapshot_urls[int(version)]
+            return self._elastic_snapshot_urls[key]
         except KeyError as exc:
             raise RuntimeError(f"live EHP state revision {version} has not been captured") from exc
 
-    def release_elastic_state_snapshot(self, version):
-        uri = self._elastic_snapshot_urls.pop(int(version), None)
+    def release_elastic_state_snapshot(self, version, *, weights_only=False):
+        key = (int(version), "weights") if weights_only else int(version)
+        uri = self._elastic_snapshot_urls.pop(key, None)
         if uri is not None:
-            self._elastic_state_server.release(uri)
+            if uri.startswith("ehp-nccl://"):
+                self._native_weight_snapshots.pop(uri, None)
+            else:
+                self._elastic_state_server.release(uri)
 
     def load_elastic_state_snapshot(self, snapshot_path, *, target_core_id=None, replica_rank=None):
         from RL_Framework.infra.elastic.state_transfer import receive_live_state
@@ -1098,9 +1223,18 @@ class MegatronCoreTrainEngine:
                 raise ValueError("target core identity is required for a live EHP lane manifest")
             lane = int(os.environ.get("RANK", "0")) if replica_rank is None else int(replica_rank)
             uri = manifest["lanes"][str(target_core_id)][str(lane)]
+            if getattr(self, "gradient_only", False) and int(manifest["optimizer_revision"]) < self.optimizer_revision:
+                raise ValueError("cannot install an older Hybrid model revision")
+        if str(uri).startswith('ehp-nccl://'):
+            from RL_Framework.infra.elastic.native_nccl import receive_native_snapshot
+
+            return receive_native_snapshot(self, snapshot_path, target_core_id, lane, uri, manifest)
         payload = receive_live_state(uri)
-        if manifest is not None and int(payload["optimizer_revision"]) != int(manifest["optimizer_revision"]):
-            raise ValueError("live EHP manifest revision does not match transferred state")
+        if manifest is not None:
+            if int(payload["optimizer_revision"]) != int(manifest["optimizer_revision"]):
+                raise ValueError("live EHP manifest revision does not match transferred state")
+            if payload.get("state_kind", "full") != manifest.get("state_kind", "full"):
+                raise ValueError("live EHP manifest kind does not match transferred state")
         receipt = self.restore_elastic_state(payload)
         if manifest is not None:
             receipt["lane_snapshot_id"] = receipt["snapshot_id"]
@@ -1172,6 +1306,8 @@ class MegatronCoreTrainEngine:
         return result
 
     def _forward(self, micro_batch: dict[str, Any]) -> torch.Tensor:
+        if getattr(self, "gradient_only", False) and not getattr(self, "_elastic_state_receipt", None):
+            raise RuntimeError("gradient-only Hybrid must install model weights before its first forward")
         micro_batch = self._pad_micro_batch_for_sequence_parallel(micro_batch)
         input_ids = micro_batch["input_ids"]
         position_ids = torch.arange(
@@ -1362,7 +1498,8 @@ class MegatronCoreTrainEngine:
     def _zero_grad(self) -> None:
         for model_chunk in self.model:
             model_chunk.zero_grad_buffer()
-        self.optimizer.zero_grad()
+        if self.optimizer is not None:
+            self.optimizer.zero_grad()
 
     def _set_train_mode(self, enabled: bool) -> None:
         for model_chunk in self.model:
@@ -1400,6 +1537,37 @@ class MegatronCoreTrainEngine:
                     dist.all_gather_into_tensor(flat, local, group=group)
 
     def _apply_elastic_inter_replica_gradients(self) -> list[dict[str, float]]:
+        partition = getattr(self, "_elastic_batch_partition", None)
+        if not (getattr(self, "elastic_gradient_delivery_only", False) and partition):
+            return self._merge_elastic_gradients()
+        if not partition[2]:
+            # MCore already finalized the entire sample-weighted batch.
+            return []
+        # Every Core enters reduce-scatter materialization before independently
+        # waiting for its assigned Hybrid lanes, including Cores with no delivery.
+        self._materialize_elastic_core_gradients()
+        buffers = self._model_main_gradients()
+        receipts = []
+        try:
+            stats = self._merge_elastic_gradients(receipts, buffers=buffers)
+            error = ""
+        except Exception as exc:
+            stats, error = [], f"{type(exc).__name__}: {exc}"
+        # The supported TP lanes have independent incoming sockets. Each lane
+        # must finish its merge before any worker receives delivery confirmation.
+        if dist.is_available() and dist.is_initialized():
+            errors = [None] * dist.get_world_size()
+            dist.all_gather_object(errors, error)
+            error = next((item for item in errors if item), "")
+        if error:
+            raise RuntimeError(f"Hybrid gradient delivery failed: {error}")
+        if len(self.elastic_gradient_domain.core_replica_ids) > 1:
+            self.elastic_gradient_domain.exchange_core_buffers(buffers, weighted=True)
+        for receipt in receipts:
+            self._elastic_gradient_update_callback(receipt)
+        return stats
+
+    def _merge_elastic_gradients(self, delivery_receipts=None, *, buffers=None) -> list[dict[str, float]]:
         pending = getattr(self, "_pending_hybrid_gradients", [])
         expected = set(getattr(self, "_elastic_step_hybrid_workers", ()))
         if self.elastic_gradient_domain is None and not pending and not expected:
@@ -1429,9 +1597,20 @@ class MegatronCoreTrainEngine:
                     )
                 self._hybrid_gradient_condition.wait(timeout=min(remaining, 0.1) if remaining is not None else 0.1)
             pending = list(self._pending_hybrid_gradients)
-        self._materialize_elastic_core_gradients()
-        params_and_grads = [(None, grad) for grad in self._model_main_gradients()]
-        if not params_and_grads:
+        if delivery_receipts is not None:
+            core_id = f"dp{self.get_data_parallel_rank()}"
+            active = set(self.elastic_gradient_domain.active_hybrid_ids_for_core(core_id))
+            if {payload.replica_id for payload in pending} != expected or not expected <= active:
+                raise RuntimeError("assigned Hybrid left before delivering its gradients")
+            if any(payload.transfer is not None for payload in pending):
+                # Every Core lane services the same order of paired transfers.
+                pending.sort(key=lambda payload: payload.replica_id)
+        if buffers is None:
+            self._materialize_elastic_core_gradients()
+            buffers = self._model_main_gradients()
+        if not buffers:
+            if delivery_receipts is not None:
+                raise RuntimeError("assigned Core lane has no gradient buffers")
             with self._hybrid_gradient_condition:
                 self._pending_hybrid_gradients.clear()
             return []
@@ -1443,7 +1622,7 @@ class MegatronCoreTrainEngine:
         # finalize_model_grads has already averaged the weighted core sum
         # across DP. Each lane holds the same core contribution, so divide by
         # DP before the second SUM, while adding each hybrid exactly once.
-        local = tuple(grad.detach() for _, grad in params_and_grads)
+        local = tuple(grad.detach() for grad in buffers)
         if weighted and world > 1:
             for grad in local:
                 grad.div_(world)
@@ -1456,15 +1635,12 @@ class MegatronCoreTrainEngine:
             state_version=self._elastic_expected_state_version,
             in_place=True,
             accepted_hybrid_stats=hybrid_stats,
+            defer_core_exchange=delivery_receipts is not None,
         )
-        for (_, grad), reduced_grad in zip(
-            params_and_grads,
-            reduced[core_id],
-        ):
-            grad.copy_(
-                reduced_grad.to(device=grad.device, dtype=grad.dtype)
-            )
-        if self._elastic_gradient_update_callback is not None:
+        if delivery_receipts is not None:
+            delivery_receipts.extend(GradientUpdate(p.replica_id, (), p.step, p.state_version, p.membership_epoch)
+                                     for p in pending)
+        elif self._elastic_gradient_update_callback is not None:
             # The callback can queue this update for asynchronous serialization.
             # Optimizer clipping and the next zero_grad may mutate main_grad as
             # soon as it returns. Preserve an owned CPU snapshot, rather than

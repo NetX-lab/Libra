@@ -26,6 +26,11 @@ from RL_Framework.infra.cost_model.global_resource_planner import (
     PlannerDecision,
 )
 
+from RL_Framework.infra.elastic.weight_refresh import (
+    gradient_only_workers, held_processes, needs_refresh, owned_receipt, pending_install,
+    refresh_held_weights,
+)
+
 if TYPE_CHECKING:  # pragma: no cover
     from RL_Framework.infra.elastic.hybrid_pool import ElasticHybridPool
 
@@ -187,6 +192,9 @@ class RuntimeElasticExecutor:
         self._hybrid_task_contexts: dict[tuple[str, str, int], Path] = {}
         self._leased_rollout_processes: dict[str, ManagedRolloutProcess] = {}
         self.trainer = None
+        self._in_step_loan = None
+        self._reserved_loan_routes = None
+        self._rollout_return_grants = {}
         self._lent_rollout: dict[str, Any] | None = None
         self._rollout_loan_rollback: dict[str, Any] | None = None
         self._rollout_lending_resume_pending = False
@@ -292,6 +300,17 @@ class RuntimeElasticExecutor:
             plan = getattr(decision, "current_plan", None)
         should_execute = bool(decision.should_reconfigure and plan is not None)
         reason = str(decision.reason)
+        loan = getattr(self, "_in_step_loan", None)
+        intent = self._active_elastic_signal or {}
+        if (loan is not None and getattr(self, "_lent_rollout", None)
+                and intent.get("action") == "release" and intent.get("step", -1) >= loan.step):
+            # Exit/wake was already selected for this grant. Finish that same
+            # operation even if a retry observes zero remaining Hybrid workers.
+            plan = decision.current_plan
+            signal = intent
+            resource_reconfiguration = False
+            should_execute = plan is not None
+            reason = "resume_in_step_return"
         current_train_gpus = int(self.config.train_gpus)
         capabilities = CoreRuntimeCapabilities.from_engine(self.train_engine)
         if should_execute and resource_reconfiguration and capabilities is not None:
@@ -453,7 +472,8 @@ class RuntimeElasticExecutor:
         planner_cfg = self.config.global_resource_planner
         if not prepared.resource_reconfiguration:
             return self._execute_membership_only(prepared)
-        if self._lent_rollout:
+        waterlevel = gradient_only_workers(self.config)
+        if self._lent_rollout and not waterlevel:
             self._release_all_hybrid_workers(reason="resource_repartition", result=result)
             from RL_Framework.infra.elastic.rollout_lending import return_rollout
             result.started_processes.extend(return_rollout(self))
@@ -480,7 +500,8 @@ class RuntimeElasticExecutor:
             self._apply_plan_to_runtime_config(plan)
             config_applied = True
             result.actions.append("apply_config")
-            capacity_issue = self._prewarm_capacity_issue(plan)
+            capacity_issue = self._prewarm_capacity_issue(
+                self._desired_rollout_processes(plan), self.config.heterogeneous_rollout)
             if capacity_issue:
                 fallback_strategy = planner_cfg.runtime_prewarm_no_spare_fallback_strategy
                 result.actions.append(
@@ -676,7 +697,10 @@ class RuntimeElasticExecutor:
                 # Recreated services start from the HF checkpoint. Publish the
                 # current optimizer state before any client can route work.
                 self._publish_current_rollout_weights()
-            if (not cluster_swap_applied and self._hybrid_worker_launch_enabled
+            if waterlevel and self._lent_rollout:
+                self._finish_pending_activations()
+                refresh_held_weights(self)
+            if (not waterlevel and not cluster_swap_applied and self._hybrid_worker_launch_enabled
                     and planner_cfg.runtime_reconfigure_training
                     and not planner_cfg.runtime_training_pool_plan_only):
                 from RL_Framework.infra.elastic.rollout_lending import lend_rollout
@@ -710,7 +734,12 @@ class RuntimeElasticExecutor:
         revision = int(getattr(self.train_engine, "optimizer_revision", 0))
         if revision in self._snapshot_manifests:
             return self._snapshot_manifests[revision]
-        receipts = dispatch_core_command(self, "capture")
+        weights = gradient_only_workers(self.config)
+        options = {"target": {"state_kind": "weights"}} if weights else {}
+        receipts = dispatch_core_command(self, "capture", **options)
+        return self._store_core_manifest(receipts, revision, weights)
+
+    def _store_core_manifest(self, receipts, revision, weights):
         lanes: dict[str, dict[str, str]] = {}
         for receipt in receipts:
             if int(receipt["optimizer_revision"]) != revision:
@@ -727,14 +756,18 @@ class RuntimeElasticExecutor:
                 or any(set(value) != {str(i) for i in range(width)} for value in lanes.values())):
             raise RuntimeError("core snapshot is missing model-parallel lanes")
         # DistributedOptimizer gathers each TP lane's complete Adam/master
-        # state on its DP-zero rank. DP followers have identical parameters but
-        # no complete optimizer payload; every joining replica reads DP zero.
-        if int(self.config.train_ep_size) == 1:
+        # state on its DP-zero rank. Only full-state installs need that copy.
+        # A gradient-only worker returns gradients on its weight supplier's pair.
+        if not weights and int(self.config.train_ep_size) == 1:
             lanes = {core: dict(lanes["dp0"]) for core in lanes}
         manifest = {
             "format": "libra-ehp-lanes-v1", "optimizer_revision": revision,
             "snapshot_id": uuid.uuid4().hex, "lanes": lanes,
         }
+        if weights:
+            manifest["state_kind"] = "weights"
+            if getattr(self.train_engine, "hybrid_weight_transport", "tcp") == "nccl":
+                manifest["transport"] = "nccl"
         path = self._coordination_dir() / f"ehp_state_{revision}_{manifest['snapshot_id']}.json"
         self._write_json_atomic(path, manifest)
         self._snapshot_manifests[revision] = str(path)
@@ -762,6 +795,12 @@ class RuntimeElasticExecutor:
     def has_pending_boundary_work(self) -> bool:
         """Request a common Core boundary; never issue collectives here."""
         if self.has_pending_activations():
+            return True
+        loan = getattr(self, "_in_step_loan", None)
+        if loan is not None and self._pending_hybrid_joins:
+            return True
+        if gradient_only_workers(self.config) and any(
+                needs_refresh(self, meta) for meta in held_processes(self).values()):
             return True
         with self._lifecycle_lock:
             if not self._snapshot_cleanup_requested:
@@ -796,17 +835,25 @@ class RuntimeElasticExecutor:
             if self._snapshot_manifests:
                 from RL_Framework.infra.elastic.core_reconfiguration import dispatch_core_command
                 revisions = dict(self._snapshot_manifests)
-                dispatch_core_command(self, "release", revisions=revisions)
+                weights = gradient_only_workers(self.config)
+                if weights:
+                    retained = {meta.weight_contract["optimizer_revision"] for meta in self._hybrid_worker_meta.values()
+                                if pending_install(meta)}
+                    revisions = {rev: path for rev, path in revisions.items() if rev not in retained}
+                if not revisions:
+                    return
+                options = {"target": {"state_kind": "weights"}} if weights else {}
+                dispatch_core_command(self, "release", revisions=revisions, **options)
                 # Keep manifests and the request on any rank/transport error.
                 # Repeating a successful local release is idempotent.
                 for revision, manifest in revisions.items():
                     Path(manifest).unlink(missing_ok=True)
                     self._snapshot_manifests.pop(revision, None)
-            self._snapshot_cleanup_requested = False
+            self._snapshot_cleanup_requested = bool(self._snapshot_manifests)
 
-    def _stop_snapshot_loader(self, worker_id, result=None):
+    def _stop_snapshot_loader(self, worker_id, result=None, **options):
         self._snapshot_stop_pending.add(worker_id)
-        self._stop_hybrid_worker_process(worker_id, result)
+        self._stop_hybrid_worker_process(worker_id, result, **options)
         self._snapshot_stop_pending.discard(worker_id)
 
     def _finish_pending_activations(self) -> None:
@@ -874,7 +921,16 @@ class RuntimeElasticExecutor:
                         owners.update(self._process_meta)
                         instances = list(owners.values())
                         width = self._elastic_replica_size_gpus()
-                        if set(target_ids) != old_ids and not can_expand_loan(
+                        if gradient_only_workers(self.config) and set(target_ids) < old_ids:
+                            released = old_ids.difference(target_ids)
+                            from .rollout_lending import devices
+                            physical = devices(owners[name] for name in released)
+                            replicas = {replica for replica, group in loan["replica_devices"].items()
+                                        if physical.intersection(group)}
+                            self._release_all_hybrid_workers(reason="grp_tp4_waterlevel", result=result,
+                                                             replicas=replicas)
+                            result.started_processes.extend(return_rollout(self, released))
+                        elif set(target_ids) != old_ids and not can_expand_loan(
                             instances, old_ids, target_ids, width
                         ):
                             if not set(target_ids).issubset(owners):
@@ -888,6 +944,8 @@ class RuntimeElasticExecutor:
                     self._cluster_swap_training_slots = lend_rollout(self, desired, instance_ids=target_ids)
                 result.training_actions.extend(self._reconfigure_training_pool(prepared.current_train_gpus, plan, result))
                 self._finish_pending_activations()
+                if desired and gradient_only_workers(self.config):
+                    refresh_held_weights(self)
                 if self._hybrid_worker_launch_enabled and not desired:
                     result.started_processes.extend(return_rollout(self))
         from RL_Framework.infra.elastic.rollout_lifecycle import (
@@ -917,6 +975,10 @@ class RuntimeElasticExecutor:
                     "gpus": list(inst.gpus), "host": inst.host, "port": inst.port}
                    for inst in self.config.heterogeneous_rollout.instances]
         target = {"instances": targets}
+        if gradient_only_workers(self.config):
+            target["held_rollout_ids"] = [
+                meta.instance_id for meta in (self._lent_rollout or {}).get("engines", ())
+            ]
         if instance_ids is not None:
             wanted = set(instance_ids)
             selected = [inst for inst in targets if inst["instance_id"] in wanted]
@@ -925,19 +987,24 @@ class RuntimeElasticExecutor:
             target = {"instances": selected, "scope": "returned_subset"}
         dispatch_core_command(self, "publish", target=target)
 
+    def ready_in_step_hybrids(self, step):
+        loan = getattr(self, "_in_step_loan", None)
+        return loan.ready(self) if loan is not None and loan.step == step else ()
+
     def _reconfigure_training_pool(
         self,
         current_train_gpus: int,
         plan: GlobalResourcePlan,
         result: RuntimeReconfigurationResult,
+        *, in_step_replicas=0,
     ) -> list[str]:
         if self.elastic_pool is None:
             return ["training_resize_requested_without_elastic_pool"]
 
         actions: list[str] = []
         replica_size = self._elastic_replica_size_gpus()
-        desired_hybrid_workers = self._desired_hybrid_workers(current_train_gpus, plan)
-        desired_replicas = desired_hybrid_workers // replica_size
+        desired_replicas = (in_step_replicas or
+                            self._desired_hybrid_workers(current_train_gpus, plan) // replica_size)
         core_ids, _target_core, candidates = self._training_reconfiguration_targets(
             current_train_gpus,
             plan,
@@ -990,13 +1057,16 @@ class RuntimeElasticExecutor:
                     group for workers in by_host.values()
                     for group in self._candidate_replica_groups(workers, replica_size)
                 ]
-                if groups:
+                if groups and not in_step_replicas:
                     self._capture_core_snapshot()
             else:
                 groups = self._candidate_replica_groups(candidates, replica_size)
             for offset, (replica_id, members) in enumerate(groups[:delta]):
                 target_core = core_ids[(active_replicas + offset) % len(core_ids)]
-                member_ranks = {worker_id: rank for rank, worker_id in enumerate(members)}
+                if in_step_replicas:
+                    slots = [self._cluster_swap_training_slot(wid) for wid in members]
+                    self._lent_rollout.setdefault("replica_devices", {})[replica_id] = {
+                        (slot["host"], int(slot["gpus"][0])) for slot in slots}
 
                 def activate_replica(
                     _replica_id: str,
@@ -1019,8 +1089,9 @@ class RuntimeElasticExecutor:
                     snapshot_path = self._snapshot_path_for_version(state_version)
                     with self._hybrid_resource_guard():
                         context = self._begin_hybrid_launch(_replica_id)
+                    worker_argv = []
                     command = self._build_hybrid_worker_command(
-                        worker_id=_replica_id,
+                        worker_argv=worker_argv, worker_id=_replica_id,
                         target_core_id=target_core_id,
                         snapshot_path=snapshot_path,
                         host=next(iter(hosts), ""),
@@ -1040,7 +1111,7 @@ class RuntimeElasticExecutor:
                             meta = self._request_remote_hybrid_worker(
                                 worker_id=_replica_id, target_core_id=target_core_id,
                                 snapshot_path=snapshot_path, command=command,
-                                slot={"host": host, "gpus": gpus},
+                                slot={"host": host, "gpus": gpus, "worker_argv": worker_argv},
                             )
                             pid = meta.pid
                             proc = None
@@ -1070,6 +1141,8 @@ class RuntimeElasticExecutor:
                         target_core_id=target_core_id,
                         timeout_s=float(self.config.global_resource_planner.elastic_hybrid_join_timeout_s),
                     )
+                    if in_step_replicas:
+                        return receipt
                     return self._queue_activation(_replica_id, receipt)
 
                 with self._hybrid_resource_guard():
@@ -1160,12 +1233,13 @@ class RuntimeElasticExecutor:
                     self._stop_snapshot_loader(worker_id, result)
                     actions.append(f"release_to_rollout:{worker_id}")
         else:
+            total_training_gpus = current_train_gpus + active_replicas * replica_size
             actions.append(
-                f"training_gpus_unchanged:{current_train_gpus + desired_hybrid_workers}:"
+                f"training_gpus_unchanged:{total_training_gpus}:"
                 f"active_hybrid_replicas={active_replicas}"
             )
             actions.append(
-                f"training_gpus_unchanged:{current_train_gpus + desired_hybrid_workers}:"
+                f"training_gpus_unchanged:{total_training_gpus}:"
                 f"active_hybrids={active_replicas}"
             )
 
@@ -1340,26 +1414,33 @@ class RuntimeElasticExecutor:
             )
 
     def _release_all_hybrid_workers(
-        self,
-        *,
-        reason: str,
-        result: RuntimeReconfigurationResult | None = None,
+        self, *, reason: str, result: RuntimeReconfigurationResult | None = None, replicas=None,
     ) -> None:
         with self._lifecycle_lock:
-            return self._release_all_hybrid_workers_locked(reason=reason, result=result)
+            return self._release_all_hybrid_workers_locked(reason=reason, result=result, replicas=replicas)
 
-    def _release_all_hybrid_workers_locked(self, *, reason, result=None):
-        self.wait_for_hybrid_training_tasks()
+    def _release_all_hybrid_workers_locked(self, *, reason, result=None, replicas=None):
+        if replicas is None:
+            self.wait_for_hybrid_training_tasks()
+        else:
+            for replica in replicas:
+                self.wait_for_hybrid_training_tasks(replica)
+        park = (reason == "grp_tp4_waterlevel" and gradient_only_workers(self.config)
+                and bool(self.config.global_resource_planner.tp4_loan_target))
+        options = {"park": True} if park else {}
         self._snapshot_cleanup_requested = True
         with self._pending_activation_lock:
-            for request in self._pending_activations.values():
-                request["error"] = f"EHP activation cancelled: {reason}"
-                request["event"].set()
-            self._pending_activations.clear()
+            for replica, request in list(self._pending_activations.items()):
+                if replicas is None or replica in replicas:
+                    request["error"] = f"EHP activation cancelled: {reason}"
+                    request["event"].set()
+                    del self._pending_activations[replica]
         with self._pending_hybrid_join_lock:
-            pending_items = list(self._pending_hybrid_joins.items())
-            self._pending_hybrid_joins.clear()
-            self._pending_hybrid_join_started_at.clear()
+            pending_items = [(replica, handle) for replica, handle in self._pending_hybrid_joins.items()
+                             if replicas is None or replica in replicas]
+            for replica, _ in pending_items:
+                self._pending_hybrid_joins.pop(replica)
+                self._pending_hybrid_join_started_at.pop(replica, None)
         # Fence every removed generation before stopping any one worker: stop
         # may fail, but all surviving loaders must remain tracked for cleanup.
         for replica_id, handle in pending_items:
@@ -1368,7 +1449,7 @@ class RuntimeElasticExecutor:
             self._publish_hybrid_membership()
             members = tuple(getattr(handle, "member_worker_ids", (replica_id,)))
             for worker_id in members:
-                self._stop_snapshot_loader(worker_id, result)
+                self._stop_snapshot_loader(worker_id, result, **options)
             if result is not None:
                 result.training_actions.append(
                     f"join_replica_cancelled:{replica_id}:{reason}"
@@ -1382,6 +1463,8 @@ class RuntimeElasticExecutor:
             else {}
         )
         for replica_id, members in replica_snapshot.items():
+            if replicas is not None and replica_id not in replicas:
+                continue
             if not any(
                 self._role_name(worker.role)
                 in {"hybrid_training", "hybrid_joining"}
@@ -1394,7 +1477,7 @@ class RuntimeElasticExecutor:
                 continue
             self._publish_hybrid_membership()
             for worker in members:
-                self._stop_snapshot_loader(worker.worker_id, result)
+                self._stop_snapshot_loader(worker.worker_id, result, **options)
             if result is not None:
                 result.training_actions.append(
                     f"release_replica_to_rollout:{replica_id}:{reason}"
@@ -1411,7 +1494,7 @@ class RuntimeElasticExecutor:
                 except RuntimeError:
                     continue
                 self._publish_hybrid_membership()
-                self._stop_snapshot_loader(worker_id, result)
+                self._stop_snapshot_loader(worker_id, result, **options)
 
     def _reconcile_pending_hybrid_joins(
         self,
@@ -1678,6 +1761,7 @@ class RuntimeElasticExecutor:
                     **self.hybrid_task_identity(worker_id),
                     "target_core_id": target_core_id,
                     "snapshot_path": snapshot_path,
+                    **({"worker_argv": slot["worker_argv"]} if slot.get("worker_argv") else {}),
                     "host": host,
                     "gpus": [int(gpu) for gpu in slot.get("gpus", [])],
                     "command": command,
@@ -1982,10 +2066,9 @@ class RuntimeElasticExecutor:
         for field_name, value in training_fields.items():
             setattr(self.config, field_name, value)
 
-    def _prewarm_capacity_issue(self, plan: GlobalResourcePlan) -> str:
+    def _prewarm_capacity_issue(self, desired, hetero) -> str:
         """Return a reason string when the target warm pool cannot fit."""
 
-        desired = self._desired_rollout_processes(plan)
         current_by_id = dict(self._process_meta)
         starting: list[ManagedRolloutProcess] = []
         for wanted in desired:
@@ -2008,7 +2091,6 @@ class RuntimeElasticExecutor:
                 max(int(gpu) for gpu in meta.gpus) + 1,
                 len(meta.gpus),
             )
-        hetero = self.config.heterogeneous_rollout
         if hetero.available_gpus:
             host = hetero.vllm_host or "127.0.0.1"
             if host == "0.0.0.0":
@@ -2383,6 +2465,9 @@ class RuntimeElasticExecutor:
             if self._hybrid_worker_launch_enabled:
                 if not self._snapshot_manifests:
                     raise RuntimeError("EHP join has no collective live-state snapshot at this boundary")
+                loan = getattr(self, "_in_step_loan", None)
+                if loan is not None and loan.revision in self._snapshot_manifests:
+                    return loan.revision
                 return max(self._snapshot_manifests)
             if hasattr(self.train_engine, "capture_elastic_state_snapshot"):
                 return int(
@@ -2632,10 +2717,10 @@ class RuntimeElasticExecutor:
                 command.rename(command.with_suffix(command.suffix + ".cancelled"))
 
     def _stop_hybrid_worker_process(
-        self, worker_id: str, result: RuntimeReconfigurationResult | None = None,
+        self, worker_id: str, result: RuntimeReconfigurationResult | None = None, *, park: bool = False,
     ) -> None:
         with self._lifecycle_lock:
-            self._stop_hybrid_worker_process_locked(worker_id, result)
+            self._stop_hybrid_worker_process_locked(worker_id, result, park=park)
 
     def _hybrid_worker_exit_confirmed(self, meta, acknowledgement):
         import ipaddress
@@ -2651,7 +2736,7 @@ class RuntimeElasticExecutor:
             raise RuntimeError("Hybrid stop acknowledged a different host")
 
     def _stop_hybrid_worker_process_locked(
-        self, worker_id: str, result: RuntimeReconfigurationResult | None = None,
+        self, worker_id: str, result: RuntimeReconfigurationResult | None = None, *, park: bool = False,
     ) -> None:
         proc = self._hybrid_worker_processes.get(worker_id)
         meta = self._hybrid_worker_meta.get(worker_id)
@@ -2680,15 +2765,16 @@ class RuntimeElasticExecutor:
                         "worker_id": launch_id, "host": meta.host, "pid": meta.pid,
                         "request_id": request_id,
                         "launch_owner": meta.launch_owner, "generation": meta.generation,
-                        "run_id": meta.run_id,
+                        "run_id": meta.run_id, **({"park": True} if park else {}),
                     })
                 acknowledgement = wait_hybrid_stopped(self, launch_id, request_id)
-                if acknowledgement.get("request_id") != request_id or acknowledgement.get("exited") is not True:
+                released = acknowledgement.get("exited") is True or park and acknowledgement.get("parked") is True
+                if acknowledgement.get("request_id") != request_id or not released:
                     raise RuntimeError("Hybrid stop did not acknowledge the owned request")
                 self._hybrid_worker_exit_confirmed(meta, acknowledgement)
                 self._retire_hybrid_worker_tasks(launch_id)
-                # Retain every ownership record until the controller proves the
-                # entire recorded worker process group exited.
+                # Parked processes remain owned by the node controller. A subsequent
+                # loan must acquire a new generation and install the current weights.
                 for alias, owned in list(self._hybrid_worker_meta.items()):
                     if owned is meta or (owned.worker_id == launch_id and owned.pid == meta.pid) or (
                         owned.replica_id == launch_id and owned.host == meta.host
@@ -2804,11 +2890,12 @@ class RuntimeElasticExecutor:
         replica_world_size: int | None = None, snapshot_path: str | None = None,
         target_core_id: str | None = None, timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        from RL_Framework.infra.elastic.readiness import read_ready_receipts, snapshot_contract
+        from RL_Framework.infra.elastic.readiness import snapshot_contract
         task_dir = Path(self.config.global_resource_planner.hybrid_worker_task_dir)
         meta = self._hybrid_worker_meta.get(worker_id)
         if meta is None:
-            meta = next((value for value in self._hybrid_worker_meta.values() if value.replica_id == worker_id), None)
+            meta = next((value for value in self._hybrid_worker_meta.copy().values()
+                         if value.replica_id == worker_id), None)
         if snapshot_path is None and meta is not None:
             snapshot_path = meta.snapshot_path
         if target_core_id is None and meta is not None:
@@ -2839,13 +2926,10 @@ class RuntimeElasticExecutor:
                 proc = self._hybrid_worker_processes.get(worker_id)
                 if proc is not None and proc.poll() is not None:
                     raise RuntimeError(f"hybrid worker {worker_id} exited before ready")
-                receipt = read_ready_receipts(task_dir, worker_id, width, contract)
-                if receipt is not None and meta is not None and getattr(meta, "launch_owner", ""):
-                    if any(any(str(lane.get(key, "")) != str(getattr(meta, key))
-                               for key in ("run_id", "generation", "launch_owner"))
-                           for lane in receipt["rank_receipts"]):
-                        receipt = None
+                receipt = owned_receipt(task_dir, worker_id, width, contract, meta)
                 if receipt is not None:
+                    if meta is not None and contract.get("state_kind") == "weights":
+                        meta.weight_contract = contract
                     if meta is not None and started_path.exists():
                         started = json.loads(started_path.read_text(encoding="utf-8"))
                         if started.get("worker_id", worker_id) != worker_id:
@@ -2879,6 +2963,7 @@ class RuntimeElasticExecutor:
         worker_id: str,
         target_core_id: str,
         snapshot_path: str,
+        worker_argv: list[str] | None = None,
         idle: bool = False,
         host: str = "",
         gpus: list[int] | None = None,
@@ -2888,7 +2973,7 @@ class RuntimeElasticExecutor:
     ) -> str:
         cfg = self.config.global_resource_planner
         if self._hybrid_worker_launch_enabled:
-            config_path = self._coordination_dir() / f"hybrid-config-{self._active_runtime_coord_id}.yaml"
+            config_path = self._coordination_dir() / f"hybrid-config-{self._active_runtime_coord_id or 'in-step'}.yaml"
             config_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = config_path.with_name(f".{config_path.name}.{uuid.uuid4().hex}.tmp")
             self.config.to_yaml(str(temporary))
@@ -2946,8 +3031,7 @@ class RuntimeElasticExecutor:
             launcher = f"{values['python']} -m torch.distributed.run --standalone --nproc_per_node={values['replica_gpus']} "
         else:
             launcher = f"{values['python']} "
-        return (
-            f"{env_prefix}{launcher}{worker_script} "
+        arguments = (
             f"--worker-id {values['worker_id']} "
             f"--replica-id {values['replica_id']} "
             f"--replica-rank {values['replica_rank']} "
@@ -2968,6 +3052,11 @@ class RuntimeElasticExecutor:
             f"--native-rdma-ib-port {values['native_rdma_ib_port']} "
             f"--native-rdma-max-bytes {values['native_rdma_max_bytes']}"
         )
+        if gradient_only_workers(self.config):
+            arguments += " --gradient-only --parkable"
+            if worker_argv is not None:
+                worker_argv.extend(shlex.split(arguments))
+        return f"{env_prefix}{launcher}{worker_script} {arguments}"
 
     @staticmethod
     def _role_name(role: Any) -> str:
@@ -3467,11 +3556,17 @@ class RuntimeElasticExecutor:
                 self._terminate_external_pid(meta)
             else:
                 raise RuntimeError(f"No process ownership or stop command for rollout {meta.instance_id}")
-            return [meta]
-        from RL_Framework.infra.elastic.rollout_process import stop_rollout_process
-        timeout = float(self.config.global_resource_planner.vllm_stop_timeout_s)
-        stop_rollout_process(proc, meta, timeout=timeout,
-                             control_dir=self.config.rollout_weight_sync_control_dir)
+        else:
+            from RL_Framework.infra.elastic.rollout_process import stop_rollout_process
+            timeout = float(self.config.global_resource_planner.vllm_stop_timeout_s)
+            stop_rollout_process(proc, meta, timeout=timeout,
+                                 control_dir=self.config.rollout_weight_sync_control_dir)
+        grants = getattr(self, '_rollout_return_grants', {})
+        if grants.pop(meta.instance_id, None) is not None:
+            trainer = getattr(self, 'trainer', None)
+            if trainer is not None:
+                getattr(trainer, '_restored_rollouts_pending_publication', set()).discard(meta.instance_id)
+                getattr(trainer, '_rollout_unavailable_ids', set()).discard(meta.instance_id)
         return [meta]
 
     @staticmethod
@@ -3518,8 +3613,10 @@ class RuntimeElasticExecutor:
             return
         self.rollout_engine.reconfigure_from_plan(plan, self.config)
         if wait_ready and hasattr(self.rollout_engine, "wait_for_ready"):
+            held = {meta.instance_id for meta in (getattr(self, "_lent_rollout", None) or {}).get("engines", ())}
             self.rollout_engine.wait_for_ready(
-                timeout=self.config.global_resource_planner.vllm_ready_timeout_s
+                timeout=self.config.global_resource_planner.vllm_ready_timeout_s,
+                **({"exclude_ids": held} if held else {}),
             )
 
     def _run_external_stop(self, meta: ManagedRolloutProcess) -> None:
@@ -3665,6 +3762,8 @@ class RuntimeElasticExecutor:
                       Path(self.config.log_dir) / "rollout_weight_sync")
         instance_id = str(inst.instance_id or f"tp{inst.tp}_{port}")
         devices = ",".join(str(gpu) for gpu in inst.gpus)
+        sleep_flag = ("--enable-sleep-mode" if gradient_only_workers(self.config)
+                      and (not planner_cfg.tp4_loan_target or instance_id == planner_cfg.tp4_loan_target) else "")
         values = dict(python=shlex.quote(sys.executable), instance_id=shlex.quote(instance_id),
             model_path=shlex.quote(self.config.model_path), initial_model=shlex.quote(self.config.model_path),
             host=shlex.quote(host), public_host=shlex.quote(public_host), port=port, tp=inst.tp,
@@ -3673,6 +3772,7 @@ class RuntimeElasticExecutor:
             gpu_memory_utilization=self.config.heterogeneous_rollout.gpu_memory_utilization,
             health_url=shlex.quote(f"http://{public_host}:{port}/health"),
             local_health_url=shlex.quote(f"http://127.0.0.1:{port}/health"),
+            sleep_mode_flag=sleep_flag,
             control_dir=shlex.quote(control), log_path=shlex.quote(self._rollout_log_path(instance_id)))
         if template:
             # Keep explicit site templates, but placement remains the launch
@@ -3691,6 +3791,8 @@ class RuntimeElasticExecutor:
             "--max-num-seqs", str(self.config.max_concurrent_rollouts), "--seed", str(self.config.seed),
             "--worker-extension-cls", "RL_Framework.vllm_hot_reload.InplaceReloadWorkerExtension",
             "--enforce-eager", "--trust-remote-code", "--disable-log-requests"]
+        if sleep_flag:
+            server.append(sleep_flag)
         backend = str(self.config.heterogeneous_rollout.scheduling.cmlfq_kv_backend)
         if backend == "cpu_offload":
             storage = os.environ.get("LIBRA_KV_STORAGE_PATH") or str(Path(control) / "kv-store")
@@ -3718,6 +3820,9 @@ class RuntimeElasticExecutor:
         # Stop admitting new reservations even while an earlier launch commit
         # owns the gate. That commit must finish registration before we scan.
         self._closing.set()
+        loan = getattr(self, "_in_step_loan", None)
+        if loan is not None and loan.starter is not None:
+            loan.starter.exception()
         with self._lifecycle_lock:
             if self._closed:
                 return

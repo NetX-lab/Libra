@@ -237,6 +237,16 @@ def test_grpo_releases_backward_outputs_before_next_microbatch_and_optimizer(mon
 
 def _compare_vocab_shards(rank, rendezvous, bounded):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    # Gloo's worker may still hold the last reference to a reduced temporary
+    # when the Python thread joins it. Keep the logprob tensors through teardown.
+    all_reduce = dist.all_reduce
+    reduced_tensors = []
+
+    def reduce(tensor, *args, **kwargs):
+        reduced_tensors.append(tensor)
+        return all_reduce(tensor, *args, **kwargs)
+
+    dist.all_reduce = reduce
     try:
         engine = (MegatronCoreTrainEngine(model_path="unused", train_tp_size=2)
                   if bounded else MegatronCoreTrainEngine.__new__(MegatronCoreTrainEngine))
@@ -278,6 +288,7 @@ def _compare_vocab_shards(rank, rendezvous, bounded):
         torch.testing.assert_close(local_masked_logits.grad, masked_logits.grad[..., vocab_shard])
         assert not torch.count_nonzero(local_masked_logits.grad[:, 1:])
     finally:
+        dist.all_reduce = all_reduce
         dist.destroy_process_group()
 
 

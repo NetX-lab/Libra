@@ -54,6 +54,24 @@ class ReloadWeightsNcclRequest(BaseModel):
     expected_tensor_count: int | None = None
     session_id: str = ''
     expected_service_instance_id: str | None = None
+    return_owner: str | None = None
+    expected_service_generation: int | None = None
+    staged: bool = False
+
+
+class StageReloadRequest(BaseModel):
+    snapshot_id: str
+    server_instance_id: str
+    server_generation: int
+    timeout_seconds: float
+    return_owner: str | None = None
+
+
+class LoanRequest(BaseModel):
+    owner: str
+    server_instance_id: str
+    server_generation: int
+    timeout_seconds: float = 300.0
 
 
 _reload_lock = asyncio.Lock()
@@ -64,6 +82,59 @@ _custom_router = APIRouter()
 @_custom_router.get('/libra/kv/identity')
 async def publication_status(request: Request):
     return request.app.state.serving_state.status()
+
+
+async def _drive_loan_phase(state, client, *, sleeping, timeout):
+    limit = timeout if timeout > 0 else None
+
+    async def collective():
+        if await client.is_sleeping() == sleeping:
+            raise RuntimeError('vLLM state differs from the expected pre-transition phase')
+        if sleeping:
+            await client.sleep(level=2)
+        else:
+            await client.wake_up()
+        if await client.is_sleeping() != sleeping:
+            raise RuntimeError('vLLM failed to change sleep state')
+        return await client.collective_rpc('confirm_loan_phase', timeout=limit)
+
+    try:
+        workers = await asyncio.wait_for(collective(), timeout=limit)
+        state.confirm_loan_phase('sleeping' if sleeping else 'woken', workers)
+    except BaseException as exc:
+        await state.fail(repr(exc))
+        raise
+    return state.status()
+
+
+@_custom_router.post('/libra/loan/sleep')
+async def sleep_rollout(payload: LoanRequest, request: Request):
+    async with _reload_lock:
+        state = request.app.state.serving_state
+        try:
+            state.require_loan_identity(payload.owner, payload.server_instance_id, payload.server_generation)
+            if state.loan_phase == 'sleeping':
+                return state.status()
+            await state.begin_reload(payload.timeout_seconds, loan_owner=payload.owner)
+        except (RuntimeError, asyncio.TimeoutError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return await _drive_loan_phase(state, api_server.engine_client(request), sleeping=True,
+                                       timeout=payload.timeout_seconds)
+
+
+@_custom_router.post('/libra/loan/wake')
+async def wake_rollout(payload: LoanRequest, request: Request):
+    async with _reload_lock:
+        state = request.app.state.serving_state
+        try:
+            state.require_loan_phase(payload.owner, payload.server_instance_id, payload.server_generation,
+                                     ('sleeping', 'woken'))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if state.loan_phase == 'woken':
+            return state.status()
+        return await _drive_loan_phase(state, api_server.engine_client(request), sleeping=False,
+                                       timeout=payload.timeout_seconds)
 
 
 @_custom_router.post('/libra/kv/lease')
@@ -188,7 +259,19 @@ async def reload_weights_nccl(
         if ((payload.snapshot_id is None) != (payload.optimizer_revision is None)
                 or payload.optimizer_revision is not None and payload.optimizer_revision < state.optimizer_revision):
             raise HTTPException(status_code=409, detail='Missing or regressing snapshot identity')
-        await state.begin_reload(payload.timeout_seconds)
+        try:
+            if state.staged_reload is not None or payload.staged:
+                if not payload.staged or not payload.snapshot_id or state.staged_reload != payload.snapshot_id:
+                    raise RuntimeError('NCCL installation has no matching drained service')
+            if payload.return_owner is not None or state.loan_owner is not None:
+                if not payload.session_id or payload.snapshot_id is None:
+                    raise RuntimeError('A loan return requires a versioned NCCL installation')
+                state.require_loan_phase(payload.return_owner, payload.expected_service_instance_id,
+                                         payload.expected_service_generation, ('woken',))
+            elif not payload.staged:
+                await state.begin_reload(payload.timeout_seconds)
+        except (RuntimeError, asyncio.TimeoutError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         client = api_server.engine_client(request)
         try:
             results = await client.collective_rpc(
@@ -210,7 +293,28 @@ async def reload_weights_nccl(
         return dict(total_seconds=time.perf_counter()-started, workers=results,
                     prefix_cache_cleared=cleared is True, service_generation=state.server_generation,
                     service_instance_id=state.server_instance_id, snapshot_id=state.snapshot_id,
-                    optimizer_revision=state.optimizer_revision)
+                    optimizer_revision=state.optimizer_revision,
+                    **({'return_owner': payload.return_owner} if payload.return_owner else {}))
+
+
+@_custom_router.post("/publication/drain")
+async def drain_publication(payload: StageReloadRequest, request: Request):
+    async with _reload_lock:
+        state = request.app.state.serving_state
+        try:
+            return await state.stage_reload(
+                payload.snapshot_id, payload.server_instance_id, payload.server_generation,
+                payload.timeout_seconds, return_owner=payload.return_owner,
+            )
+        except (RuntimeError, asyncio.TimeoutError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc) or 'Publication drain timed out') from exc
+
+
+@_custom_router.post("/publication/cancel_drain")
+async def cancel_publication_drain(payload: StageReloadRequest, request: Request):
+    async with _reload_lock:
+        await request.app.state.serving_state.cancel_staged_reload(payload.snapshot_id)
+        return dict(snapshot_id=payload.snapshot_id)
 
 
 # vLLM 0.9.x constructs a fresh FastAPI app in build_app() and includes its
@@ -222,7 +326,8 @@ _build_app = api_server.build_app
 
 def make_serving_state(args):
     """Build the service state shared by generation and weight reload."""
-    return ServingState(args.tensor_parallel_size, args.model)
+    return ServingState(args.tensor_parallel_size, args.model,
+                        sleep_enabled=getattr(args, 'enable_sleep_mode', False))
 
 
 def _build_app_for_libra(args, *pos, **kwargs):

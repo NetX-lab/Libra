@@ -81,8 +81,31 @@ def reopen_after_publication(trainer):
     if not trainer._restored_rollouts_pending_publication:
         return
     pending = trainer._restored_rollouts_pending_publication
-    apply_availability(trainer, set(getattr(trainer, "_rollout_unavailable_ids", ())) - pending)
-    trainer._restored_rollouts_pending_publication = set()
+    executor = getattr(trainer, "runtime_elastic_executor", None)
+    grants = getattr(executor, "_rollout_return_grants", {})
+    for identity in pending:
+        grants.pop(identity, None)
+    unavailable = set(getattr(trainer, "_rollout_unavailable_ids", ())) - pending
+    dispatcher = getattr(trainer, "dispatcher", None)
+    manager = getattr(trainer, "staleness_manager", None)
+    with getattr(dispatcher, "_reconfigure_lock", nullcontext()), getattr(dispatcher, "_input_lock", nullcontext()):
+        apply_availability(trainer, unavailable)
+        trainer._restored_rollouts_pending_publication = set()
+        if manager is not None and getattr(manager, "loan_trajectory_limit", None) is not None:
+            from .rollout_lending import survivor_capacity
+            with manager.lock:
+                if unavailable:
+                    # Every logical source currently uses the full live service
+                    # layout; membership records carry the global held subset.
+                    services = {meta.instance_id for meta in trainer.config.heterogeneous_rollout.instances}
+                    capacity = survivor_capacity(trainer.config.global_resource_planner, services - unavailable)
+                    if not capacity:
+                        raise RuntimeError("restored rollout combination lacks a verified trajectory limit")
+                    manager.loan_trajectory_limit = capacity
+                else:
+                    manager.loan_trajectory_limit = None
+                    if dispatcher is not None:
+                        dispatcher._shared_loan = None
     if getattr(trainer, "_paused_for_rollout_loan", False):
         trainer._paused_for_rollout_loan = False
         trainer._resume_rollout_pipeline()

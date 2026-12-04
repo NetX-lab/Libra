@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from itertools import islice
 from threading import Lock
 from typing import Protocol
 
@@ -41,6 +42,23 @@ def can_fit_group_deadlines(deadlines: Iterable[int], revision: int, groups_per_
     )
 
 
+def select_ready_group_indices(deadlines, ready_indices, revision, groups_per_batch, selected_indices=()):
+    """Add ready groups while leaving enough current slots for each future deadline."""
+    chosen = set(selected_indices)
+    result = []
+    for index in sorted(ready_indices, key=lambda i: (deadlines[i], i)):
+        if len(chosen) == groups_per_batch:
+            break
+        if index in chosen:
+            continue
+        slots_left = groups_per_batch - len(chosen) - 1
+        remaining = sorted(deadline for i, deadline in enumerate(deadlines) if i != index and i not in chosen)
+        if can_fit_group_deadlines(remaining[slots_left:], revision + 1, groups_per_batch):
+            chosen.add(index)
+            result.append(index)
+    return result
+
+
 class StalenessManager:
     """Staleness manager implementation."""
 
@@ -54,6 +72,7 @@ class StalenessManager:
         self.version_provider = version_provider
         self.max_concurrent_rollouts = max_concurrent_rollouts
         self.runtime_max_concurrent_rollouts: int | None = None
+        self.loan_trajectory_limit: int | None = None
         self.consumer_batch_size = consumer_batch_size
         self.max_staleness = max_staleness
 
@@ -80,7 +99,7 @@ class StalenessManager:
                 return min(max(1, limit) - stats.running, credit - stats.running - stats.accepted)
             running = sum(state == "running" for group in self._groups.values()
                           for state in group.members.values())
-            return max(0, self.max_concurrent_rollouts - running)
+            return max(0, (self.loan_trajectory_limit or self.max_concurrent_rollouts) - running)
 
     def set_runtime_max_concurrent_rollouts(self, limit: int | None) -> None:
         if limit is not None and limit < 1:
@@ -213,6 +232,52 @@ class StalenessManager:
                     raise ValueError("actual sampled group revision exceeds the configured staleness")
                 group.selected = True
             return [group.group_id for group in chosen]
+
+    def select_ready_groups(self, optimizer_revision: int) -> list[str]:
+        """Release the ready part of this batch without spending reserved slots."""
+        with self.lock:
+            if optimizer_revision != self.optimizer_revision:
+                raise RuntimeError("collector revision differs from the reservation window")
+            groups = list(self._groups.values())
+            selected = select_ready_group_indices(
+                [group.deadline_revision for group in groups],
+                [i for i, group in enumerate(groups)
+                 if not group.selected and all(state == "ready" for state in group.members.values())],
+                optimizer_revision, self.consumer_batch_size // self.group_size,
+                selected_indices=[i for i, group in enumerate(groups) if group.selected],
+            )
+            for i in selected:
+                group = groups[i]
+                if optimizer_revision - group.sample_revision > self.max_staleness:
+                    raise ValueError("actual sampled group revision exceeds the configured staleness")
+                group.selected = True
+            return [groups[i].group_id for i in selected]
+
+    def current_batch_unfinished(self) -> int:
+        """Count unfinished members in this update's slots without claiming any groups."""
+        with self.lock:
+            if self.group_size is None:
+                return self.consumer_batch_size
+            slots = self.consumer_batch_size // self.group_size
+            groups = list(self._groups.values())
+            ready = [sum(state == "ready" for state in group.members.values()) for group in groups]
+            claimed = {i for i, group in enumerate(groups) if group.selected}
+            remaining = slots - len(claimed)
+            # Reservations arrive in nondecreasing deadline order. The oldest
+            # unclaimed groups fill open slots unless a younger complete group
+            # can already be collected under the same deadline rule as training.
+            available = [i for i in range(len(groups)) if i not in claimed]
+            if any(ready[i] == self.group_size for i in available[remaining:]):
+                collectable = select_ready_group_indices(
+                    [group.deadline_revision for group in groups],
+                    [i for i in available if ready[i] == self.group_size],
+                    self.optimizer_revision, slots, selected_indices=claimed,
+                )
+                claimed.update(collectable)
+                remaining -= len(collectable)
+            partial = islice((ready[i] for i in available if i not in claimed), remaining)
+            # An unreserved slot contributes zero completed members.
+            return remaining * self.group_size - sum(partial)
 
     def get_group_task_ids(self, group_id: str) -> list[int]:
         with self.lock:
