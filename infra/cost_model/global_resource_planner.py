@@ -772,6 +772,7 @@ class GlobalResourcePlanner:
         config: AsyncRLConfig,
         batch: list[Any] | None = None,
         runtime_metrics: RuntimeResourceMetrics | None = None,
+        allocation_host_gpus: list[int] | None = None,
     ) -> PlannerDecision:
         if batch is not None:
             self.observe_batch(batch)
@@ -874,6 +875,7 @@ class GlobalResourcePlanner:
             n_total_gpus=self.n_total_gpus,
             requests=workload,
             B_global=config.batch_size,
+            allocation_host_gpus=allocation_host_gpus,
             allowed_train_tp=self.allowed_train_tp,
             allowed_train_ep=self.allowed_train_ep,
             allowed_train_pp=self.allowed_train_pp,
@@ -1405,8 +1407,12 @@ class GlobalResourcePlanner:
         *,
         allocation_hosts: Sequence[str] | None = None,
     ) -> None:
-        preserve_slots = (int(config.train_gpus) == int(plan.train_gpus)
-                          and int(config.rollout_gpus) == int(plan.rollout_gpus))
+        # Preflight must bind in the same host order used by the optimizer.
+        preserve_slots = (
+            allocation_hosts is None
+            and int(config.train_gpus) == int(plan.train_gpus)
+            and int(config.rollout_gpus) == int(plan.rollout_gpus)
+        )
         previous_instances = list(config.heterogeneous_rollout.instances)
         config.n_total_gpus = plan.n_total_gpus
         config.train_gpus = plan.train_gpus
