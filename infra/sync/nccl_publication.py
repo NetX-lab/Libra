@@ -11,9 +11,17 @@ import uuid
 import torch
 
 from RL_Framework.infra.sync.collective_export import stream_export_with_consensus
+from RL_Framework.infra.sync.publication_intent import decide_publication_intent, read_publication_intent
 from RL_Framework.infra.sync.publication_session import (
     prepare_nccl_session, publication_inventory, publication_targets, verify_nccl_publication,
 )
+
+
+def _optimizer_revision(owner):
+    revision = owner.train_engine.optimizer_revision
+    if type(revision) is not int or revision < 0:
+        raise ValueError("Publication requires the current optimizer revision")
+    return revision
 
 
 class NcclPublication:
@@ -35,12 +43,10 @@ class NcclPublication:
         self.request = None
         if not offsets:
             return
-        revision = owner.train_engine.optimizer_revision
-        if type(revision) is not int or revision < 0:
-            raise ValueError("Publication requires the current optimizer revision")
         session, self.previous = prepare_nccl_session(owner, self.targets, offsets, read_state=read_state)
         self.request = dict(
-            mode="nccl", version=int(version), snapshot_id=uuid.uuid4().hex, optimizer_revision=revision,
+            mode="nccl", version=int(version), snapshot_id=uuid.uuid4().hex,
+            optimizer_revision=None if staged else _optimizer_revision(owner),
             nccl_host=str(getattr(config, "rollout_nccl_host", "") or "")
                 or os.environ.get("MASTER_ADDR", "") or socket.gethostbyname(socket.gethostname()),
             nccl_port=int(getattr(config, "rollout_nccl_port", 29620)),
@@ -51,7 +57,7 @@ class NcclPublication:
         )
         if staged:
             self.pending_drain = set(offsets)
-            self.request.update(staged=True, expected_service_generations={
+            self.request.update(staged=True, drain_timeout_s=self.timeout_s, expected_service_generations={
                 name: identity[1] for name, identity in self.previous.items()
             })
         self.snapshot = self.request["snapshot_id"]
@@ -104,12 +110,17 @@ class NcclPublication:
                     marker.get("server_generation")) != (self.snapshot, identity, generation):
                 raise RuntimeError(f"Drained marker refers to a different transaction or service: {name}")
             self.pending_drain.remove(name)
+        intent = read_publication_intent(self.directory, self.snapshot)
+        if intent is not None and intent["optimizer_revision"] is None:
+            raise CancelledError("Rollout publication drain was cancelled")
         if self.pending_drain and time.monotonic() >= self.deadline:
             raise TimeoutError(f"Timed out waiting for publication drain: {sorted(self.pending_drain)}")
         return not self.pending_drain
 
     def cancel_drain(self):
-        (self.directory / f"abort_{self.snapshot}").touch()
+        intent = decide_publication_intent(self.directory, self.snapshot, optimizer_revision=None)
+        if intent["optimizer_revision"] is not None:
+            raise RuntimeError("Cannot cancel a committed rollout publication send")
         self.deadline = self._deadline()
 
     def cancelled(self):
@@ -121,9 +132,15 @@ class NcclPublication:
 
     def begin_send(self):
         if self.request.get("staged"):
-            for name in self.offsets:
-                self._check_error(name)
-            (self.directory / f"send_{self.snapshot}").touch()
+            if not self.drained():
+                raise RuntimeError("Cannot send before all rollout targets are drained")
+            revision = _optimizer_revision(self.owner)
+            intent = decide_publication_intent(self.directory, self.snapshot, optimizer_revision=revision)
+            if intent["optimizer_revision"] is None:
+                raise CancelledError("Rollout publication drain was cancelled")
+            if intent["optimizer_revision"] != revision:
+                raise RuntimeError("Rollout publication send already committed a different optimizer revision")
+            self.request["optimizer_revision"] = revision
         self.sent_at = time.monotonic()
         return self.request
 
@@ -173,7 +190,12 @@ def send_publication(owner, request, publication):
             rate_limit_gbps=float(getattr(owner.config, "rollout_nccl_rate_limit_gbps", 0.0))),
             on_tensor=record_tensor, keepalive=publication.keepalive)
 
-    stream_export_with_consensus(owner.train_engine.stream_rollout_weights,
+    def export():
+        if _optimizer_revision(owner) != request["optimizer_revision"]:
+            raise RuntimeError("Optimizer revision changed before rollout weight export")
+        return owner.train_engine.stream_rollout_weights()
+
+    stream_export_with_consensus(export,
         is_sender=owner.is_main_process, send=send_export, group=getattr(owner, "control", None))
     if owner.is_main_process:
         publication.sent()

@@ -1,6 +1,6 @@
 """Supervisor drain/cancel and synchronous publication of a returned service."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import json
 from threading import Event
 from types import SimpleNamespace
@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from RL_Framework.infra.sync import nccl_publication, publication_session
+from RL_Framework.infra.sync.publication_intent import read_publication_intent
 from RL_Framework.scripts import restartable_vllm_server
 from RL_Framework.trainer.async_rl_trainer import AsyncRLTrainer
 
@@ -37,23 +38,27 @@ def test_staged_publication_requires_every_current_installation(trainer, tmp_pat
         trainer._write_json_atomic(tmp_path / f"drained_{name}_{txn.snapshot}.json", dict(
             snapshot_id=txn.snapshot, server_instance_id=identity, server_generation=generation))
     assert txn.drained()
-    assert not (tmp_path / f"send_{txn.snapshot}").exists()
-    txn.begin_send()
-    assert (tmp_path / f"send_{txn.snapshot}").is_file()
+    assert read_publication_intent(tmp_path, txn.snapshot) is None
+    trainer.train_engine.optimizer_revision = 2
+    assert txn.begin_send()["optimizer_revision"] == 2
+    assert read_publication_intent(tmp_path, txn.snapshot) == {"optimizer_revision": 2}
     for name, identity in [("instance_0", "a"), ("instance_1", "b" if valid_ack else "old-service")]:
         assert txn.poll_installation() is None
         trainer._write_json_atomic(tmp_path / f"ack_{name}_1.json", dict(
-            instance_id=name, version=1, snapshot_id=txn.snapshot, optimizer_revision=1,
-            server_response=dict(snapshot_id=txn.snapshot, optimizer_revision=1,
+            instance_id=name, version=1, snapshot_id=txn.snapshot, optimizer_revision=2,
+            server_response=dict(snapshot_id=txn.snapshot, optimizer_revision=2,
                                  service_instance_id=identity, service_generation=1, prefix_cache_cleared=True)))
     if valid_ack:
-        assert txn.poll_installation()["target_ids"] == ["instance_0", "instance_1"]
+        receipt = txn.poll_installation()
+        assert receipt["optimizer_revision"] == 2
+        assert receipt["target_ids"] == ["instance_0", "instance_1"]
     else:
         with pytest.raises(RuntimeError, match="Invalid physical-engine ACK"):
             txn.poll_installation()
 
 
-def test_discarded_send_intent_releases_waiting_receiver(trainer, tmp_path, monkeypatch):
+@pytest.mark.parametrize("outcome", ["send", "abort", "replacement", "timeout"])
+def test_publication_intent_releases_waiting_receiver(trainer, tmp_path, monkeypatch, outcome):
     trainer._rollout_unavailable_ids.add("instance_1")
     trainer.runtime_elastic_executor._lent_rollout["engines"].append(SimpleNamespace(instance_id="instance_1"))
     args = SimpleNamespace(instance_id="instance_0", health_url="http://a/health", ready_timeout=2, poll_interval=.01)
@@ -64,16 +69,48 @@ def test_discarded_send_intent_releases_waiting_receiver(trainer, tmp_path, monk
         return payload
 
     monkeypatch.setattr(restartable_vllm_server, "post_to_service", post)
+    if outcome == "timeout":
+        trainer.config.rollout_weight_sync_timeout_s = .3
     txn = nccl_publication.NcclPublication(trainer, 1, staged=True)
     with ThreadPoolExecutor(1) as pool:
         receiver = pool.submit(restartable_vllm_server.wait_for_publication_send, args, tmp_path, txn.request)
-        txn.wait_for(txn.drained, Event())
-        assert not (tmp_path / f"send_{txn.snapshot}").exists()
-        txn.cancel_drain()
+        try:
+            if outcome != "timeout":
+                txn.wait_for(txn.drained, Event())
+                assert read_publication_intent(tmp_path, txn.snapshot) is None
+            if outcome == "send":
+                trainer.train_engine.optimizer_revision = 2
+                txn.begin_send()
+                assert receiver.result(timeout=2) == 2
+                with pytest.raises(RuntimeError, match="Cannot cancel a committed"):
+                    txn.cancel_drain()
+            elif outcome == "abort":
+                txn.cancel_drain()
+            elif outcome == "replacement":
+                trainer._write_json_atomic(tmp_path / "reload_request.json", dict(txn.request, snapshot_id="replacement"))
+            if outcome != "send":
+                assert receiver.result(timeout=2) is None
+                with pytest.raises(CancelledError, match="drain was cancelled"):
+                    txn.begin_send()
+        finally:
+            if not receiver.done():
+                txn.cancel_drain()
+    if outcome == "send":
+        assert calls == ["/publication/drain"]
+    else:
         txn.wait_for(txn.cancelled, Event())
-        assert receiver.result(timeout=2) is False
-    assert calls == ["/publication/drain", "/publication/cancel_drain"]
-    assert (tmp_path / f"cancelled_instance_0_{txn.snapshot}").is_file()
+        assert calls == ["/publication/drain", "/publication/cancel_drain"]
+        assert (tmp_path / f"cancelled_instance_0_{txn.snapshot}").is_file()
+
+
+def test_publication_rejects_revision_change_after_send_intent(trainer):
+    txn = nccl_publication.NcclPublication(trainer, 1)
+    request = txn.begin_send()
+    trainer.train_engine.optimizer_revision = 2
+    trainer.train_engine.stream_rollout_weights = lambda: pytest.fail("Must not export a different revision")
+
+    with pytest.raises(RuntimeError, match="Optimizer revision changed before rollout weight export"):
+        nccl_publication.send_publication(trainer, request, txn)
 
 
 @pytest.mark.parametrize("owner", ["return-1", "old-loan"])

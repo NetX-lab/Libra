@@ -388,10 +388,12 @@ def test_real_http_partial_tp_failure_quarantines_service(monkeypatch):
 
 @pytest.mark.parametrize('session_id', ['', 'run-global-new-members'])
 @pytest.mark.parametrize('tensor_count', [None, 3])
+@pytest.mark.parametrize('staged', [False, True])
 def test_nccl_session_wire_from_request_file_through_http_rpc_and_worker_spec(
-        tmp_path, monkeypatch, session_id, tensor_count):
+        tmp_path, monkeypatch, session_id, tensor_count, staged):
     import httpx
     from RL_Framework.infra.sync import nccl_weight_sync
+    from RL_Framework.infra.sync.publication_intent import decide_publication_intent
     app = load_serving_app(monkeypatch, tp=1)
     service_id = app.state.serving_state.server_instance_id
     specs, payloads, rpc_args = [], [], []
@@ -426,6 +428,18 @@ def test_nccl_session_wire_from_request_file_through_http_rpc_and_worker_spec(
         request.update(nccl_session_id=session_id, expected_service_instance_ids={
             'returned': app.state.serving_state.server_instance_id,
         })
+    if staged:
+        request.update(staged=True, optimizer_revision=None,
+                       expected_service_instance_ids={'returned': service_id},
+                       expected_service_generations={'returned': 0})
+        write_json = supervisor.write_json_atomic
+
+        def publish_intent_after_drain(path, data):
+            write_json(path, data)
+            if path.name == 'drained_returned_after-return.json':
+                decide_publication_intent(tmp_path, request['snapshot_id'], optimizer_revision=2)
+
+        monkeypatch.setattr(supervisor, 'write_json_atomic', publish_intent_after_drain)
     args = NS(instance_id='returned', control_dir=str(tmp_path), health_url='http://service/health',
         initial_model='/model', ready_timeout=0, reload_strategy='parallel', reload_method='inplace',
         poll_interval=.01, command=['server'])
@@ -438,13 +452,16 @@ def test_nccl_session_wire_from_request_file_through_http_rpc_and_worker_spec(
 
     def urlopen(message, timeout):
         payload = json.loads(message.data)
-        payloads.append(payload)
-        assert message.full_url == 'http://service/reload_weights_nccl'
+        route = message.full_url.removeprefix('http://service')
+        if route == '/reload_weights_nccl':
+            payloads.append(payload)
+        else:
+            assert staged and route == '/publication/drain'
 
         async def post():
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                     base_url='http://service') as client:
-                response = await client.post('/reload_weights_nccl', json=payload)
+                response = await client.post(route, json=payload)
                 assert response.status_code == 200, response.text
                 return response.content
 
@@ -466,6 +483,7 @@ def test_nccl_session_wire_from_request_file_through_http_rpc_and_worker_spec(
     monkeypatch.setattr(supervisor.time, 'sleep', stop)
     assert supervisor.main() == 130
     assert len(payloads) == len(rpc_args) == len(specs) == 1
+    assert payloads[0]['optimizer_revision'] == 2
     if session_id:
         assert payloads[0]['session_id'] == session_id
         assert rpc_args[0][-2:] == (tensor_count, session_id)
@@ -476,6 +494,7 @@ def test_nccl_session_wire_from_request_file_through_http_rpc_and_worker_spec(
     assert specs[0].rank == 1 and specs[0].world_size == 2
     ack = json.loads((tmp_path / 'ack_returned_2.json').read_text())
     reply = ack['server_response']
+    assert ack['optimizer_revision'] == reply['optimizer_revision'] == 2
     assert reply['service_instance_id'] == service_id
     assert reply['prefix_cache_cleared'] and reply['workers'][0]['receive_complete']
     state = app.state.serving_state.status()
