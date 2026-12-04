@@ -1,5 +1,7 @@
 """Support code for Base."""
 
+from __future__ import annotations
+
 import logging
 import math
 import threading
@@ -134,6 +136,10 @@ class SchedulingResult:
     prompt_id: str = ""
     request_id: str = ""
     reserved_tokens: int | None = None
+    prefill_instance_index: int = -1
+    decode_instance_index: int = -1
+    predicted_remaining_tokens: float = 0.0
+    prefill_reserved_tokens: int | None = None
 
 
 @dataclass
@@ -187,6 +193,9 @@ class InstanceHandle:
     active_requests: int = 0
     active_tokens: int = 0
     kv_capacity_tokens: int = 0
+    role: str = "colocated"
+    host: str = ""
+    kv_port: int = 0
     _token_estimates: deque = field(default_factory=deque)
 
     def inc_active(
@@ -595,18 +604,29 @@ class BaseScheduler(ABC):
 
     # ----------------------------------------------------------------
 
-    def register_instance(self, index: int, instance_id: str, tp_degree: int):
+    def register_instance(
+        self,
+        index: int,
+        instance_id: str,
+        tp_degree: int,
+        role: str = "colocated",
+        host: str = "",
+        kv_port: int = 0,
+    ):
         """Register instance."""
         handle = InstanceHandle(
             index=index,
             instance_id=instance_id,
             tp_degree=tp_degree,
+            role=role,
+            host=host,
+            kv_port=kv_port,
         )
         self._instances.append(handle)
         self._instances_by_tp[tp_degree].append(handle)
         logger.info(
-            f"[{self.name}] registered instance {instance_id}: index={index}, TP={tp_degree} "
-            f"({len(self._instances)} instances total)"
+            f"[{self.name}] registered instance {instance_id}: index={index}, TP={tp_degree}, "
+            f"role={role} ({len(self._instances)} instances total)"
         )
 
     def get_instance_handle(self, index: int) -> Optional[InstanceHandle]:
