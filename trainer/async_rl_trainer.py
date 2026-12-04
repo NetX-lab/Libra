@@ -2031,7 +2031,13 @@ class AsyncRLTrainer:
         if self.is_main_process and self.runtime_elastic_executor is not None:
             self.runtime_elastic_executor.gradient_server = server
         lane = getattr(self.train_engine, "get_elastic_lane_state", lambda: {})()
-        public_host = str(planner_cfg.gradient_server_public_host or os.environ.get("SLURMD_NODENAME") or socket.gethostname())
+        node_host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+        core_world = int(getattr(self.train_engine, "world_size", os.environ.get("WORLD_SIZE", "1")))
+        # A single public host alias cannot represent listeners on several Core nodes.
+        multi_node = (core_world > local_world if local_world > 0
+                      else int(getattr(self.config, "num_nodes", 1) or 1) > 1)
+        public_host = node_host if multi_node else str(planner_cfg.gradient_server_public_host or node_host)
         self._write_json_atomic(
             endpoint_dir / f"rank_{self.rank}.json",
             {**endpoint.to_dict(), **lane, "host": public_host, "backend": "nccl" if native_receive else "tcp"},
