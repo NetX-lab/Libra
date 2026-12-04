@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -616,7 +617,46 @@ class HistoryDataCollector:
         if self._file_handle is None:
             return
         line = json.dumps(record.to_dict(), ensure_ascii=False)
-        self._file_handle.write(line + "\n")
+        try:
+            self._file_handle.write(line + "\n")
+        except OSError as exc:
+            self._handle_history_io_error(exc)
+
+    def _handle_history_io_error(self, exc: OSError):
+        if exc.errno != errno.E2BIG:
+            raise exc
+        history, self._file_handle = self._file_handle, None
+        try:
+            history.close()
+        except OSError:
+            pass
+        try:
+            self._truncate_partial_history_record()
+            status = "The file may end before the final step."
+        except OSError as repair_error:
+            status = f"Could not remove a partial final record: {repair_error}."
+        print(
+            f"[HistoryCollector] Stopped writing detailed history at record {self._record_count}: "
+            f"{self._jsonl_path}: {exc}. {status}",
+            flush=True,
+        )
+
+    def _truncate_partial_history_record(self) -> None:
+        # A buffered write can leave part of a line, including a partial UTF-8 character.
+        # Scan backward in bounded chunks so a large record does not require a large read.
+        with open(self._jsonl_path, "r+b") as history:
+            end = history.seek(0, os.SEEK_END)
+            offset = end
+            while offset:
+                chunk_size = min(offset, 64 * 1024)
+                offset -= chunk_size
+                history.seek(offset)
+                newline = history.read(chunk_size).rfind(b"\n")
+                if newline >= 0:
+                    offset += newline + 1
+                    break
+            if offset < end:
+                history.truncate(offset)
 
     def _write_length_profile_records(
         self,
@@ -660,7 +700,10 @@ class HistoryDataCollector:
     def _flush(self):
         """Flush."""
         if self._file_handle is not None:
-            self._file_handle.flush()
+            try:
+                self._file_handle.flush()
+            except OSError as exc:
+                self._handle_history_io_error(exc)
         if self._length_profile_handle is not None:
             self._length_profile_handle.flush()
 
