@@ -19,7 +19,7 @@ def make_executor():
     planner = SimpleNamespace(trajectory_capacity_by_routes={"D": 4, "A,D": 12, "B,C,D": 10},
                               tp4_survivor_service_ids=[], tp4_loan_target="", waterlevel_max_replicas=2,
                               elastic_hybrid_min_rollout_gpus=1, tp4_borrow_threshold=8, vllm_ready_timeout_s=2, runtime_drain_timeout_s=3)
-    return SimpleNamespace(config=SimpleNamespace(global_resource_planner=planner,
+    return SimpleNamespace(config=SimpleNamespace(global_resource_planner=planner, n_samples=4,
                                heterogeneous_rollout=SimpleNamespace(instances=list(owners.values()))),
                            _process_meta=owners, _elastic_replica_size_gpus=lambda: 4,
                            _adopt_existing_rollout_processes=lambda: None, _lent_rollout=None, _in_step_loan=None,
@@ -42,6 +42,31 @@ def test_select_measured_complete_services_by_replicas_devices_and_service_count
     assert choose().targets == ("B", "C")
     cfg.tp4_loan_target = "A"
     assert choose() is None
+
+
+def test_loan_skips_survivors_that_cannot_admit_one_grpo_group():
+    executor = make_executor()
+    cfg = executor.config.global_resource_planner
+    cfg.trajectory_capacity_by_routes = {"D": 3, "B,C,D": 4}
+    routes = [set("ABCD")]
+
+    candidate = loans.choose_waterlevel_candidate(executor, routes)
+    assert (candidate.targets, candidate.capacity) == (("A",), 4)
+    del cfg.trajectory_capacity_by_routes["B,C,D"]
+    assert loans.choose_waterlevel_candidate(executor, routes) is None
+
+
+def test_reclaim_returns_all_services_without_a_usable_partial_capacity():
+    executor = make_executor()
+    cfg = executor.config.global_resource_planner
+    cfg.trajectory_capacity_by_routes = {"D": 4, "A,D": 3, "B,C,D": 4}
+    first, second, third = [executor._process_meta[name] for name in "ABC"]
+    executor._lent_rollout = dict(engines=[first, second, third], replica_devices={
+        "h1": loans.devices([first]), "h2": loans.devices([second, third]),
+    })
+
+    assert loans.waterlevel_return_targets(executor, reclaim_gpu_count=4) == {"B", "C"}
+    assert loans.waterlevel_return_targets(executor, reclaim_devices={("a", 0)}) == set("ABC")
 
 
 @pytest.mark.parametrize(("minimum", "required", "restored"), [
@@ -80,7 +105,7 @@ def test_reclaim_complete_replica_and_preserve_other_owned_slots(tmp_path, monke
     assert loans.devices(held["engines"]) == {(s["host"], s["gpus"][0]) for s in held["slots"].values()}
     assert executor.trainer._restored_rollouts_pending_publication == restored and manager.loan_trajectory_limit == 4
     reopen_after_publication(executor.trainer)
-    assert manager.loan_trajectory_limit == loans.survivor_capacity(planner, {"D"}.union(restored))
+    assert manager.loan_trajectory_limit == loans.survivor_capacity(executor.config, {"D"}.union(restored))
     assert executor.trainer._rollout_unavailable_ids == set("ABC") - restored
 
 

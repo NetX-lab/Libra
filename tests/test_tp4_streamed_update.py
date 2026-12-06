@@ -78,7 +78,7 @@ def test_current_waterlevel_at_arm_after_publication_can_withdraw_with_prefetch_
     runner = SimpleNamespace(paused=Event(), submit=lambda fn, task_id: submitted.append(task_id))
     dispatcher = BatchTaskDispatcher(runner, manager, lambda _: None)
     sched = _waterlevel_scheduler()
-    cfg = SimpleNamespace(global_resource_planner=SimpleNamespace(
+    cfg = SimpleNamespace(n_samples=4, global_resource_planner=SimpleNamespace(
         tp4_borrow_threshold=80, tp4_loan_target="rollout-0", tp4_survivor_capacity=80,
         tp4_survivor_service_ids=list(sched.routable_service_ids()[1:])))
     executor = SimpleNamespace(config=cfg, dispatcher=dispatcher, rollout_engine=SimpleNamespace(scheduler=sched),
