@@ -1,0 +1,11 @@
+# One four-GPU rollout service can join the TP4 learner for complete GRPO groups.
+base_config: r2e_qwen3_14b_16gpu.yaml
+eval_interval: 0
+global_resource_planner:
+  tp4_waterlevel_enabled: true
+  tp4_loan_target: rollout-0
+  tp4_borrow_threshold: 80       # unfinished trajectories in this update
+  tp4_retain_threshold: 80       # unfinished trajectories in the next update
+  tp4_survivor_service_ids: [rollout-1, rollout-2, rollout-3, rollout-4, rollout-5, rollout-6]
+  tp4_survivor_capacity: 80      # concurrent trajectories after withdrawal
+  gradient_transport_backend: nccl

@@ -11,7 +11,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 || $1 != --source ]]; then
-    echo "Usage: sbatch [site options] $0 --source SOURCE --model MODEL --tasks TASKS --run-dir RUN_DIR [--config CONFIG]"
+    echo "Usage: sbatch [site options] $0 --source SOURCE --model MODEL --tasks TASKS --run-dir RUN_DIR [--config CONFIG] [--history-jsonl PROFILE] [--plan-only]"
     [[ ${1:-} == --help || ${1:-} == -h ]] && exit 0
     exit 2
 fi

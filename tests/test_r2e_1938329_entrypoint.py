@@ -20,7 +20,7 @@ def test_shipped_preset_binds_one_core_node_and_three_rollout_nodes(tmp_path, mo
     monkeypatch.chdir(tmp_path)
     config = load_config(str(Path(__file__).resolve().parents[1] / "configs/r2e_qwen3_14b_16gpu.yaml"))
     nodes = ["core", "rollout1", "rollout2", "rollout3"]
-    bind_placement(config, nodes, tmp_path / "model", tmp_path)
+    config, placement = bind_placement(config, nodes, tmp_path / "model", tmp_path)
     instances = config.heterogeneous_rollout.instances
     assert [service.tp for service in instances] == [4, 2, 2, 1, 1, 1, 1]
     assert {(s.host, gpu) for s in instances for gpu in s.gpus} == {
@@ -28,13 +28,13 @@ def test_shipped_preset_binds_one_core_node_and_three_rollout_nodes(tmp_path, mo
     }
     assert (config.train_tp_size, config.train_dp_size, config.grpo_objective) == (4, 1, "decoupled")
     assert (config.total_steps, config.batch_size, config.n_samples) == (100, 96, 4)
-    argv = train_command(nodes[0], tmp_path / "planned.yaml", tmp_path / "tasks.jsonl")
+    argv = train_command(placement, nodes[0], tmp_path / "planned.yaml", tmp_path / "tasks.jsonl", config.master_port)
     assert "--nodelist=core" in argv and "--nproc-per-node=4" in argv
     assert argv[argv.index("--module") + 1] == "RL_Framework.examples.r2e_gym_1938329"
 
 
 def _example():
-    name = "examples.r2e_gym_1938329"
+    name = "RL_Framework.examples.r2e_gym_1938329"
     assert importlib.util.find_spec(name) is not None, "Missing formal R2E example entrypoint"
     return importlib.import_module(name)
 

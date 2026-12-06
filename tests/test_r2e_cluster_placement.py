@@ -76,6 +76,13 @@ def test_cluster_seed_covers_both_rollout_nodes_without_changing_input():
     assert_physical_coverage(planned, placement)
 
 
+def test_preflight_keeps_configured_service_ids_when_the_seed_still_fits():
+    original = config(train_gpus=4, instances=[4, 2, 2])
+    seeded = seed_cluster_config(original, ["core", "rollout-a", "rollout-b"])
+    assert [item.instance_id for item in seeded.heterogeneous_rollout.instances] == [
+        item.instance_id for item in original.heterogeneous_rollout.instances]
+
+
 def test_startup_plans_shared_node_with_real_cost_and_preserves_global_concurrency():
     original = config(train_gpus=2, instances=[2, 2, 2])
     controls = original.global_resource_planner

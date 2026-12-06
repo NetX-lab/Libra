@@ -28,86 +28,47 @@ from RL_Framework.infra.cost_model.startup_profile import (
 )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--output-config", required=True)
-    parser.add_argument("--placement-json", required=True)
-    parser.add_argument("--host", action="append", required=True)
-    parser.add_argument("--gpus-per-host", type=int, default=8)
-    parser.add_argument("--history-jsonl", default="")
-    parser.add_argument("--profile-dataset-jsonl", default="")
-    parser.add_argument("--profile-output-jsonl", default="")
-    parser.add_argument("--profile-summary-json", default="")
-    parser.add_argument("--profile-sample-size", type=int, default=0)
-    parser.add_argument("--profile-strategy", default="")
-    parser.add_argument("--profile-seed", type=int, default=None)
-    parser.add_argument("--profile-samples-per-prompt", type=int, default=0)
-    parser.add_argument(
-        "--allow-synthetic-fallback",
-        action="store_true",
-        help="Use synthetic lengths only when no real startup profile is provided",
-    )
-    parser.add_argument("--synthetic-requests", type=int, default=32)
-    parser.add_argument("--synthetic-input-len", type=int, default=1024)
-    parser.add_argument("--synthetic-output-len", type=int, default=2048)
-    args = parser.parse_args()
-
-    hosts = list(dict.fromkeys(args.host))
-    if len(hosts) != len(args.host):
-        raise ValueError("candidate hosts must be unique")
-    if args.gpus_per_host <= 0:
-        raise ValueError("gpus-per-host must be positive")
-
-    config = AsyncRLConfig.from_yaml(args.config)
-    config = seed_cluster_config(config, hosts, args.gpus_per_host)
+def load_startup_history(config, *, history_jsonl="", profile_dataset_jsonl="", profile_output_jsonl="",
+                         profile_summary_json="", profile_sample_size=0, profile_strategy="",
+                         profile_seed=None, profile_samples_per_prompt=0, allow_synthetic_fallback=False,
+                         synthetic_requests=32, synthetic_input_len=1024, synthetic_output_len=2048):
     planner_cfg = config.global_resource_planner
-    planner_cfg.initial_allocation_strategy = "grp"
-    planner_cfg.fixed_train_gpus = 0
-    planner_cfg.allocation_granularity_gpus = max(
-        args.gpus_per_host, int(planner_cfg.allocation_granularity_gpus)
-    )
-    planner_cfg.min_train_gpus = max(args.gpus_per_host, planner_cfg.min_train_gpus)
-    planner_cfg.min_rollout_gpus = max(
-        args.gpus_per_host, planner_cfg.min_rollout_gpus
-    )
-
     history = None
     history_source = "real_profile"
-    history_path = args.history_jsonl
+    history_path = history_jsonl
     profile_summary = {}
-    if args.history_jsonl:
-        history = load_history_jsonl(args.history_jsonl)
+    if history_jsonl:
+        history = load_history_jsonl(history_jsonl)
         if not history:
-            raise ValueError(f"history-jsonl is empty: {args.history_jsonl}")
+            raise ValueError(f"history-jsonl is empty: {history_jsonl}")
         profile_summary = summarize_length_profile(history)
     elif planner_cfg.startup_profile_enabled and (
-        args.profile_dataset_jsonl or planner_cfg.startup_profile_dataset_jsonl
+        profile_dataset_jsonl or planner_cfg.startup_profile_dataset_jsonl
     ):
         profile_dataset = (
-            args.profile_dataset_jsonl or planner_cfg.startup_profile_dataset_jsonl
+            profile_dataset_jsonl or planner_cfg.startup_profile_dataset_jsonl
         )
         sample_size = (
-            args.profile_sample_size
-            if args.profile_sample_size > 0
+            profile_sample_size
+            if profile_sample_size > 0
             else int(planner_cfg.startup_profile_sample_size)
         )
-        strategy = args.profile_strategy or planner_cfg.startup_profile_strategy
+        strategy = profile_strategy or planner_cfg.startup_profile_strategy
         seed = (
-            int(args.profile_seed)
-            if args.profile_seed is not None
+            int(profile_seed)
+            if profile_seed is not None
             else int(planner_cfg.startup_profile_seed)
         )
         samples_per_prompt = (
-            args.profile_samples_per_prompt
-            if args.profile_samples_per_prompt > 0
+            profile_samples_per_prompt
+            if profile_samples_per_prompt > 0
             else int(planner_cfg.startup_profile_samples_per_prompt)
         )
         profile_history_path = (
-            args.profile_output_jsonl or planner_cfg.startup_profile_history_jsonl
+            profile_output_jsonl or planner_cfg.startup_profile_history_jsonl
         )
         profile_summary_path = (
-            args.profile_summary_json or planner_cfg.startup_profile_summary_json
+            profile_summary_json or planner_cfg.startup_profile_summary_json
         )
         profile_metadata = startup_profile_metadata(
             dataset_jsonl=profile_dataset,
@@ -182,12 +143,12 @@ def main() -> None:
                 write_profile_jsonl(history, profile_history_path)
             if profile_summary_path:
                 write_profile_summary(profile_summary, profile_summary_path)
-    elif args.allow_synthetic_fallback or planner_cfg.startup_profile_allow_synthetic_fallback:
+    elif allow_synthetic_fallback or planner_cfg.startup_profile_allow_synthetic_fallback:
         history_source = "synthetic_fallback"
         history = synthetic_history(
-            num_requests=args.synthetic_requests,
-            input_len=args.synthetic_input_len,
-            output_len=args.synthetic_output_len,
+            num_requests=synthetic_requests,
+            input_len=synthetic_input_len,
+            output_len=synthetic_output_len,
         )
         profile_summary = summarize_length_profile(history)
     else:
@@ -197,6 +158,61 @@ def main() -> None:
             "global_resource_planner.startup_profile_dataset_jsonl, or explicitly "
             "enable --allow-synthetic-fallback"
         )
+    return history, history_source, history_path, profile_summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--output-config", required=True)
+    parser.add_argument("--placement-json", required=True)
+    parser.add_argument("--host", action="append", required=True)
+    parser.add_argument("--gpus-per-host", type=int, default=8)
+    parser.add_argument("--history-jsonl", default="")
+    parser.add_argument("--profile-dataset-jsonl", default="")
+    parser.add_argument("--profile-output-jsonl", default="")
+    parser.add_argument("--profile-summary-json", default="")
+    parser.add_argument("--profile-sample-size", type=int, default=0)
+    parser.add_argument("--profile-strategy", default="")
+    parser.add_argument("--profile-seed", type=int, default=None)
+    parser.add_argument("--profile-samples-per-prompt", type=int, default=0)
+    parser.add_argument(
+        "--allow-synthetic-fallback",
+        action="store_true",
+        help="Use synthetic lengths only when no real startup profile is provided",
+    )
+    parser.add_argument("--synthetic-requests", type=int, default=32)
+    parser.add_argument("--synthetic-input-len", type=int, default=1024)
+    parser.add_argument("--synthetic-output-len", type=int, default=2048)
+    args = parser.parse_args()
+
+    hosts = list(dict.fromkeys(args.host))
+    if len(hosts) != len(args.host):
+        raise ValueError("candidate hosts must be unique")
+    if args.gpus_per_host <= 0:
+        raise ValueError("gpus-per-host must be positive")
+
+    config = AsyncRLConfig.from_yaml(args.config)
+    config = seed_cluster_config(config, hosts, args.gpus_per_host)
+    planner_cfg = config.global_resource_planner
+    planner_cfg.initial_allocation_strategy = "grp"
+    planner_cfg.fixed_train_gpus = 0
+    planner_cfg.allocation_granularity_gpus = max(
+        args.gpus_per_host, int(planner_cfg.allocation_granularity_gpus)
+    )
+    planner_cfg.min_train_gpus = max(args.gpus_per_host, planner_cfg.min_train_gpus)
+    planner_cfg.min_rollout_gpus = max(
+        args.gpus_per_host, planner_cfg.min_rollout_gpus
+    )
+
+    history, history_source, history_path, profile_summary = load_startup_history(
+        config, history_jsonl=args.history_jsonl,
+        profile_dataset_jsonl=args.profile_dataset_jsonl, profile_output_jsonl=args.profile_output_jsonl,
+        profile_summary_json=args.profile_summary_json, profile_sample_size=args.profile_sample_size,
+        profile_strategy=args.profile_strategy, profile_seed=args.profile_seed,
+        profile_samples_per_prompt=args.profile_samples_per_prompt,
+        allow_synthetic_fallback=args.allow_synthetic_fallback, synthetic_requests=args.synthetic_requests,
+        synthetic_input_len=args.synthetic_input_len, synthetic_output_len=args.synthetic_output_len)
     result = PreflightPlanner(config, apply_best_candidate=True).run(history, allocation_hosts=hosts)
     if not result.applied or result.applied_plan is None:
         raise RuntimeError("Initial GRP did not produce a feasible resource plan")
