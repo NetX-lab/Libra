@@ -1594,19 +1594,28 @@ def test_hybrid_worker_command_launches_mcore_in_own_process_group(mode, replica
 
 
 
-def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize("public_host, local_ranks, expected_host", [
+    ("", "1", "train-b"),
+    ("train-a", "1", "train-b"),
+    ("train-alias", "2", "train-alias"),
+])
+def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypatch, public_host, local_ranks, expected_host):
     from RL_Framework.infra.elastic.gradient_ipc import GradientEndpoint
     from RL_Framework.scripts import elastic_hybrid_worker as worker
     from RL_Framework.trainer import async_rl_trainer as trainer_module
 
+    monkeypatch.setenv('SLURMD_NODENAME', 'train-b')
+    monkeypatch.setenv('LOCAL_WORLD_SIZE', local_ranks)
     cfg = _config()
     task_root = tmp_path / 'worker task space'
     published_root = task_root
     cfg.global_resource_planner.elastic_hybrid_planning_enabled = True
     cfg.global_resource_planner.hybrid_worker_task_dir = str(task_root)
+    cfg.global_resource_planner.gradient_server_public_host = public_host
     lane = dict(data_parallel_rank=1, tensor_parallel_rank=0,
         pipeline_parallel_rank=0, context_parallel_rank=0)
     engine = SimpleNamespace(
+        world_size=2,
         configure_elastic_training=lambda *args, **kwargs: None,
         get_elastic_core_replica_ids=lambda: ['dp1'],
         get_elastic_lane_state=lambda: lane,
@@ -1625,6 +1634,8 @@ def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypat
         producer._init_nonblocking_elastic_core()
         receipt = published_root / 'core_endpoints' / 'rank_3.json'
         assert receipt.is_file()
+        (receipt.parent / 'rank_0.json').write_text(json.dumps(
+            dict(lane, data_parallel_rank=0, host='train-a', port=23456)))
         argv = shlex.split(executor._build_hybrid_worker_command(
             worker_id='hybrid0', target_core_id='dp1', snapshot_path='/snapshot', gpus=[2],
         ))
@@ -1633,7 +1644,7 @@ def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypat
         args = worker.parse_args()
         resolved = worker._endpoint_for_lane(args, engine)
         assert resolved == json.loads(receipt.read_text())
-        assert (resolved['port'], resolved['authkey']) == (12345, 'lane-auth')
+        assert (resolved['host'], resolved['port'], resolved['authkey']) == (expected_host, 12345, 'lane-auth')
         assert Path(args.gradient_endpoint_dir) == receipt.parent
         receipt.unlink()
         with pytest.raises(RuntimeError, match='no core gradient endpoint matches'):

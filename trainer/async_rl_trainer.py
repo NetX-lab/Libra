@@ -38,6 +38,7 @@ from RL_Framework.infra.elastic.batch_partition import (
 )
 from RL_Framework.infra.elastic.runtime_boundary import RuntimeBoundaryProtocol, read_record
 from RL_Framework.infra.elastic.gradient_ipc import ElasticGradientServer, GradientUpdate
+from RL_Framework.infra.elastic.weight_refresh import gradient_only_workers
 from RL_Framework.infra.execution.async_runner import AsyncTaskRunner
 from RL_Framework.infra.execution.batch_dispatcher import BatchTaskDispatcher, TaskInput
 from RL_Framework.infra.observability.history_collector import HistoryDataCollector, ResourceConfig
@@ -2011,22 +2012,35 @@ class AsyncRLTrainer:
         endpoint_dir = Path(planner_cfg.hybrid_worker_endpoint_dir or task_dir) / "core_endpoints"
         endpoint_dir.mkdir(parents=True, exist_ok=True)
 
+        self.train_engine.elastic_gradient_delivery_only = gradient_only_workers(self.config)
+        native_receive = {}
+        if self.train_engine.elastic_gradient_delivery_only:
+            from RL_Framework.infra.elastic.native_nccl import receive_gradients
+
+            native_receive["receive_nccl"] = lambda session: receive_gradients(self.train_engine, session)
         server = ElasticGradientServer(
             host=str(planner_cfg.gradient_server_host),
             port=0,
             authkey=str(planner_cfg.gradient_server_authkey),
             on_payload=self.train_engine.enqueue_hybrid_gradient_payload,
             update_timeout=float(planner_cfg.hybrid_update_timeout_s),
+            **native_receive,
         )
         endpoint = server.start()
         self._elastic_gradient_server = server
         if self.is_main_process and self.runtime_elastic_executor is not None:
             self.runtime_elastic_executor.gradient_server = server
         lane = getattr(self.train_engine, "get_elastic_lane_state", lambda: {})()
-        public_host = str(planner_cfg.gradient_server_public_host or socket.gethostname())
+        node_host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+        core_world = int(getattr(self.train_engine, "world_size", os.environ.get("WORLD_SIZE", "1")))
+        # A single public host alias cannot represent listeners on several Core nodes.
+        multi_node = (core_world > local_world if local_world > 0
+                      else int(getattr(self.config, "num_nodes", 1) or 1) > 1)
+        public_host = node_host if multi_node else str(planner_cfg.gradient_server_public_host or node_host)
         self._write_json_atomic(
             endpoint_dir / f"rank_{self.rank}.json",
-            {**endpoint.to_dict(), **lane, "host": public_host, "backend": "tcp"},
+            {**endpoint.to_dict(), **lane, "host": public_host, "backend": "nccl" if native_receive else "tcp"},
         )
         session_path = task_dir / "membership_session.json"
         if self.is_main_process:
@@ -2044,6 +2058,12 @@ class AsyncRLTrainer:
 
         def publish_update(update: GradientUpdate) -> None:
             server.publish_update(update)
+            if native_receive and (self._phase_tracer is not None or self._trace_train_phases):
+                _, total, counts = self.train_engine._elastic_batch_partition
+                self._trace_train_phase(update.step, "hybrid_gradients_merged",
+                                        replica_id=update.replica_id, sample_count=counts[update.replica_id],
+                                        global_sample_count=total, state_version=update.state_version,
+                                        membership_epoch=update.membership_epoch, **lane)
 
         callback_setter = getattr(self.train_engine, "set_elastic_gradient_update_callback", None)
         if callable(callback_setter):

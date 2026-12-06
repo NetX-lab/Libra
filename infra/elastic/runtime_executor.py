@@ -26,6 +26,8 @@ from RL_Framework.infra.cost_model.global_resource_planner import (
     PlannerDecision,
 )
 
+from RL_Framework.infra.elastic.weight_refresh import gradient_only_workers, pending_install
+
 if TYPE_CHECKING:  # pragma: no cover
     from RL_Framework.infra.elastic.hybrid_pool import ElasticHybridPool
 
@@ -710,7 +712,12 @@ class RuntimeElasticExecutor:
         revision = int(getattr(self.train_engine, "optimizer_revision", 0))
         if revision in self._snapshot_manifests:
             return self._snapshot_manifests[revision]
-        receipts = dispatch_core_command(self, "capture")
+        weights = gradient_only_workers(self.config)
+        options = {"target": {"state_kind": "weights"}} if weights else {}
+        receipts = dispatch_core_command(self, "capture", **options)
+        return self._store_core_manifest(receipts, revision, weights)
+
+    def _store_core_manifest(self, receipts, revision, weights):
         lanes: dict[str, dict[str, str]] = {}
         for receipt in receipts:
             if int(receipt["optimizer_revision"]) != revision:
@@ -727,14 +734,18 @@ class RuntimeElasticExecutor:
                 or any(set(value) != {str(i) for i in range(width)} for value in lanes.values())):
             raise RuntimeError("core snapshot is missing model-parallel lanes")
         # DistributedOptimizer gathers each TP lane's complete Adam/master
-        # state on its DP-zero rank. DP followers have identical parameters but
-        # no complete optimizer payload; every joining replica reads DP zero.
-        if int(self.config.train_ep_size) == 1:
+        # state on its DP-zero rank. Only full-state installs need that copy.
+        # A gradient-only worker returns gradients on its weight supplier's pair.
+        if not weights and int(self.config.train_ep_size) == 1:
             lanes = {core: dict(lanes["dp0"]) for core in lanes}
         manifest = {
             "format": "libra-ehp-lanes-v1", "optimizer_revision": revision,
             "snapshot_id": uuid.uuid4().hex, "lanes": lanes,
         }
+        if weights:
+            manifest["state_kind"] = "weights"
+            if getattr(self.train_engine, "hybrid_weight_transport", "tcp") == "nccl":
+                manifest["transport"] = "nccl"
         path = self._coordination_dir() / f"ehp_state_{revision}_{manifest['snapshot_id']}.json"
         self._write_json_atomic(path, manifest)
         self._snapshot_manifests[revision] = str(path)
@@ -796,13 +807,21 @@ class RuntimeElasticExecutor:
             if self._snapshot_manifests:
                 from RL_Framework.infra.elastic.core_reconfiguration import dispatch_core_command
                 revisions = dict(self._snapshot_manifests)
-                dispatch_core_command(self, "release", revisions=revisions)
+                weights = gradient_only_workers(self.config)
+                if weights:
+                    retained = {meta.weight_contract["optimizer_revision"] for meta in self._hybrid_worker_meta.values()
+                                if pending_install(meta)}
+                    revisions = {rev: path for rev, path in revisions.items() if rev not in retained}
+                if not revisions:
+                    return
+                options = {"target": {"state_kind": "weights"}} if weights else {}
+                dispatch_core_command(self, "release", revisions=revisions, **options)
                 # Keep manifests and the request on any rank/transport error.
                 # Repeating a successful local release is idempotent.
                 for revision, manifest in revisions.items():
                     Path(manifest).unlink(missing_ok=True)
                     self._snapshot_manifests.pop(revision, None)
-            self._snapshot_cleanup_requested = False
+            self._snapshot_cleanup_requested = bool(self._snapshot_manifests)
 
     def _stop_snapshot_loader(self, worker_id, result=None):
         self._snapshot_stop_pending.add(worker_id)
