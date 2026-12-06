@@ -116,8 +116,8 @@ class _AdamAdapter:
         return True, self.model.weight.main_grad.norm(), 0
 
 
-@pytest.mark.parametrize("fault", ["", "missing", "shape", "retired"])
-def test_gradient_only_ack_is_gated_by_the_assigned_merge(fault):
+@pytest.mark.parametrize("fault", ["", "missing", "shape", "retired", "retired_at_merge"])
+def test_gradient_only_ack_is_gated_by_the_assigned_merge(fault, monkeypatch):
     engine = MegatronCoreTrainEngine.__new__(MegatronCoreTrainEngine)
     domain = InterReplicaGradientDomain(core_replica_ids=["dp0"])
     domain.request_join("hybrid", "dp0", membership_epoch=7)
@@ -141,10 +141,19 @@ def test_gradient_only_ack_is_gated_by_the_assigned_merge(fault):
         engine.enqueue_hybrid_gradient_payload(_payload(tensors=(torch.ones(2) if fault == "shape" else torch.tensor([4.]),)))
     if fault == "retired":
         domain.detach("hybrid", membership_epoch=8)
+    if fault == "retired_at_merge":
+        reduce = domain.reduce_core_gradients
+
+        def retire_then_reduce(**kwargs):
+            domain.detach("hybrid", membership_epoch=8)
+            return reduce(**kwargs)
+
+        monkeypatch.setattr(domain, "reduce_core_gradients", retire_then_reduce)
     if fault:
         with pytest.raises(RuntimeError, match="gradient delivery failed"):
             engine._apply_elastic_inter_replica_gradients()
         assert replies == []
+        assert grad.item() == 1.
     else:
         engine._apply_elastic_inter_replica_gradients()
         assert grad.item() == 2.

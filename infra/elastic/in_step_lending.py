@@ -25,7 +25,7 @@ def reserve_in_step_routes(trainer, step, targets, routes, *, receipt=None):
     from .rollout_lending import survivor_capacity
     cfg = trainer.config.global_resource_planner
     targets = frozenset(targets)
-    capacity = survivor_capacity(cfg, set(routes) - targets)
+    capacity = survivor_capacity(trainer.config, set(routes) - targets)
     if not capacity or cfg.tp4_loan_target and targets != {cfg.tp4_loan_target}:
         return False
 

@@ -98,9 +98,9 @@ def reopen_after_publication(trainer):
                     # Every logical source currently uses the full live service
                     # layout; membership records carry the global held subset.
                     services = {meta.instance_id for meta in trainer.config.heterogeneous_rollout.instances}
-                    capacity = survivor_capacity(trainer.config.global_resource_planner, services - unavailable)
+                    capacity = survivor_capacity(trainer.config, services - unavailable)
                     if not capacity:
-                        raise RuntimeError("restored rollout combination lacks a verified trajectory limit")
+                        raise RuntimeError("restored rollout combination lacks a verified capacity for a full GRPO group")
                     manager.loan_trajectory_limit = capacity
                 else:
                     manager.loan_trajectory_limit = None

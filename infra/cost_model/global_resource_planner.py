@@ -1422,8 +1422,12 @@ class GlobalResourcePlanner:
         *,
         allocation_hosts: Sequence[str] | None = None,
     ) -> None:
-        preserve_slots = (int(config.train_gpus) == int(plan.train_gpus)
-                          and int(config.rollout_gpus) == int(plan.rollout_gpus))
+        # Preflight must bind in the same host order used by the optimizer.
+        preserve_slots = (
+            allocation_hosts is None
+            and int(config.train_gpus) == int(plan.train_gpus)
+            and int(config.rollout_gpus) == int(plan.rollout_gpus)
+        )
         previous_instances = list(config.heterogeneous_rollout.instances)
         config.n_total_gpus = plan.n_total_gpus
         config.train_gpus = plan.train_gpus

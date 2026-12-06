@@ -101,6 +101,28 @@ def test_startup_plans_shared_node_with_real_cost_and_preserves_global_concurren
     assert_physical_coverage(planned, placement)
 
 
+def test_startup_binds_rollout_in_allocation_host_order():
+    original = config(train_gpus=2, instances=[6, 2, 2])
+    controls = original.global_resource_planner
+    controls.allowed_rollout_tp = [3, 4]
+    controls.min_rollout_gpus = 10
+    # Seed instances list the full rollout host first. The new TP4 service
+    # must take the shared host so both TP3 services fit on the full host.
+    planned, placement = materialize_cluster(
+        original,
+        ["shared", "rollout"],
+        gpus_per_host=6,
+        history=[{"input_len": 1024, "output_len": 128}] * 16,
+    )
+
+    assert placement["train_gpu_ids"] == {"shared": [0, 1]}
+    assert [(s.host, s.tp, s.gpus) for s in planned.heterogeneous_rollout.instances] == [
+        ("shared", 4, [2, 3, 4, 5]),
+        ("rollout", 3, [0, 1, 2]),
+        ("rollout", 3, [3, 4, 5]),
+    ]
+
+
 def test_materialization_preserves_a_grp_selected_two_node_core():
     hosts = ["n0", "n1", "n2"]
     seeded = seed_cluster_config(config(), hosts)

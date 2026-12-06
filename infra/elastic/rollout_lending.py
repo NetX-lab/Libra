@@ -76,13 +76,16 @@ def devices(services):
     return {(meta.host, int(gpu)) for meta in services for gpu in meta.gpus}
 
 
-def survivor_capacity(cfg, routes):
+def survivor_capacity(config, routes):
+    """Return the measured capacity only if it can admit a complete GRPO group."""
+    cfg = config.global_resource_planner
     routes = frozenset(routes)
     capacities = getattr(cfg, "trajectory_capacity_by_routes", {})
     capacity = capacities.get(",".join(sorted(routes)))
     if capacity is None and routes == set(getattr(cfg, "tp4_survivor_service_ids", ())):
         capacity = getattr(cfg, "tp4_survivor_capacity", 0)
-    return int(capacity or 0)
+    capacity = int(capacity or 0)
+    return capacity if capacity >= config.n_samples else 0
 
 
 @dataclass(frozen=True)
@@ -141,7 +144,7 @@ def choose_waterlevel_candidate(executor, source_routes, blocked_devices=()):
         if not set(targets) <= permitted:
             continue
         selected = [owners[name] for name in targets]
-        capacity = survivor_capacity(cfg, survivors)
+        capacity = survivor_capacity(executor.config, survivors)
         replicas = min(limit, loan_replica_capacity(all_services, selected, width, reserve))
         if not capacity or not replicas or any(
                 loan_replica_capacity(all_services, selected[:i] + selected[i+1:], width, reserve) >= replicas
@@ -174,7 +177,7 @@ def waterlevel_return_targets(executor, *, reclaim_devices=(), reclaim_gpu_count
                 continue
             if any(group.intersection(released) and not group <= released for group in replicas):
                 continue
-            if not survivor_capacity(executor.config.global_resource_planner, survivors.union(subset)):
+            if not survivor_capacity(executor.config, survivors.union(subset)):
                 continue
             ranking = (len(released), count, subset)
             if score is None or ranking < score:

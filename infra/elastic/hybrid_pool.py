@@ -531,6 +531,7 @@ class InterReplicaGradientDomain:
         in_place: bool = False,
         accepted_hybrid_stats: list[dict[str, float]] | None = None,
         defer_core_exchange: bool = False,
+        required_hybrid_ids: set[str] | None = None,
     ) -> dict[str, tuple[torch.Tensor, ...]]:
         """Reduce local sample means into the fixed global batch gradient.
 
@@ -543,6 +544,7 @@ class InterReplicaGradientDomain:
         chunks, rather than duplicating every FP32 model gradient. The default
         retains independent output buffers and leaves its inputs untouched.
         When requested, report statistics for the same accepted local lanes.
+        Require the assigned Hybrid lanes to match the membership used for reduction.
         """
         distributed = (
             dist is not None
@@ -624,6 +626,14 @@ class InterReplicaGradientDomain:
             if weighted and not payload.normalized_by_global_batch:
                 scale = payload.sample_count / global_sample_count
             accepted.append((target, payload, scale))
+        if required_hybrid_ids is not None:
+            accepted_ids = {payload.replica_id for _, payload, _ in accepted}
+            if accepted_ids != required_hybrid_ids:
+                raise RuntimeError(
+                    f"assigned Hybrid gradients differ from the accepted lanes: "
+                    f"missing={sorted(required_hybrid_ids - accepted_ids)}, "
+                    f"unexpected={sorted(accepted_ids - required_hybrid_ids)}"
+                )
         # Validate the complete payload set before mutating an owned buffer or
         # marking a payload consumed, including failures in a later payload.
         if in_place:
