@@ -552,3 +552,68 @@ def test_late_hybrid_activation_is_fenced_before_runtime_done(tmp_path, monkeypa
         handle.result(timeout=2)
     assert launches == []
     assert read_record(leader._runtime_boundary_protocol.runtime_done_path())["status"] == "success"
+
+
+@pytest.mark.parametrize(("strategy", "layout_changes"), [
+    ("diff", True), ("restart_all", True), ("prewarm", True), ("restart_all", False),
+])
+def test_waterlevel_post_applies_approved_layout_at_the_next_free_boundary(
+        tmp_path, monkeypatch, strategy, layout_changes):
+    from RL_Framework.config import HeterogeneousInstanceConfig as Service
+
+    trainer = AsyncRLTrainer.__new__(AsyncRLTrainer)
+    held = Service(instance_id="loan", tp=2, host="b", gpus=[0, 1], port=9001)
+    active = Service(instance_id="active", tp=2, host="a", gpus=[0, 1], port=9000)
+    config = make_config(tmp_path)
+    trainer.config = config
+    config.total_steps = 4
+    config.heterogeneous_rollout.instances = [held, active]
+    cfg = config.global_resource_planner
+    cfg.tp4_waterlevel_enabled = cfg.runtime_manage_rollout_processes = True
+    cfg.tp4_retain_threshold = 8
+    cfg.runtime_rollout_reconfigure_strategy = strategy
+    cfg.runtime_prewarm_no_spare_fallback_strategy = "restart_all"
+    cfg.trajectory_capacity_by_routes = {"active": 8, "new0,new1": 8}
+    proposed = [held, active]
+    if layout_changes:
+        # Diff replaces the borrowed service. Prewarm and restart_all only
+        # change the active service, on a host with no free GPUs.
+        changing, stable = (held, active) if strategy == "diff" else (active, held)
+        proposed = [stable, Service(instance_id="new0", host=changing.host, tp=1, gpus=[0], port=9010),
+                    Service(instance_id="new1", host=changing.host, tp=1, gpus=[1], port=9011)]
+
+    def preview(plan, config):
+        config.heterogeneous_rollout.instances = proposed
+
+    trainer.global_resource_planner = SimpleNamespace(apply_plan_to_config=preview)
+    executor = RuntimeElasticExecutor(config=config, planner=trainer.global_resource_planner)
+    executor._process_meta = {item.instance_id: item for item in (held, active)}
+    executor._lent_rollout = {"engines": [held]}
+    trainer.runtime_elastic_executor = executor
+    plan = SimpleNamespace(train_gpus=config.train_gpus, rollout_tp_list=[s.tp for s in proposed])
+    trainer._waterlevel_layout = PlannerDecision(step=0, candidate_plan=plan, current_plan=plan,
+        reason="forced_runtime_reconfigure", should_reconfigure=True, resource_should_reconfigure=True)
+    stats = {"experiment_loan": {"next_batch_unfinished_trajectories": 8}}
+    actions = []
+
+    def finish(trainer, step, stats, *, reclaim_devices=()):
+        actions.append(("waterlevel", step, set(reclaim_devices)))
+        if reclaim_devices:
+            executor._lent_rollout = None
+
+    monkeypatch.setattr("RL_Framework.infra.elastic.in_step_training.finish_waterlevel_boundary", finish)
+
+    def execute(step, decision, stats, *, prepared=None):
+        actions.append(("apply", step, decision.step))
+        stats["global_resource_planner_runtime"] = {"applied": True}
+
+    trainer._execute_global_resource_plan = execute
+    trainer._run_waterlevel_boundary(0, [], stats)
+    if not layout_changes:
+        assert actions == [("waterlevel", 0, set())]
+        assert stats["global_resource_planner_runtime"]["reason"] == "runtime_plan_already_applied"
+        assert executor._lent_rollout and trainer._waterlevel_layout is None
+        return
+    assert actions == [("waterlevel", 0, {("b", 0), ("b", 1)})]
+    trainer._run_waterlevel_boundary(1, [], stats)
+    assert actions[-1] == ("apply", 1, 1) and trainer._waterlevel_layout is None

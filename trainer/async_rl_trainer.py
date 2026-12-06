@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
@@ -32,13 +33,13 @@ from RL_Framework.engine.train_engine import TrainEngine
 from RL_Framework.engine.train_factory import create_train_engine
 from RL_Framework.infra.cost_model.global_resource_planner import CoreRuntimeCapabilities, GlobalResourcePlanner
 from RL_Framework.infra.cost_model.startup_profile import load_length_profile_records
+from RL_Framework.infra.elastic.weight_refresh import gradient_only_workers
 from RL_Framework.infra.elastic.runtime_executor import RuntimeElasticExecutor
 from RL_Framework.infra.elastic.batch_partition import (
     complete_group_sample_counts, partition_complete_grpo_groups,
 )
 from RL_Framework.infra.elastic.runtime_boundary import RuntimeBoundaryProtocol, read_record
 from RL_Framework.infra.elastic.gradient_ipc import ElasticGradientServer, GradientUpdate
-from RL_Framework.infra.elastic.weight_refresh import gradient_only_workers
 from RL_Framework.infra.execution.async_runner import AsyncTaskRunner
 from RL_Framework.infra.execution.batch_dispatcher import BatchTaskDispatcher, TaskInput
 from RL_Framework.infra.observability.history_collector import HistoryDataCollector, ResourceConfig
@@ -76,6 +77,10 @@ class AsyncRLTrainer:
         self.staleness_manager: StalenessManager | None = None
         self.dispatcher: BatchTaskDispatcher | None = None
         self._bounded_rollout_production = False
+        self._stream_publication_pool: ThreadPoolExecutor | None = None
+        self._stream_publication_stop = threading.Event()
+        self._stream_publication = None
+        self._stream_publication_active = False
         self._pending_grpo_groups: dict[str, list[dict[str, Any]]] = {}
 
 
@@ -107,6 +112,8 @@ class AsyncRLTrainer:
         self._grp_executor: ThreadPoolExecutor | None = None
         self._grp_future: Future | None = None
         self._grp_future_step: int | None = None
+        self._waterlevel_layout = None
+        self._waterlevel_reclaim_devices = set()
         self._runtime_reconfiguration_coord_id: str = ""
         self._runtime_follow_stop = threading.Event()
         self._runtime_follow_thread: threading.Thread | None = None
@@ -295,6 +302,8 @@ class AsyncRLTrainer:
                     flush=True,
                 )
         self._configure_rollout_production()
+        if gradient_only_workers(self.config) and not self._bounded_rollout_production:
+            raise ValueError("Waterlevel training requires bounded rollout production")
         self._initialize_elastic_communication_domains()
         self._init_nonblocking_elastic_core()
 
@@ -335,7 +344,7 @@ class AsyncRLTrainer:
             self.staleness_manager = StalenessManager(
                 version_provider=self.train_engine,
                 max_concurrent_rollouts=self.config.max_concurrent_rollouts,
-                consumer_batch_size=max(1, self._source_batch_sample_count()),
+                consumer_batch_size=self._source_batch_sample_count(),
                 max_staleness=self.config.max_head_offpolicyness,
             )
 
@@ -563,6 +572,39 @@ class AsyncRLTrainer:
                             group_id=group_id,
                             rollout_index=rollout_index,
                         )
+
+    def _start_stream_sources(self, step, data_gen):
+        from RL_Framework.infra.elastic.in_step_training import _verify_lanes
+        from RL_Framework.infra.execution.stream_sources import StreamSources
+
+        self._source_training_batch = []
+        source_count = getattr(self, "_rollout_source_world_size", None) or 1
+        self._stream_sources = None
+        if source_count > 1:
+            store = dist.PrefixStore(f"libra/stream-sources/{step}/", dist.distributed_c10d._get_default_store())
+            quotas = complete_group_sample_counts(self.config.batch_size, self.config.n_samples, source_count)
+            self._stream_sources = StreamSources(store, quotas)
+
+        def start():
+            if self.dispatcher is None:
+                return
+            quota = self._source_batch_sample_count() if source_count > 1 else self.config.batch_size
+            if not quota:
+                return
+            self.dispatcher.start_production(data_gen, self.config.n_samples)
+            if source_count > 1 and self._rollout_source_rank != 0:
+                self._stream_sources.forward(self._rollout_source_rank, self.dispatcher,
+                                             int(self.train_engine.optimizer_revision), quota,
+                                             self._source_training_batch)
+
+        _verify_lanes(self, start, f"Streamed update {step} could not start")
+
+    def _collect_stream_groups(self, revision, *, wait_s=0.):
+        if self._stream_sources is not None:
+            return self._stream_sources.collect(self.dispatcher, revision, self._source_training_batch, wait_s)
+        rows = self.dispatcher.collect_ready_groups(revision, wait_s=wait_s)
+        self._source_training_batch.extend(rows)
+        return rows
 
     def _collect_complete_grpo_batch(self, data_gen, batch_size: int):
         """Wait for complete groups reserved for this optimizer revision."""
@@ -878,72 +920,66 @@ class AsyncRLTrainer:
 
 
             self._trace_train_phase(step, "collect_batch_start")
-            batch, participants = self._collect_fixed_global_batch(
-                data_gen, local_batch_size, active_hybrid_ids,
-            )
-            self._trace_train_phase(step, "collect_batch_done", batch_size=len(batch))
-            if getattr(self.config, "grpo_objective", "legacy") == "decoupled":
-                # Padding, advantages and anchors belong to this training view.
-                batch = [dict(row) for row in batch]
-
-            align_trajectories = getattr(
-                self.train_engine,
-                "align_distributed_trajectories",
-                None,
-            )
-            if callable(align_trajectories):
-                self._trace_train_phase(step, "align_start")
-                batch = align_trajectories(batch)
-                self._trace_train_phase(step, "align_done")
-
-            rollout_time = time.time() - step_start
-
-
-            adv_start = time.time()
-            self._trace_train_phase(step, "advantage_start")
-            batch = self._compute_advantages(batch)
-            global_batch = batch
-            batch = self._assign_fixed_global_batch(step, global_batch, participants)
-            advantage_time = time.time() - adv_start
-            self._trace_train_phase(step, "advantage_done")
-
-
-            recompute_time = 0.0
-            if self.config.recompute_logprobs:
-                recompute_start = time.time()
-                self._trace_train_phase(step, "recompute_logprobs_start")
-                self.train_engine.recompute_logprobs(batch)
-                recompute_time = time.time() - recompute_start
-                self._trace_train_phase(
-                    step,
-                    "recompute_logprobs_done",
-                    seconds=f"{recompute_time:.3f}",
+            streamed = gradient_only_workers(self.config)
+            if streamed:
+                train_start = time.time()
+                stats, recompute_time, global_batch, rollout_time, advantage_time = (
+                    self._run_streamed_core_update(step, data_gen, active_hybrid_ids)
                 )
+                batch = global_batch
+            else:
+                batch, participants = self._collect_fixed_global_batch(
+                    data_gen, local_batch_size, active_hybrid_ids,
+                )
+                self._trace_train_phase(step, "collect_batch_done", batch_size=len(batch))
+                if getattr(self.config, "grpo_objective", "legacy") == "decoupled":
+                    # Padding, advantages and anchors belong to this training view.
+                    batch = [dict(row) for row in batch]
+
+                align_trajectories = getattr(
+                    self.train_engine,
+                    "align_distributed_trajectories",
+                    None,
+                )
+                if callable(align_trajectories):
+                    self._trace_train_phase(step, "align_start")
+                    batch = align_trajectories(batch)
+                    self._trace_train_phase(step, "align_done")
+
+                rollout_time = time.time() - step_start
 
 
-            train_start = time.time()
-            self._trace_train_phase(step, "grpo_update_start")
-            stats = self.train_engine.grpo_update(batch, ppo_epochs=self.config.ppo_epochs)
-            reward_start = time.time()
-            self._trace_train_phase(step, "reward_compute_start")
-            reward_values = torch.cat(
-                [traj["rewards"].reshape(-1).float() for traj in global_batch]
-            )
-            stats.update(
-                {
-                    "reward_mean": float(reward_values.mean()),
-                    "reward_std": float(reward_values.std(unbiased=False)),
-                    "reward_min": float(reward_values.min()),
-                    "reward_max": float(reward_values.max()),
-                }
-            )
-            self._trace_train_phase(
-                step,
-                "reward_compute_done",
-                seconds=f"{time.time() - reward_start:.6f}",
-                reward_count=int(reward_values.numel()),
-            )
+                adv_start = time.time()
+                self._trace_train_phase(step, "advantage_start")
+                batch = self._compute_advantages(batch)
+                global_batch = batch
+                batch = self._assign_fixed_global_batch(step, global_batch, participants)
+                advantage_time = time.time() - adv_start
+                self._trace_train_phase(step, "advantage_done")
+
+
+                recompute_time = 0.0
+                if self.config.recompute_logprobs:
+                    recompute_start = time.time()
+                    self._trace_train_phase(step, "recompute_logprobs_start")
+                    self.train_engine.recompute_logprobs(batch)
+                    recompute_time = time.time() - recompute_start
+                    self._trace_train_phase(
+                        step,
+                        "recompute_logprobs_done",
+                        seconds=f"{recompute_time:.3f}",
+                    )
+
+
+                train_start = time.time()
+                self._trace_train_phase(step, "grpo_update_start")
+                stats = self.train_engine.grpo_update(batch, ppo_epochs=self.config.ppo_epochs)
+            if not streamed:
+                stats.update(self._batch_reward_stats(step, global_batch))
             train_time = time.time() - train_start
+            if streamed:
+                train_time -= (recompute_time + stats["group_supply_wait_s"] + stats["prior_publication_wait_s"]
+                               + stats["prior_publication_export_s"])
             self._trace_train_phase(
                 step,
                 "grpo_update_done",
@@ -951,17 +987,31 @@ class AsyncRLTrainer:
             )
 
 
+            unfinished = 0
+            if streamed and self._stream_sources is not None:
+                self._stream_sources.close()
             if self._bounded_rollout_production and self.dispatcher is not None:
                 if local_batch_size:
                     self.dispatcher.retire_batch(
                         self._source_training_batch, int(self.train_engine.optimizer_revision),
                     )
+                    if streamed and step + 1 < self.config.total_steps:
+                        unfinished = self.staleness_manager.current_batch_unfinished()
                     self._source_training_batch = []
                 if step + 1 == self.config.total_steps:
                     self.dispatcher.destroy()
                     self.dispatcher = self.async_runner = None
                     if self.runtime_elastic_executor is not None:
                         self.runtime_elastic_executor.dispatcher = None
+            if streamed:
+                if step + 1 < self.config.total_steps and self._rollout_source_world_size > 1:
+                    counts = [None] * self.world_size
+                    dist.all_gather_object(counts, unfinished, group=self.control)
+                    unfinished = sum(counts)
+                if self.is_main_process:
+                    stats["experiment_loan"]["next_batch_unfinished_trajectories"] = (
+                        unfinished if step + 1 < self.config.total_steps else None
+                    )
             should_sync = self.config.sync_interval > 0 and (step + 1) % self.config.sync_interval == 0
             publish_after_post = should_sync and self._bounded_rollout_production
             weight_sync_time, rollout_sync_drain = 0.0, None
@@ -970,8 +1020,8 @@ class AsyncRLTrainer:
             step_total_time = time.time() - step_start
 
 
-            stats["n_trajectories"] = len(global_batch)
-            stats["local_n_trajectories"] = len(batch)
+            stats["n_trajectories"] = self.config.batch_size if streamed else len(global_batch)
+            stats["local_n_trajectories"] = self.train_engine._elastic_batch_partition[0] if streamed else len(batch)
             stats["rollout_time"] = rollout_time
             stats["train_time"] = train_time
             stats["weight_sync_time"] = weight_sync_time
@@ -984,6 +1034,10 @@ class AsyncRLTrainer:
             stats.update(self._advantage_stats)
             self.stats = stats
 
+
+            if getattr(self, "_batch_loan", None) is not None:
+                from RL_Framework.infra.elastic.in_step_lending import finish_in_step_loan
+                finish_in_step_loan(self, step, stats)
 
             profiled_sequences = None
             history_resource_config = None
@@ -1008,19 +1062,23 @@ class AsyncRLTrainer:
                 self._trace_train_phase(step, "follow_reconfig_after_step_done")
 
 
-            if publish_after_post:
-                weight_sync_time, _ = self._periodic_weight_sync(step)
+            overlap = False
+            if publish_after_post and getattr(self, "_layout_published_revision", None) == step + 1:
+                if self.dispatcher is not None and self.staleness_manager.group_reservations_enabled:
+                    self.dispatcher.on_publication(step + 1)
+            elif publish_after_post:
+                overlap = streamed and step + 1 < self.config.total_steps and not self._evaluation_due(step)
+                if overlap:
+                    self._start_stream_publication(step)
+                else:
+                    weight_sync_time, _ = self._periodic_weight_sync(step)
             stats["weight_sync_time"] = weight_sync_time
             stats["step_time"] = time.time() - step_start
             stats["version"] = self.train_engine.get_version()
-            if profiled_sequences is not None:
-                self._record_history_step(step, global_batch, stats,
-                                          rollout_time, train_time,
-                                          weight_sync_time, advantage_time,
-                                          recompute_time, stats["step_time"],
-                                          profiled_sequences=profiled_sequences,
-                                          resource_config=history_resource_config)
-            self._log_to_wandb(stats, step)
+            if overlap:
+                self._stream_publication_log = (step, global_batch, stats, profiled_sequences, history_resource_config, step_start)
+            else:
+                self._record_step_result(step, global_batch, stats, profiled_sequences, history_resource_config)
             self._run_periodic_evaluation(workflow, dataset, step)
 
 
@@ -1067,6 +1125,241 @@ class AsyncRLTrainer:
             print("\n" + "=" * 60)
             print(f"Training complete. Total time: {total_time:.1f}s")
             print("=" * 60)
+
+    def _record_step_result(self, step, batch, stats, profiled_sequences, resource_config):
+        if profiled_sequences is not None:
+            self._record_history_step(
+                step, batch, stats, stats["rollout_time"], stats["train_time"], stats["weight_sync_time"],
+                stats["advantage_time"], stats["recompute_logprob_time"], stats["step_time"],
+                profiled_sequences=profiled_sequences, resource_config=resource_config,
+            )
+        self._log_to_wandb(stats, step)
+
+    def _batch_reward_stats(self, step, global_batch):
+        reward_start = time.time()
+        self._trace_train_phase(step, "reward_compute_start")
+        reward_values = torch.cat(
+            [traj["rewards"].reshape(-1).float() for traj in global_batch]
+        )
+        stats = {
+            "reward_mean": float(reward_values.mean()),
+            "reward_std": float(reward_values.std(unbiased=False)),
+            "reward_min": float(reward_values.min()),
+            "reward_max": float(reward_values.max()),
+        }
+        self._trace_train_phase(
+            step,
+            "reward_compute_done",
+            seconds=f"{time.time() - reward_start:.6f}",
+            reward_count=int(reward_values.numel()),
+        )
+        return stats
+
+    def _run_streamed_core_update(self, step, data_gen, active_hybrid_ids):
+        from RL_Framework.infra.elastic.in_step_training import WaterlevelLoan, _broadcast
+        from RL_Framework.infra.elastic.streamed_groups import held_core_groups
+
+        engine = self.train_engine
+        count = self.config.batch_size
+        group_size = self.config.n_samples
+        revision = int(engine.optimizer_revision)
+        main = self.is_main_process
+        batch = []
+        advantage_time = 0.
+        advantages = defaultdict(int)
+        first_group_at = None
+        started = time.monotonic()
+        loan = WaterlevelLoan(self, step)
+        loan.prepare()
+        self._start_stream_sources(step, data_gen)
+        if main:
+            pool = getattr(self.runtime_elastic_executor, "elastic_pool", None)
+            if pool is not None:
+                active_hybrid_ids = set(active_hybrid_ids) | {
+                    identity for identity, record in pool.membership_snapshot().items()
+                    if record["role"] in {"hybrid_joining", "hybrid_training"}
+                }
+        loan.arm()
+        engine.set_elastic_training_step(step, ())
+
+        def fill(remaining):
+            nonlocal advantage_time, first_group_at
+            rows = self._collect_stream_groups(revision)
+            if not rows:
+                return
+            if first_group_at is None:
+                first_group_at = time.monotonic()
+                self._trace_train_phase(step, "first_legal_group", group_id=rows[0]["grpo_group_id"])
+            aligned = engine.align_distributed_trajectories([dict(row) for row in rows], shared_shapes=True)
+            for offset in range(0, len(rows), group_size):
+                group = aligned[offset:offset + group_size]
+                adv_started = time.monotonic()
+                self._compute_advantages(group)
+                advantage_time += time.monotonic() - adv_started
+                for key in ("grpo_singleton_groups", "grpo_zero_variance_groups"):
+                    advantages[key] += self._advantage_stats[key]
+                remaining[group[0]["grpo_group_id"]] = group
+                batch.extend(group)
+            if len(batch) == count:
+                self._trace_train_phase(step, "collect_batch_done", batch_size=count)
+
+        claims = {}
+        owned = held_core_groups(self, step, batch, active_hybrid_ids, fill, loan, claims)
+        try:
+            stats, recompute_s = engine.grpo_update_grouped(owned, global_sample_count=count)
+        except Exception as exc:
+            # If backward failed while holding a group, re-enter the claims
+            # protocol so every Core observes the failed assignment.
+            owned.throw(exc)
+            raise
+        finally:
+            owned.close()
+            if main:
+                self.dispatcher.set_loan_observer(None)
+        summary = None
+        if main:
+            summary = (self._batch_reward_stats(step, batch), advantages, first_group_at - started, advantage_time)
+        rewards, advantages, rollout_time, advantage_time = _broadcast(self, summary)
+        stats.update(rewards)
+        stats["experiment_loan"] = loan.receipt
+        if main:
+            stats["held_group_claims"] = claims
+            self._trace_train_phase(step, "held_group_claims", **claims)
+        self._trace_train_phase(step, "adam_committed", optimizer_revision=int(engine.optimizer_revision))
+        self._advantage_stats = {
+            **advantages, "grpo_num_groups": count // group_size, "grpo_mean_group_size": group_size,
+        }
+        stats.update(loan.stream_times)
+        return stats, recompute_s, batch, rollout_time, advantage_time
+
+    def _start_stream_publication(self, step):
+        from RL_Framework.infra.elastic.rollout_lifecycle import _broadcast
+        from RL_Framework.infra.sync.nccl_publication import NcclPublication
+
+        self._trace_train_phase(step, "weight_sync_start")
+        self._stream_publication_started_at = time.monotonic()
+        error = ""
+        if self.is_main_process:
+            try:
+                self._stream_publication = NcclPublication(self, step + 1, staged=True)
+                if self._stream_publication.request is None:
+                    raise RuntimeError("streamed publication requires an active rollout target")
+                if self._stream_publication_pool is None:
+                    self._stream_publication_pool = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="rollout-publication")
+                self._stream_publication_future = self._stream_publication_pool.submit(self._wait_stream_drain)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        _broadcast(self, {"error": f"Could not prepare rollout publication: {error}" if error else ""})
+        self._stream_publication_active = True
+
+    def _wait_stream_drain(self, attempt=0, error=None):
+        from RL_Framework.infra.sync.nccl_publication import NcclPublication
+
+        publication = self._stream_publication
+        while True:
+            if error is None:
+                try:
+                    publication.wait_for(publication.drained, self._stream_publication_stop)
+                except (CancelledError, RuntimeError, TimeoutError) as exc:
+                    if self._stream_publication_stop.is_set():
+                        raise
+                    error = str(exc)
+                else:
+                    self._trace_train_phase(publication.version - 1, "weight_sync_drained",
+                                            snapshot_id=publication.snapshot, target_ids=list(publication.offsets))
+                    return attempt
+            publication.cancel_drain()
+            if attempt:
+                raise RuntimeError(f"Rollout publication drain failed again: {error}")
+            self._trace_train_phase(publication.version - 1, "weight_sync_drain_retry", error=error)
+            publication.wait_for(publication.cancelled, self._stream_publication_stop)
+            publication = self._stream_publication = NcclPublication(self, publication.version, staged=True)
+            attempt, error = 1, None
+
+    def _poll_stream_publication(self):
+        if not getattr(self, "_stream_publication_active", False) or not self._stream_publication_future.done():
+            return None
+        result = self._stream_publication_future.result()
+        publication = self._stream_publication
+        if publication.sent_at is None:
+            # A stalled or failed collector can still cancel this drain until
+            # every Core lane reaches the export boundary.
+            return ("send", publication.request)
+        return result
+
+    def _wait_stream_installation(self):
+        publication = self._stream_publication
+        receipt = publication.wait_for(publication.poll_installation, self._stream_publication_stop)
+        with self.dispatcher._reconfigure_lock:
+            times = self._open_stream_admission(receipt)
+            self.dispatcher.check_loan_observer()
+        return ("installed", receipt, times)
+
+    def _open_stream_admission(self, receipt):
+        from RL_Framework.infra.elastic.in_step_lending import complete_in_step_publication
+        from RL_Framework.infra.elastic.rollout_lifecycle import reopen_after_publication
+
+        revision = receipt["version"]
+        reopen_after_publication(self)
+        complete_in_step_publication(self)
+        self.dispatcher.on_publication(revision)
+        elapsed = time.monotonic() - self._stream_publication_started_at
+        opened_at = time.time()
+        self.last_publication = receipt
+        self._trace_train_phase(revision - 1, "weight_sync_admission_open", revision=revision,
+                                snapshot_id=receipt["snapshot_id"], target_ids=receipt["target_ids"])
+        return elapsed, opened_at
+
+    def _apply_stream_publication(self, event):
+        from RL_Framework.infra.elastic.in_step_lending import complete_in_step_publication
+        from RL_Framework.infra.elastic.rollout_lifecycle import reopen_after_publication
+        from RL_Framework.infra.sync.nccl_publication import send_publication
+
+        action, payload = event[:2]
+        publication = getattr(self, "_stream_publication", None)
+        if action == "send":
+            step = payload["version"] - 1
+            self._trace_train_phase(step, "weight_sync_export_start")
+            from RL_Framework.infra.elastic.rollout_lifecycle import _broadcast
+
+            decision = {}
+            if self.is_main_process:
+                try:
+                    decision = {"request": publication.begin_send()}
+                except (CancelledError, RuntimeError, TimeoutError) as exc:
+                    attempt = self._stream_publication_future.result()
+                    self._stream_publication_future = self._stream_publication_pool.submit(
+                        self._wait_stream_drain, attempt, str(exc))
+                    decision = {"retry": True}
+                except Exception as exc:
+                    decision = {"error": f"Could not release rollout receivers: {exc}"}
+            decision = _broadcast(self, decision)
+            if decision.get("retry"):
+                return
+            send_publication(self, decision["request"], publication)
+            if self.is_main_process:
+                self._stream_publication_future = self._stream_publication_pool.submit(self._wait_stream_installation)
+            self._trace_train_phase(step, "weight_sync_export_done")
+            return
+        revision = payload["version"]
+        self.train_engine.set_version(revision)
+        if not self.is_main_process:
+            self.last_publication = payload
+            reopen_after_publication(self)
+            complete_in_step_publication(self)
+            if self.dispatcher is not None:
+                self.dispatcher.on_publication(revision)
+        self._stream_publication_active = False
+        self._stream_publication = None
+        if publication is not None:
+            publication.keepalive.clear()
+        elapsed, opened_at = event[2]
+        self._trace_train_phase(revision - 1, "weight_sync_done")
+        step, batch, stats, sequences, resources, step_start = self._stream_publication_log
+        self._stream_publication_log = None
+        stats.update(weight_sync_time=elapsed, version=revision, step_time=opened_at - step_start)
+        self._record_step_result(step, batch, stats, sequences, resources)
 
     def _periodic_weight_sync(self, step):
         """Synchronize via the drain and publication path selected at setup."""
@@ -1118,6 +1411,9 @@ class AsyncRLTrainer:
             self.train_engine.set_version(step + 1)
         if installed:
             reopen_after_publication(self)
+            if getattr(getattr(self.config, "global_resource_planner", None), "tp4_waterlevel_enabled", False):
+                from RL_Framework.infra.elastic.in_step_lending import complete_in_step_publication
+                complete_in_step_publication(self)
             if bounded and self.dispatcher is not None and self.staleness_manager.group_reservations_enabled:
                 self.dispatcher.on_publication(step + 1)
         if not bounded and not self._rollout_unavailable_ids:
@@ -1143,10 +1439,13 @@ class AsyncRLTrainer:
             limit = self._sync_aware_rollout_limit(step=step, batch_size=batch_size)
             self.staleness_manager.set_runtime_max_concurrent_rollouts(limit)
 
+    def _evaluation_due(self, step):
+        interval = int(self.config.eval_interval or 0)
+        return interval > 0 and step > 0 and step % interval == 0
+
     def _run_periodic_evaluation(self, workflow, dataset, step: int):
         """Run rank-0 evaluation while other ranks wait outside NCCL collectives."""
-        interval = int(self.config.eval_interval or 0)
-        if interval <= 0 or step <= 0 or step % interval != 0:
+        if not self._evaluation_due(step):
             return
         if not hasattr(workflow, "evaluate") or self.rollout_engine is None:
             return
@@ -1742,8 +2041,21 @@ class AsyncRLTrainer:
             except Exception as e:
                 print(f"WARNING: Failed to delete weights {version_dir_map[v]}: {e}")
 
+    def _stop_stream_publication(self):
+        pool = getattr(self, "_stream_publication_pool", None)
+        if pool is not None:
+            self._stream_publication_stop.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            self._stream_publication_pool = None
+        publication = getattr(self, "_stream_publication", None)
+        if publication is not None and publication.request and publication.sent_at is None:
+            publication.cancel_drain()
+
     def _cleanup(self, *, wait_for_hybrid_tasks=False):
-        """Cleanup."""
+        sources = getattr(self, "_stream_sources", None)
+        if sources is not None:
+            sources.close()
+        self._stop_stream_publication()
         if self.dispatcher is not None:
             self.dispatcher.destroy()
         elif self.async_runner is not None:
@@ -2180,10 +2492,61 @@ class AsyncRLTrainer:
         protocol.publish(self._runtime_post_boundary, "post")
         self._runtime_boundary_published = True
 
+    def _run_waterlevel_boundary(self, step, batch, stats):
+        from RL_Framework.infra.elastic.in_step_training import finish_waterlevel_boundary
+        from RL_Framework.infra.elastic.rollout_lending import devices, survivor_capacity
+        last = step + 1 == self.config.total_steps
+        if (not last and getattr(self, "_waterlevel_layout", None) is None
+                and getattr(self, "global_resource_planner", None) is not None):
+            self._run_global_resource_planner(step, batch, stats)
+        layout = None if last else getattr(self, "_waterlevel_layout", None)
+        reclaim = set()
+        if layout is not None:
+            executor = self.runtime_elastic_executor
+            layout.step = step
+            prepared = executor.prepare_transaction(layout)
+            if not (prepared.should_execute and prepared.resource_reconfiguration):
+                stats["global_resource_planner_runtime"] = prepared.result.to_dict()
+                self._waterlevel_layout = None
+                self._waterlevel_reclaim_devices = set()
+                finish_waterlevel_boundary(self, step, stats)
+                return
+            held = (executor._lent_rollout or {}).get("engines", [])
+            preview = deepcopy(self.config)
+            self.global_resource_planner.apply_plan_to_config(layout.candidate_plan, preview)
+            planned = {i.instance_id: i for i in preview.heterogeneous_rollout.instances}
+            for meta in held:
+                service = planned.get(meta.instance_id)
+                if service is None or not executor._same_rollout_process(meta, service):
+                    reclaim.update(devices([meta]))
+            strategy = prepared.strategy
+            if (held and strategy == "prewarm" and not prepared.cluster_swap_enabled
+                    and preview.global_resource_planner.runtime_prewarm_no_spare_fallback_strategy == "restart_all"
+                    and executor._prewarm_capacity_issue(list(planned.values()), preview.heterogeneous_rollout)):
+                strategy = "restart_all"
+            if held and strategy == "restart_all" and not prepared.cluster_swap_enabled:
+                reclaim = devices(held)
+            held_ids = {meta.instance_id for meta in held}
+            if held and not reclaim and not survivor_capacity(preview.global_resource_planner, planned.keys() - held_ids):
+                reclaim = devices(held)
+            self._waterlevel_reclaim_devices = reclaim
+            unfinished = stats["experiment_loan"]["next_batch_unfinished_trajectories"]
+            if not reclaim and (not held or unfinished <= self.config.global_resource_planner.tp4_retain_threshold):
+                self._execute_global_resource_plan(step, layout, stats, prepared=prepared)
+                self._waterlevel_layout = None
+                self._waterlevel_reclaim_devices = set()
+                if stats.get("global_resource_planner_runtime", {}).get("applied"):
+                    stats["experiment_loan"]["post_action"] = "retain" if held else "none"
+                    return
+        finish_waterlevel_boundary(self, step, stats, reclaim_devices=reclaim)
+
     def _run_global_resource_planner_at_boundary(self, step: int, batch: list, stats: dict) -> None:
         self._runtime_post_boundary = step
         self._runtime_boundary_published = False
         try:
+            if gradient_only_workers(self.config):
+                self._run_waterlevel_boundary(step, batch, stats)
+                return
             if step + 1 >= self.config.total_steps:
                 return
             self._run_global_resource_planner(step, batch, stats)
@@ -2481,8 +2844,10 @@ class AsyncRLTrainer:
         else:
             self.rollout_engine.reconfigure_from_plan(None, self.config)
         if hasattr(self.rollout_engine, "wait_for_ready"):
+            held = self._rollout_unavailable_ids - self._restored_rollouts_pending_publication
             self.rollout_engine.wait_for_ready(
-                timeout=float(self.config.global_resource_planner.vllm_ready_timeout_s)
+                timeout=float(self.config.global_resource_planner.vllm_ready_timeout_s),
+                **({"exclude_ids": held} if held else {}),
             )
         executor = self.runtime_elastic_executor
         if executor is not None:
@@ -2799,7 +3164,7 @@ class AsyncRLTrainer:
             except (OSError, ValueError, KeyError, json.JSONDecodeError):
                 continue
 
-    def _dispatch_hybrid_training_batches(self, step: int) -> None:
+    def _dispatch_hybrid_training_batches(self, step: int, *, claim_groups: bool = False):
         if not self._pending_hybrid_training_batches or not self.is_main_process:
             return
         planner_cfg = self.config.global_resource_planner
@@ -2809,6 +3174,7 @@ class AsyncRLTrainer:
         domain = getattr(self.train_engine, "elastic_gradient_domain", None)
         frozen_epochs = domain.membership_state().get("membership_epochs", {}) if domain is not None else {}
         state_version = int(getattr(self.train_engine, "optimizer_revision", self.train_engine.get_version()))
+        channels = {}
         for worker_id, trajectories in self._pending_hybrid_training_batches.items():
             membership_path = task_dir / "membership" / f"{worker_id}.json"
             if not membership_path.exists():
@@ -2819,7 +3185,10 @@ class AsyncRLTrainer:
                 raise RuntimeError(f"active hybrid membership changed before dispatch: {worker_id}")
             if worker_id in frozen_epochs and int(state.get("membership_epoch", 0)) != int(frozen_epochs[worker_id]):
                 raise RuntimeError(f"active hybrid generation changed before dispatch: {worker_id}")
-            task_path = task_dir / f"{worker_id}.step_{step}.pt"
+            executor = self.runtime_elastic_executor
+            identity = executor.hybrid_task_identity(worker_id) if executor is not None else {}
+            owner = "." + identity["launch_owner"] if claim_groups else ""
+            task_path = task_dir / f"{worker_id}.step_{step}{owner}.pt"
             for suffix in ("", ".done", ".failed", ".error", ".cancelled"):
                 existing = Path(str(task_path) + suffix)
                 if existing.exists():
@@ -2833,12 +3202,16 @@ class AsyncRLTrainer:
                     "membership_epoch": int(state.get("membership_epoch", 0)),
                     "sample_count": len(trajectories),
                     "global_sample_count": int(self.config.batch_size),
-                    "snapshot_path": "" if lockstep else str(self.train_engine.get_elastic_state_snapshot_path(state_version)),
+                    "snapshot_path": "" if claim_groups or lockstep else str(self.train_engine.get_elastic_state_snapshot_path(state_version)),
                 }
-            executor = self.runtime_elastic_executor
             if executor is not None:
-                task_data.update(executor.hybrid_task_identity(worker_id))
+                task_data.update(identity)
                 task_data["membership_run_id"] = self._elastic_membership_run_id
+            if claim_groups:
+                from RL_Framework.infra.elastic.held_group_protocol import HeldGroupChannel
+
+                task_data["claim_groups"] = True
+                channels[worker_id] = HeldGroupChannel(task_path, task_data)
             registered = False
             try:
                 torch.save(task_data, tmp_path)
@@ -2855,6 +3228,7 @@ class AsyncRLTrainer:
                     pass  # Keep the original save/publication failure.
                 raise
         self._pending_hybrid_training_batches.clear()
+        return channels
 
     def _runtime_length_profile_path(self) -> str:
         planner_cfg = self.config.global_resource_planner
@@ -3067,12 +3441,20 @@ class AsyncRLTrainer:
             self._clear_runtime_reconfiguration_pending()
 
     def _apply_global_resource_planner_decision(self, step: int, decision, stats: dict):
+        if gradient_only_workers(self.config):
+            stats["global_resource_planner"] = decision.to_dict()
+            if decision.resource_should_reconfigure:
+                self._waterlevel_layout = decision
+            return
+        self._execute_global_resource_plan(step, decision, stats)
+
+    def _execute_global_resource_plan(self, step, decision, stats, *, prepared=None):
         planner = self.global_resource_planner
         recheck = getattr(planner, "recheck_elastic_signal", None)
         member_only = getattr(decision, "resource_should_reconfigure", None) is False
         elastic_planning = (getattr(planner, "elastic_hybrid_planning_enabled", False)
                             or getattr(decision, "elastic_hybrid_signal", None) is not None)
-        if member_only and elastic_planning and callable(recheck):
+        if member_only and elastic_planning and callable(recheck) and not gradient_only_workers(self.config):
             metrics = planner.observe_runtime(
                 step=step,
                 dispatcher_metrics=self.dispatcher.get_runtime_metrics() if self.dispatcher is not None else {},
@@ -3117,7 +3499,8 @@ class AsyncRLTrainer:
             )
 
         if self.runtime_elastic_executor is not None:
-            prepared = self.runtime_elastic_executor.prepare_transaction(decision)
+            if prepared is None:
+                prepared = self.runtime_elastic_executor.prepare_transaction(decision)
             pre_reset = bool(
                 prepared.should_execute
                 and prepared.resource_reconfiguration

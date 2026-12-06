@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import shlex
 import sys
-import time
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -322,10 +322,14 @@ def test_runtime_executor_applies_grp_signal_with_non_blocking_join():
         rollout_pressure=0.1,
         ttl_steps=10,
     )
-    release_fetch = __import__("threading").Event()
+    fetch_started = Event()
+    release_fetch = Event()
+    fetch_finished = Event()
 
     def slow_fetch(*_args):
-        release_fetch.wait(timeout=2.0)
+        fetch_started.set()
+        release_fetch.wait(timeout=5.0)
+        fetch_finished.set()
         return 1
 
     pool = ElasticHybridPool(
@@ -340,18 +344,18 @@ def test_runtime_executor_applies_grp_signal_with_non_blocking_join():
         elastic_pool=pool,
     )
 
-    started = time.perf_counter()
-    result = executor.execute(decision)
-    elapsed = time.perf_counter() - started
-
-    assert elapsed < 0.1
-    assert any(
-        action.startswith("join_training_submitted:rollout0")
-        for action in result.training_actions
-    )
-    assert executor.hybrid_runtime_state()["joining_hybrid_workers"] == 1
-    release_fetch.set()
-    pool.close()
+    try:
+        result = executor.execute(decision)
+        assert fetch_started.wait(timeout=5.0)
+        assert not fetch_finished.is_set(), "execute must return while the snapshot is still loading"
+        assert any(
+            action.startswith("join_training_submitted:rollout0")
+            for action in result.training_actions
+        )
+        assert executor.hybrid_runtime_state()["joining_hybrid_workers"] == 1
+    finally:
+        release_fetch.set()
+        pool.close()
 
 
 def test_peer_state_does_not_activate_a_joining_hybrid_replica():
@@ -486,6 +490,27 @@ def test_runtime_executor_does_not_rejoin_hybrids_after_target_is_reached():
     )
     assert len(active_hybrids) == 1
     pool.close()
+
+
+def test_retain_two_tp4_hybrids_reports_twelve_training_gpus():
+    cfg = _config()
+    cfg.train_gpus, cfg.train_tp_size, cfg.train_dp_size = 4, 4, 1
+    cfg.rollout_gpus, cfg.n_total_gpus = 12, 16
+    core = SimpleNamespace(role="core_training")
+    replicas = {
+        name: [SimpleNamespace(role="hybrid_training") for _ in range(4)]
+        for name in ("hybrid0", "hybrid1")
+    }
+    pool = SimpleNamespace(snapshot=lambda: {"dp0": core}, replica_snapshot=lambda: replicas)
+    executor = RuntimeElasticExecutor(config=cfg, planner=GlobalResourcePlanner.from_config(cfg))
+    executor.elastic_pool = pool
+
+    actions = executor._reconfigure_training_pool(4, None, SimpleNamespace(), in_step_replicas=2)
+
+    assert actions == [
+        "training_gpus_unchanged:12:active_hybrid_replicas=2",
+        "training_gpus_unchanged:12:active_hybrids=2",
+    ]
 
 
 def test_runtime_executor_auto_creates_pool_and_attaches_train_engine():

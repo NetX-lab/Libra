@@ -42,12 +42,15 @@ def _run_operation(engine, command, trainer=None):
             publish_with_consensus(trainer, revision, instance_ids=ids, reopen_restored=False)
             return {"optimizer_revision": revision, "acknowledged": True}
         target["unavailable_rollout_ids"] = ids
-        target["restored_rollout_ids"] = ids
+        held = set(target.get("held_rollout_ids", ()))
+        target["restored_rollout_ids"] = [name for name in ids if name not in held]
         trainer._apply_runtime_reconfiguration_state(target, rebind=False)
         publish_with_consensus(trainer, revision, reopen_restored=False)
         engine.set_version(revision)
         trainer._rebind_rollout_engine_from_config(reason="core_boundary_publication")
         trainer._reopen_restored_rollouts()
+        if "held_rollout_ids" in target:
+            trainer._layout_published_revision = revision
         return {"optimizer_revision": revision, "acknowledged": True}
     raise ValueError(f"unknown collective core operation: {operation}")
 

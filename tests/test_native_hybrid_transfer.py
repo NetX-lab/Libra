@@ -186,3 +186,35 @@ def test_held_refresh_grants_only_after_all_four_lanes_install_current_weights(t
     write_lane(3)
     assert ready_held_workers(executor, ["h"], 9) == ["h"]
     assert ready_held_workers(executor, ["h"], 10) == []
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("sleep did not release the TP4 service"), TimeoutError()])
+def test_core_aborts_before_adam_when_in_step_handoff_failed(failure):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from RL_Framework.infra.elastic.native_nccl import in_step_sender
+
+    failed = Future()
+    failed.set_exception(failure)
+    engine = SimpleNamespace()
+    sender = in_step_sender(SimpleNamespace(is_main_process=True, train_engine=engine),
+                            SimpleNamespace(starter=failed))
+    with pytest.raises(RuntimeError, match=type(failure).__name__):
+        sender(wait=True)
+
+
+def test_missing_core_snapshot_lane_aborts_independent_install(monkeypatch):
+    from concurrent.futures import Future
+    from RL_Framework.infra.elastic import native_nccl
+
+    starter = Future()
+    handle = Future()
+    loan = SimpleNamespace(starter=starter, joins={"first": handle})
+    engine = SimpleNamespace(_native_weight_snapshots={})
+    trainer = SimpleNamespace(is_main_process=True, train_engine=engine, runtime_elastic_executor=object())
+    target = dict(requests=[dict(rank=0, uri="ehp-nccl://dp1/missing")])
+    monkeypatch.setattr(native_nccl, "_pending_target", lambda *a, **kw: target)
+    send = native_nccl.in_step_sender(trainer, loan)
+    assert send.ready()
+    with pytest.raises(RuntimeError, match="sent model lanes .*expected"):
+        send(wait=False)

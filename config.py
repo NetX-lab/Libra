@@ -635,7 +635,15 @@ class GlobalResourcePlannerConfig:
     elastic_hybrid_join_timeout_s: float = 180.0
     elastic_hybrid_signal_ttl_steps: int = 20
     elastic_hybrid_require_isolated_ccl: bool = False
-    gradient_transport_backend: str = "tcp"  # tcp | native_rdma
+    tp4_waterlevel_enabled: bool = False
+    tp4_loan_target: str = ""
+    tp4_survivor_service_ids: list[str] = field(default_factory=list)
+    tp4_survivor_capacity: int = 0
+    tp4_borrow_threshold: int = 80
+    tp4_retain_threshold: int = 80
+    waterlevel_max_replicas: int = 1
+    trajectory_capacity_by_routes: dict[str, int] = field(default_factory=dict)
+    gradient_transport_backend: str = "tcp"  # tcp | native_rdma | nccl
     decouple_communication_domains: bool = True
     gradient_server_host: str = "127.0.0.1"
     gradient_server_public_host: str = ""
@@ -897,6 +905,42 @@ class AsyncRLConfig:
                 "train_backend must be 'fsdp', 'megatron3d', or 'megatron_core'"
             )
         validate_grpo_objective(self)
+        planner = self.global_resource_planner
+        if planner.tp4_waterlevel_enabled:
+            if (self.grpo_objective != "decoupled" or self.sync_interval != 1
+                    or not self.require_rollout_weight_sync):
+                raise ValueError("Waterlevel training requires decoupled GRPO and publication every update")
+            if (self.megatron_model_family != "default"
+                    or (self.train_pp_size, self.train_ep_size, self.train_cp_size) != (1, 1, 1)
+                    or self.model_arch.is_moe):
+                raise ValueError("Gradient-only Megatron-Core Hybrid workers require dense TP with PP=EP=CP=1")
+            if self.n_samples < 1 or self.batch_size < 1 or self.batch_size % self.n_samples:
+                raise ValueError("The global waterlevel batch must contain complete GRPO groups")
+            if planner.waterlevel_max_replicas < 1:
+                raise ValueError("waterlevel_max_replicas must be positive")
+            for routes, capacity in planner.trajectory_capacity_by_routes.items():
+                ids = routes.split(",")
+                if not all(ids) or ids != sorted(set(ids)) or type(capacity) is not int or capacity < 1:
+                    raise ValueError("Expected sorted unique service IDs and a positive trajectory capacity")
+            if (planner.tp4_survivor_service_ids or planner.tp4_survivor_capacity) and not planner.tp4_loan_target:
+                raise ValueError("Explicit survivor settings require a designated loan target")
+            if (not self.heterogeneous_rollout.enabled
+                    or self.heterogeneous_rollout.scheduling.scheduler_type != "cmlfq_cost"
+                    or not (planner.enabled and planner.apply_to_runtime and planner.hybrid_worker_launch_enabled
+                            and planner.elastic_hybrid_planning_enabled and planner.runtime_manage_rollout_processes
+                            and planner.hybrid_worker_remote_control_enabled and planner.runtime_dynamic_reconfiguration_enabled
+                            and planner.runtime_reconfigure_training and planner.runtime_training_pool_only
+                            and planner.runtime_coordinate_reconfiguration_ranks)
+                    or planner.runtime_training_pool_plan_only or planner.hybrid_worker_command_template
+                    or planner.vllm_launch_command_template
+                    or planner.gradient_transport_backend != "nccl"):
+                raise ValueError("Waterlevel training requires managed CMLFQ rollout services, Hybrid workers and NCCL gradients")
+            if (self.total_steps <= 0 or self.eval_interval < 0 or
+                    not all(0 <= threshold <= self.batch_size for threshold in
+                            (planner.tp4_borrow_threshold, planner.tp4_retain_threshold))):
+                raise ValueError("Waterlevel training requires positive training steps and thresholds within the batch size")
+        elif planner.gradient_transport_backend == "nccl":
+            raise ValueError("NCCL Hybrid gradients require waterlevel training")
 
 
         if self.train_gpus <= 0:

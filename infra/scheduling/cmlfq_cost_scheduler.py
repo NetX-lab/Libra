@@ -275,6 +275,10 @@ class CMLFQCostScheduler(CMLFQScheduler):
             self._pending_cost_routes.add(request_id)
             return self.get_request_route(request_id)
 
+    def routable_service_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(handle.instance_id for handle in self._instances if handle.is_ready)
+
     def reserve_generation(self, request_id: str, context_tokens: int | None = None,
                            max_new_tokens: int | None = None):
         with self._lock:

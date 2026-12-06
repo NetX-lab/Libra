@@ -378,3 +378,98 @@ def _two_core_updates(rank, store, missing_lane):
 @pytest.mark.parametrize("missing_lane", [False, True])
 def test_uneven_core_and_hybrid_update_or_missing_delivery(tmp_path, missing_lane):
     mp.spawn(_two_core_updates, args=(tmp_path / "rendezvous", missing_lane), nprocs=2)
+
+
+def test_dispatched_worker_completes_two_grants_after_native_merge_ack(tmp_path, monkeypatch):
+    import json
+    import time
+    from queue import Queue
+    from pathlib import Path
+    from types import SimpleNamespace
+    from RL_Framework.infra.elastic import native_nccl
+    from RL_Framework.scripts import elastic_hybrid_worker as worker
+    from RL_Framework.trainer.async_rl_trainer import AsyncRLTrainer
+
+    # Use the production task file, numbered grants, worker loop, TCP
+    # metadata and merge acknowledgment. This CPU queue carries just the
+    # tensors normally sent on the installed NCCL session.
+    identity = dict(run_id="run", launch_owner="owner", generation=1)
+    for key, val in identity.items():
+        monkeypatch.setenv("LIBRA_HYBRID_" + key.upper(), str(val))
+    domain = InterReplicaGradientDomain(core_replica_ids=["dp0"])
+    domain.request_join("hybrid", "dp0", membership_epoch=7)
+    domain.mark_active("hybrid", membership_epoch=7)
+    core = MegatronCoreTrainEngine.__new__(MegatronCoreTrainEngine)
+    core.elastic_gradient_domain = domain
+    core.optimizer_revision = core.current_version = 2
+    core.get_data_parallel_rank = lambda: 0
+    core._hybrid_gradient_condition = threading.Condition()
+    core._elastic_active_gradient_timeout_s = 2.
+    core._elastic_seen_payloads, core._pending_hybrid_gradients = set(), []
+    core.elastic_gradient_delivery_only = True
+    merged = torch.ones(1)
+    core._model_main_gradients = lambda: [merged]
+    queue = Queue()
+    anchored = []
+
+    def accumulate(groups, **kwargs):
+        values = [row["value"] for group in groups for row in group]
+        assert values == [2, 3]
+        return _payload(sample_count=len(values), global_sample_count=4,
+                        tensors=(torch.tensor([sum(values)/4]),), normalized_by_global_batch=True)
+
+    def receive(session):
+        assert session == "physical"
+        yield from queue.get(timeout=3)
+
+    monkeypatch.setattr(native_nccl, "send_gradients", lambda _, tensors: queue.put(tensors))
+    lane = dict(data_parallel_rank=0, tensor_parallel_rank=0, pipeline_parallel_rank=0, context_parallel_rank=0)
+    hybrid = SimpleNamespace(gradient_only=True, optimizer_revision=2, grpo_objective="legacy",
+        _elastic_state_receipt={"nccl_session": "physical"}, get_elastic_lane_state=lambda: lane,
+        recompute_logprobs=lambda rows: anchored.extend(x["value"] for x in rows),
+        compute_elastic_grouped_gradient_payload=accumulate)
+    trainer = AsyncRLTrainer.__new__(AsyncRLTrainer)
+    trainer.is_main_process = True
+    trainer.train_engine = core
+    trainer._elastic_membership_run_id = "membership-run"
+    trainer.config = SimpleNamespace(batch_size=4, global_resource_planner=SimpleNamespace(
+        hybrid_worker_task_dir=str(tmp_path), hybrid_lockstep_gradient_sync=False))
+    trainer.runtime_elastic_executor = SimpleNamespace(hybrid_task_identity=lambda _: identity,
+        record_hybrid_task_assignment=lambda *args: None)
+    membership = tmp_path / "membership"
+    membership.mkdir()
+    (membership / "hybrid.json").write_text(json.dumps(dict(run_id="membership-run", role="hybrid_training",
+                                                           membership_epoch=7)))
+    server = ElasticGradientServer(on_payload=core.enqueue_hybrid_gradient_payload, receive_nccl=receive,
+                                   update_timeout=3.)
+    endpoint = server.start()
+    core.set_elastic_gradient_update_callback(server.publish_update)
+    (tmp_path/"rank_0.json").write_text(json.dumps(dict(lane, **endpoint.to_dict(), backend="nccl")))
+    args = worker.parse_args(["--worker-id", "hybrid", "--target-core-id", "dp0", "--snapshot-path", "revision2",
+        "--gradient-host", endpoint.host, "--gradient-port", str(endpoint.port), "--gradient-transport", "nccl",
+        "--task-dir", str(tmp_path), "--gradient-endpoint-dir", str(tmp_path), "--poll-interval", ".01"])
+    trainer._pending_hybrid_training_batches = {"hybrid": [{"value": 2}]}
+    channel = trainer._dispatch_hybrid_training_batches(3, claim_groups=True)["hybrid"]
+    pool = ThreadPoolExecutor(1)
+    running = pool.submit(worker._serve_tasks, args, hybrid, tmp_path)
+    try:
+        deadline = time.monotonic() + 4
+        while not channel.requested(1):
+            if running.done():
+                running.result()
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        channel.reply(1, [{"value": 3}])
+        core.set_elastic_training_step(3, ["hybrid"])
+        core.set_elastic_batch_partition(2, 4, {"hybrid": 2})
+        channel.reply(2, None)
+        core._apply_elastic_inter_replica_gradients()
+        (tmp_path/"shutdown").touch()
+        running.result(timeout=3)
+        assert anchored == [2, 3] and server.received_count == 1
+        assert merged.item() == 2.25 and Path(str(channel.task_path) + ".done").exists()
+    finally:
+        (tmp_path/"shutdown").touch()
+        channel.task_path.unlink(missing_ok=True)
+        server.close()
+        pool.shutdown()

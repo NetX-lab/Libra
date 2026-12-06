@@ -61,6 +61,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         self._active_task_ids: set[int] = set()
         self._task_inputs: dict[int, TInput] = {}
         self._input_generator = None
+        self._loan_observer = None
+        self._shared_loan = None
 
 
         self._input_lock = threading.Lock()
@@ -158,9 +160,10 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             try:
                 self._check_thread_exception()
 
-                task_input = self._get_next_task_for_submission()
-                if task_input is None:
+                candidate = self._get_next_task_for_submission()
+                if candidate is None:
                     continue
+                task_input, checked_limit = candidate
 
 
                 with self._reconfigure_lock:
@@ -173,6 +176,12 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                             or self._pending_inputs[0] is not task_input
                             or self.runner.paused.is_set()
                         ):
+                            continue
+                        limit = self.staleness_manager.loan_trajectory_limit
+                        if limit is not None and limit != checked_limit and self.staleness_manager.get_capacity() == 0:
+                            continue
+                        if self._shared_loan is not None and not self._reserve_shared("running", 1):
+                            self._input_cv.wait(timeout=.02)
                             continue
                         self._pending_inputs.popleft()
                     task_fn = self.task_factory(task_input)
@@ -192,7 +201,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                                 f"running={stats.running}, accepted={stats.accepted}"
                             )
                     except queue.Full:
-
+                        if self._shared_loan is not None:
+                            self._shared_loan.add("running", -1)
                         with self._input_cv:
                             self._pending_inputs.appendleft(task_input)
                             self._input_cv.wait_for(
@@ -211,7 +221,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                     self._result_cv.notify_all()
                 break
 
-    def _get_next_task_for_submission(self) -> TInput | None:
+    def _get_next_task_for_submission(self) -> tuple[TInput, int | None] | None:
         """Wait for a candidate, retaining queue ownership until commit."""
         with self._input_cv:
             while not self._shutdown_event.is_set():
@@ -222,7 +232,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                     if not self._pending_inputs:
                         self._admit_group()
                     if self.staleness_manager.get_capacity() > 0 and self._pending_inputs:
-                        return self._pending_inputs[0]
+                        return self._pending_inputs[0], self.staleness_manager.loan_trajectory_limit
 
 
                 self._input_cv.wait(timeout=0.5)
@@ -250,6 +260,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                     if self.staleness_manager.group_reservations_enabled:
                         for result in results:
                             self._accept_group_result(result)
+                            if self._loan_observer is not None:
+                                self._loan_observer()
                         with self._result_cv:
                             self._result_cv.notify_all()
                     else:
@@ -297,6 +309,13 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         manager = self.staleness_manager
         if self._input_generator is None or not manager.can_reserve_group():
             return
+        if manager.loan_trajectory_limit is not None:
+            with self._result_lock:
+                outstanding = len(self._active_task_ids) - len(self._pending_results)
+                if outstanding + manager.group_size > manager.loan_trajectory_limit:
+                    return
+            if self._shared_loan is not None and not self._reserve_shared("outstanding", manager.group_size):
+                return
         try:
             members = [next(self._input_generator) for _ in range(manager.group_size)]
         except StopIteration:
@@ -334,12 +353,20 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         with self._result_cv:
             self.staleness_manager.on_member_completed(str(task.group_id), result.task_id, revision)
             self._pending_results[result.task_id] = result
+            if self._shared_loan is not None:
+                self._shared_loan.add("running", -1)
+                self._shared_loan.add("outstanding", -1)
 
     def _terminate_group(self, group_id: str) -> None:
         task_ids = set(self.staleness_manager.terminate_group(group_id))
         if not task_ids:
             return
         with self._input_cv:
+            if self._shared_loan is not None:
+                queued = sum(item.task_id in task_ids for item in self._pending_inputs)
+                outstanding = len(task_ids.difference(self._pending_results))
+                self._shared_loan.add("outstanding", -outstanding)
+                self._shared_loan.add("running", queued - outstanding)
             self._pending_inputs = deque(item for item in self._pending_inputs if item.task_id not in task_ids)
             self._input_cv.notify_all()
         with self._result_cv:
@@ -360,17 +387,34 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 self._check_thread_exception()
                 group_ids = manager.select_groups(batch_size // manager.group_size, optimizer_revision)
                 if group_ids is not None:
-                    selected = []
-                    for group_id in group_ids:
-                        task_ids = manager.get_group_task_ids(group_id)
-                        members = sorted((self._pending_results[task_id] for task_id in task_ids),
-                                         key=lambda result: result.data["grpo_rollout_index"])
-                        for member in members:
-                            selected.append(self._pending_results.pop(member.task_id).data)
-                            self._active_task_ids.discard(member.task_id)
-                    return selected
+                    return self._take_groups(group_ids)
                 self._result_cv.wait(timeout=.5)
         raise RuntimeError("dispatcher stopped before a complete batch was available")
+
+    def _take_groups(self, group_ids):
+        rows = []
+        for group_id in group_ids:
+            task_ids = self.staleness_manager.get_group_task_ids(group_id)
+            members = sorted((self._pending_results.pop(task_id) for task_id in task_ids),
+                             key=lambda result: result.data["grpo_rollout_index"])
+            for member in members:
+                rows.append(member.data)
+                self._active_task_ids.discard(member.task_id)
+        return rows
+
+    def collect_ready_groups(self, optimizer_revision: int, *, wait_s: float = 0.) -> list[Any]:
+        with self._result_cv:
+            if self._shutdown_event.is_set():
+                raise RuntimeError("dispatcher stopped before a complete batch was available")
+            self._check_thread_exception()
+            group_ids = self.staleness_manager.select_ready_groups(optimizer_revision)
+            if not group_ids and wait_s:
+                self._result_cv.wait(timeout=wait_s)
+                if self._shutdown_event.is_set():
+                    raise RuntimeError("dispatcher stopped before a complete batch was available")
+                self._check_thread_exception()
+                group_ids = self.staleness_manager.select_ready_groups(optimizer_revision)
+            return self._take_groups(group_ids)
 
     def retire_batch(self, trajectories: list[dict], optimizer_revision: int) -> None:
         group_ids = {str(trajectory["grpo_group_id"]) for trajectory in trajectories}
@@ -587,3 +631,60 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             "published_revision": self.staleness_manager.published_revision,
             "optimizer_revision": self.staleness_manager.optimizer_revision,
         }
+
+    def set_loan_observer(self, observer):
+        """Arm or close the current update's water-level trigger between result transitions."""
+        with self._reconfigure_lock:
+            self._loan_observer = observer
+            if observer is not None:
+                observer()
+
+    def check_loan_observer(self):
+        """Recheck a level already reached while the previous publication owned the routes."""
+        with self._reconfigure_lock:
+            if self._loan_observer is not None:
+                self._loan_observer()
+
+    def loan_source_state(self, scheduler):
+        return dict(unfinished=self.staleness_manager.current_batch_unfinished(),
+                    running=self.staleness_manager.get_stats().running,
+                    outstanding=len(self._active_task_ids) - len(self._pending_results),
+                    routes=set(scheduler.routable_service_ids()))
+
+    def start_shared_loan(self, *, step, initial, initialize):
+        import torch.distributed as dist
+        self._shared_loan = dist.PrefixStore(f"waterlevel/{step}/admission/", dist.distributed_c10d._get_default_store())
+        if initialize:
+            for key, value in zip(("outstanding", "running"), initial):
+                self._shared_loan.set(key, str(value))
+
+    def _reserve_shared(self, key, count):
+        store = self._shared_loan
+        limit = self.staleness_manager.loan_trajectory_limit
+        if int(store.get(key)) + count > limit:
+            return False
+        # Atomic add gives competing sources distinct positions. A contender
+        # beyond the cap gives its credit back before submitting any work.
+        if store.add(key, count) <= limit:
+            return True
+        store.add(key, -count)
+        return False
+
+    def withdraw_loan_routes(self, scheduler, targets, expected_routes, survivor_capacity, eligible, *, receipt):
+        """Withdraw the selected services and change admission under the same reservation lock."""
+        manager = self.staleness_manager
+        with self._reconfigure_lock, self._input_lock, self._result_lock, scheduler._lock:
+            routes = set(scheduler.routable_service_ids())
+            if routes != set(expected_routes) or not targets < routes:
+                return False
+            unfinished = manager.current_batch_unfinished()
+            if unfinished > receipt["waterlevel_threshold"] or not eligible():
+                return False
+            scheduler.withdraw_instances([handle.index for handle in scheduler._instances
+                                          if handle.instance_id in targets])
+            with manager.lock:
+                manager.loan_trajectory_limit = survivor_capacity
+            receipt.update(current_batch_unfinished_trajectories=unfinished,
+                           global_unfinished_trajectories=len(self._active_task_ids) - len(self._pending_results),
+                           trajectory_limit=survivor_capacity, withdrawn_monotonic=time.monotonic())
+            return True
