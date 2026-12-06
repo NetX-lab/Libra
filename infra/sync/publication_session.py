@@ -62,9 +62,10 @@ def publication_inventory(owner):
     loan = getattr(executor, '_lent_rollout', None)
     if executor is not None:
         owned = {meta.instance_id for meta in loan['engines']} if loan else set()
-        if owned != borrowed:
+        rollback = getattr(executor, '_rollout_loan_rollback', None) or {}
+        isolated = {meta.instance_id for meta in rollback.get('engines', ())} if 'hot_grants' in rollback else set()
+        if owned | isolated != borrowed:
             raise RuntimeError('Rollout availability differs from actual Hybrid loan ownership')
-        borrowed = owned
     if not (unavailable | restored | borrowed).issubset(names):
         raise RuntimeError('Rollout ownership names services outside the committed inventory')
     targets = [target for target in inventory if target['instance_id'] not in borrowed]
@@ -84,23 +85,31 @@ def prepare_nccl_session(owner, targets, offsets, *, read_state=None):
         raise RuntimeError('NCCL ranks differ from the current physical services')
     read_state = read_state or live_publication_state
     previous, members = {}, []
+    executor = getattr(owner, 'runtime_elastic_executor', None)
+    grants = getattr(executor, '_rollout_return_grants', {})
+    returning = {}
     for target in targets:
+        name = target['instance_id']
         state = read_state(target['endpoint'])
         generation = state.get('server_generation')
         identity = state.get('server_instance_id')
+        grant = grants.get(name)
+        if grant is not None and state.get('closed') is True and state.get('loan_phase') == 'woken' and (
+                identity, generation) == (grant['server_instance_id'], grant['server_generation']):
+            returning[name] = dict(return_owner=grant['owner'], expected_service_generation=generation)
         if (not identity or type(generation) is not int or generation < 0
-                or state.get('server_generation_verified') is not True
+                or (name not in returning and (grant is not None or state.get('server_generation_verified') is not True))
                 or state.get('tp_size') != target['tp_size'] or state.get('failed')):
-            raise RuntimeError('Unverified current physical service: ' + target['instance_id'])
-        previous[target['instance_id']] = (identity, generation)
-        members.append((target['instance_id'], target['endpoint'], target['tp_size'],
-                        offsets[target['instance_id']], identity))
+            raise RuntimeError('Unverified current physical service: ' + name)
+        previous[name] = (identity, generation)
+        members.append((name, target['endpoint'], target['tp_size'], offsets[name], identity))
     membership = tuple(members)
     session = getattr(owner, '_nccl_publication_session', None)
     if session is None or session[0] != membership:
         session = owner._nccl_publication_session = (membership, uuid.uuid4().hex)
     return dict(nccl_session_id=session[1],
-        expected_service_instance_ids={key: value[0] for key, value in previous.items()}), previous
+        expected_service_instance_ids={key: value[0] for key, value in previous.items()},
+        **({'rollout_return_grants': returning} if returning else {})), previous
 
 
 def verify_nccl_publication(request, targets, previous, *, read_ack):
@@ -108,6 +117,7 @@ def verify_nccl_publication(request, targets, previous, *, read_ack):
     receipts = []
     for target in targets:
         name = target['instance_id']
+        grant = request.get('rollout_return_grants', {}).get(name)
         record = read_ack(name)
         reply = record.get('server_response') if isinstance(record, dict) else None
         if (not isinstance(reply, dict) or record.get('instance_id') != name
@@ -116,6 +126,7 @@ def verify_nccl_publication(request, targets, previous, *, read_ack):
                 or any(reply.get(key) != request[key] for key in ('snapshot_id', 'optimizer_revision'))
                 or reply.get('service_instance_id') != previous[name][0]
                 or reply.get('service_generation') != previous[name][1] + 1
+                or grant is not None and reply.get('return_owner') != grant['return_owner']
                 or reply.get('prefix_cache_cleared') is not True):
             raise RuntimeError('Invalid physical-engine ACK identity or installation response: ' + name)
         receipts.append(dict(version=request['version'], instance_id=name, endpoint=target['endpoint'],

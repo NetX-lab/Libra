@@ -119,6 +119,22 @@ def test_preflight_still_plans_when_runtime_replanning_is_disabled(tmp_path: Pat
     assert preflight.planner.online_replanning is False
 
 
+def test_preflight_selects_rollout_services_that_fit_the_allocated_hosts(tmp_path: Path):
+    cfg = _config(tmp_path)
+    cfg.hardware.gpus_per_node = 1
+    planner = cfg.global_resource_planner
+    planner.initial_allocation_strategy = "grp"
+    planner.min_rollout_gpus = 3
+    result = PreflightPlanner(cfg).run(
+        synthetic_history(num_requests=4), allocation_hosts=["core", "a", "b", "c"]
+    )
+
+    assert result.applied
+    assert [(s.host, s.tp) for s in result.planned_config.heterogeneous_rollout.instances] == [
+        ("a", 1), ("b", 1), ("c", 1)
+    ]
+
+
 def test_history_jsonl_loader(tmp_path: Path):
     path = tmp_path / "history.jsonl"
     path.write_text(
