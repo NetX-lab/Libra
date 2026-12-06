@@ -1598,10 +1598,8 @@ class MegatronCoreTrainEngine:
                 self._hybrid_gradient_condition.wait(timeout=min(remaining, 0.1) if remaining is not None else 0.1)
             pending = list(self._pending_hybrid_gradients)
         if delivery_receipts is not None:
-            core_id = f"dp{self.get_data_parallel_rank()}"
-            active = set(self.elastic_gradient_domain.active_hybrid_ids_for_core(core_id))
-            if {payload.replica_id for payload in pending} != expected or not expected <= active:
-                raise RuntimeError("assigned Hybrid left before delivering its gradients")
+            if {payload.replica_id for payload in pending} != expected:
+                raise RuntimeError("received Hybrid gradients differ from the assigned lanes")
             if any(payload.transfer is not None for payload in pending):
                 # Every Core lane services the same order of paired transfers.
                 pending.sort(key=lambda payload: payload.replica_id)
@@ -1636,6 +1634,7 @@ class MegatronCoreTrainEngine:
             in_place=True,
             accepted_hybrid_stats=hybrid_stats,
             defer_core_exchange=delivery_receipts is not None,
+            required_hybrid_ids=expected if delivery_receipts is not None else None,
         )
         if delivery_receipts is not None:
             delivery_receipts.extend(GradientUpdate(p.replica_id, (), p.step, p.state_version, p.membership_epoch)

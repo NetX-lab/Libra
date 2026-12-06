@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
@@ -1261,7 +1261,9 @@ class AsyncRLTrainer:
             if error is None:
                 try:
                     publication.wait_for(publication.drained, self._stream_publication_stop)
-                except (RuntimeError, TimeoutError) as exc:
+                except (CancelledError, RuntimeError, TimeoutError) as exc:
+                    if self._stream_publication_stop.is_set():
+                        raise
                     error = str(exc)
                 else:
                     self._trace_train_phase(publication.version - 1, "weight_sync_drained",
@@ -1324,17 +1326,18 @@ class AsyncRLTrainer:
             decision = {}
             if self.is_main_process:
                 try:
-                    publication.begin_send()
-                except (RuntimeError, TimeoutError) as exc:
+                    decision = {"request": publication.begin_send()}
+                except (CancelledError, RuntimeError, TimeoutError) as exc:
                     attempt = self._stream_publication_future.result()
                     self._stream_publication_future = self._stream_publication_pool.submit(
                         self._wait_stream_drain, attempt, str(exc))
                     decision = {"retry": True}
                 except Exception as exc:
                     decision = {"error": f"Could not release rollout receivers: {exc}"}
-            if _broadcast(self, decision).get("retry"):
+            decision = _broadcast(self, decision)
+            if decision.get("retry"):
                 return
-            send_publication(self, payload, publication)
+            send_publication(self, decision["request"], publication)
             if self.is_main_process:
                 self._stream_publication_future = self._stream_publication_pool.submit(self._wait_stream_installation)
             self._trace_train_phase(step, "weight_sync_export_done")
@@ -2340,7 +2343,13 @@ class AsyncRLTrainer:
         if self.is_main_process and self.runtime_elastic_executor is not None:
             self.runtime_elastic_executor.gradient_server = server
         lane = getattr(self.train_engine, "get_elastic_lane_state", lambda: {})()
-        public_host = str(planner_cfg.gradient_server_public_host or os.environ.get("SLURMD_NODENAME") or socket.gethostname())
+        node_host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+        core_world = int(getattr(self.train_engine, "world_size", os.environ.get("WORLD_SIZE", "1")))
+        # A single public host alias cannot represent listeners on several Core nodes.
+        multi_node = (core_world > local_world if local_world > 0
+                      else int(getattr(self.config, "num_nodes", 1) or 1) > 1)
+        public_host = node_host if multi_node else str(planner_cfg.gradient_server_public_host or node_host)
         self._write_json_atomic(
             endpoint_dir / f"rank_{self.rank}.json",
             {**endpoint.to_dict(), **lane, "host": public_host, "backend": "nccl" if native_receive else "tcp"},

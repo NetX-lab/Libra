@@ -1,6 +1,6 @@
 """TP4 waterlevel publication at Core group boundaries."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import json
 from threading import Event, RLock, current_thread
 from time import time
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from RL_Framework.infra.sync import nccl_publication, publication_session
+from RL_Framework.infra.sync.publication_intent import read_publication_intent
 from RL_Framework.scripts import restartable_vllm_server
 from RL_Framework.trainer.async_rl_trainer import AsyncRLTrainer
 
@@ -64,7 +65,8 @@ def test_last_installation_opens_admission_before_next_core_boundary(trainer, tm
 
     def send(owner, request, txn):
         assert current_thread() is core and txn is publication
-        assert (tmp_path / f"send_{txn.snapshot}").is_file()
+        assert request["optimizer_revision"] == 1
+        assert read_publication_intent(tmp_path, txn.snapshot) == {"optimizer_revision": 1}
         ack("instance_0", "a")
         txn.sent()
 
@@ -77,7 +79,10 @@ def test_last_installation_opens_admission_before_next_core_boundary(trainer, tm
         trainer._write_json_atomic(tmp_path / f"drained_{name}_{publication.snapshot}.json",
             dict(snapshot_id=publication.snapshot, server_instance_id=identity, server_generation=generation))
     trainer._stream_publication_future.result(timeout=2)
-    trainer._apply_stream_publication(trainer._poll_stream_publication())
+    action, request = trainer._poll_stream_publication()
+    # Peer Core lanes receive the pre-send event by value before rank zero commits it.
+    assert request["optimizer_revision"] is None
+    trainer._apply_stream_publication((action, dict(request)))
     assert manager.reserve_group("next", [1]) is None
     ack("instance_1", "b" if valid_ack else "retired-service")
     if not valid_ack:
@@ -112,12 +117,109 @@ def test_discarded_send_intent_releases_waiting_receiver(trainer, tmp_path, monk
             assert trainer._poll_stream_publication()[0] == "send"
             # A collection failure discards the event before collective export.
             # The receiver must still be waiting for a cancellable drain.
-            assert not (tmp_path / f"send_{txn.snapshot}").exists()
+            assert read_publication_intent(tmp_path, txn.snapshot) is None
         finally:
             trainer._stop_stream_publication()
-        assert receiver.result(timeout=2) is False
+        assert receiver.result(timeout=2) is None
     assert calls == ["/publication/drain", "/publication/cancel_drain"]
     assert (tmp_path / f"cancelled_instance_0_{txn.snapshot}").is_file()
+
+
+def test_peer_core_exports_using_the_committed_revision(trainer, monkeypatch):
+    from RL_Framework.infra.elastic import rollout_lifecycle
+
+    trainer.is_main_process = False
+    request = {"version": 1, "optimizer_revision": None}
+    committed = dict(request, optimizer_revision=1)
+    monkeypatch.setattr(rollout_lifecycle, "_broadcast", lambda *_: {"request": committed})
+    exports = []
+    monkeypatch.setattr(nccl_publication, "send_publication", lambda _, payload, txn: exports.append((payload, txn)))
+
+    trainer._apply_stream_publication(("send", request))
+
+    assert exports == [(committed, None)]
+
+
+@pytest.mark.parametrize("valid_ack", [True, False])
+def test_staged_publication_requires_every_current_installation(trainer, tmp_path, valid_ack):
+    txn = nccl_publication.NcclPublication(trainer, 1, staged=True)
+    for name, (identity, generation) in txn.previous.items():
+        trainer._write_json_atomic(tmp_path / f"drained_{name}_{txn.snapshot}.json", dict(
+            snapshot_id=txn.snapshot, server_instance_id=identity, server_generation=generation))
+    assert txn.drained()
+    assert read_publication_intent(tmp_path, txn.snapshot) is None
+    trainer.train_engine.optimizer_revision = 2
+    assert txn.begin_send()["optimizer_revision"] == 2
+    assert read_publication_intent(tmp_path, txn.snapshot) == {"optimizer_revision": 2}
+    for name, identity in [("instance_0", "a"), ("instance_1", "b" if valid_ack else "old-service")]:
+        assert txn.poll_installation() is None
+        trainer._write_json_atomic(tmp_path / f"ack_{name}_1.json", dict(
+            instance_id=name, version=1, snapshot_id=txn.snapshot, optimizer_revision=2,
+            server_response=dict(snapshot_id=txn.snapshot, optimizer_revision=2,
+                                 service_instance_id=identity, service_generation=1, prefix_cache_cleared=True)))
+    if valid_ack:
+        receipt = txn.poll_installation()
+        assert receipt["optimizer_revision"] == 2
+        assert receipt["target_ids"] == ["instance_0", "instance_1"]
+    else:
+        with pytest.raises(RuntimeError, match="Invalid physical-engine ACK"):
+            txn.poll_installation()
+
+
+@pytest.mark.parametrize("outcome", ["send", "abort", "replacement", "timeout"])
+def test_publication_intent_releases_waiting_receiver(trainer, tmp_path, monkeypatch, outcome):
+    trainer._rollout_unavailable_ids.add("instance_1")
+    trainer.runtime_elastic_executor._lent_rollout["engines"].append(SimpleNamespace(instance_id="instance_1"))
+    args = SimpleNamespace(instance_id="instance_0", health_url="http://a/health", ready_timeout=2, poll_interval=.01)
+    calls = []
+
+    def post(url, path, payload, timeout):
+        calls.append(path)
+        return payload
+
+    monkeypatch.setattr(restartable_vllm_server, "post_to_service", post)
+    if outcome == "timeout":
+        trainer.config.rollout_weight_sync_timeout_s = .3
+    txn = nccl_publication.NcclPublication(trainer, 1, staged=True)
+    with ThreadPoolExecutor(1) as pool:
+        receiver = pool.submit(restartable_vllm_server.wait_for_publication_send, args, tmp_path, txn.request)
+        try:
+            if outcome != "timeout":
+                txn.wait_for(txn.drained, Event())
+                assert read_publication_intent(tmp_path, txn.snapshot) is None
+            if outcome == "send":
+                trainer.train_engine.optimizer_revision = 2
+                txn.begin_send()
+                assert receiver.result(timeout=2) == 2
+                with pytest.raises(RuntimeError, match="Cannot cancel a committed"):
+                    txn.cancel_drain()
+            elif outcome == "abort":
+                txn.cancel_drain()
+            elif outcome == "replacement":
+                trainer._write_json_atomic(tmp_path / "reload_request.json", dict(txn.request, snapshot_id="replacement"))
+            if outcome != "send":
+                assert receiver.result(timeout=2) is None
+                with pytest.raises(CancelledError, match="drain was cancelled"):
+                    txn.begin_send()
+        finally:
+            if not receiver.done():
+                txn.cancel_drain()
+    if outcome == "send":
+        assert calls == ["/publication/drain"]
+    else:
+        txn.wait_for(txn.cancelled, Event())
+        assert calls == ["/publication/drain", "/publication/cancel_drain"]
+        assert (tmp_path / f"cancelled_instance_0_{txn.snapshot}").is_file()
+
+
+def test_publication_rejects_revision_change_after_send_intent(trainer):
+    txn = nccl_publication.NcclPublication(trainer, 1)
+    request = txn.begin_send()
+    trainer.train_engine.optimizer_revision = 2
+    trainer.train_engine.stream_rollout_weights = lambda: pytest.fail("Must not export a different revision")
+
+    with pytest.raises(RuntimeError, match="Optimizer revision changed before rollout weight export"):
+        nccl_publication.send_publication(trainer, request, txn)
 
 
 @pytest.mark.parametrize("owner", ["return-1", "old-loan"])
@@ -189,7 +291,7 @@ def test_drained_send_precedes_a_group_collection_failure(trainer, tmp_path, mon
         receiver = pool.submit(restartable_vllm_server.wait_for_publication_send, args, tmp_path, txn.request)
 
         def export(owner, request, publication):
-            assert receiver.result(timeout=2)
+            assert receiver.result(timeout=2) == request["optimizer_revision"]
             sent.append(request["snapshot_id"])
             publication.sent()
 
@@ -197,4 +299,4 @@ def test_drained_send_precedes_a_group_collection_failure(trainer, tmp_path, mon
         trainer._stream_publication_future.result(timeout=2)
         with pytest.raises(RuntimeError, match="Streamed update 1 could not progress: OSError: group collector failed"):
             trainer._run_streamed_core_update(1, iter(()), [])
-    assert (tmp_path / f"send_{txn.snapshot}").is_file()
+    assert read_publication_intent(tmp_path, txn.snapshot) == {"optimizer_revision": 1}

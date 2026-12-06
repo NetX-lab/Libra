@@ -16,13 +16,16 @@ import time
 import urllib.request
 
 
+DEFAULT_READY_TIMEOUT_S = 1200.0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--instance-id", required=True)
     parser.add_argument("--control-dir", required=True)
     parser.add_argument("--health-url", required=True)
     parser.add_argument("--initial-model", required=True)
-    parser.add_argument("--ready-timeout", type=float, default=1200.0)
+    parser.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT_S)
     parser.add_argument(
         "--reload-strategy",
         choices=("parallel", "serial"),
@@ -100,27 +103,44 @@ def post_to_service(health_url, path, payload, timeout):
 
 
 def wait_for_publication_send(args, control_dir, request):
+    """Return the committed optimizer revision, or release a discarded drain."""
+    from RL_Framework.infra.sync.publication_intent import decide_publication_intent, read_publication_intent
+
     snapshot = request["snapshot_id"]
     target = args.instance_id
+    timeout = request.get("drain_timeout_s", args.ready_timeout)
+    if timeout <= 0:
+        timeout = args.ready_timeout if args.ready_timeout > 0 else DEFAULT_READY_TIMEOUT_S
+    deadline = time.monotonic() + timeout
     payload = dict(
         snapshot_id=snapshot, server_instance_id=request["expected_service_instance_ids"][target],
         server_generation=request["expected_service_generations"][target],
-        timeout_seconds=args.ready_timeout,
+        timeout_seconds=timeout,
         return_owner=request.get("rollout_return_grants", {}).get(target, {}).get("return_owner"),
     )
+    intent = read_publication_intent(control_dir, snapshot)
     try:
-        state = post_to_service(args.health_url, "/publication/drain", payload, args.ready_timeout)
-        write_json_atomic(control_dir / f"drained_{target}_{snapshot}.json", state)
-        # Once drained, only the collective coordinator may abort the send.
-        while True:
-            if (control_dir / f"send_{snapshot}").exists():
-                return True
-            if (control_dir / f"abort_{snapshot}").exists():
-                return False
-            time.sleep(max(.05, args.poll_interval))
+        if intent is None:
+            state = post_to_service(args.health_url, "/publication/drain", payload, timeout)
+            write_json_atomic(control_dir / f"drained_{target}_{snapshot}.json", state)
+        while intent is None:
+            intent = read_publication_intent(control_dir, snapshot)
+            if intent is not None:
+                break
+            try:
+                latest, _ = read_reload_request(control_dir / "reload_request.json")
+            except FileNotFoundError:
+                latest = {}
+            if latest.get("snapshot_id") != snapshot or time.monotonic() >= deadline:
+                intent = decide_publication_intent(control_dir, snapshot, optimizer_revision=None)
+            else:
+                time.sleep(max(.05, args.poll_interval))
+        return intent["optimizer_revision"]
     finally:
-        if not (control_dir / f"send_{snapshot}").exists():
-            post_to_service(args.health_url, "/publication/cancel_drain", payload, args.ready_timeout)
+        if intent is None:
+            intent = decide_publication_intent(control_dir, snapshot, optimizer_revision=None)
+        if intent["optimizer_revision"] is None:
+            post_to_service(args.health_url, "/publication/cancel_drain", payload, timeout)
             (control_dir / f"cancelled_{target}_{snapshot}").touch()
 
 
@@ -187,6 +207,7 @@ def main() -> int:
     current_version = 0
     current_snapshot = None
     current_session_id = ''
+    discarded_request = None
     process: subprocess.Popen | None = None
 
     def request_shutdown(signum, _frame):
@@ -238,7 +259,7 @@ def main() -> int:
                 # waiting for the child's health are still consumed normally.
                 # Borrowed services also ignore publications to another subset
                 # before changing their local revision or request identity.
-                if reload_mode == "nccl" and (request_identity == startup_request or
+                if reload_mode == "nccl" and (request_identity in (startup_request, discarded_request) or
                         args.instance_id not in request.get("nccl_rank_offsets", {})):
                     time.sleep(max(0.05, args.poll_interval))
                     continue
@@ -254,7 +275,7 @@ def main() -> int:
                             or requested_session_id and requested_session_id != current_session_id)):
                     if reload_mode == "checkpoint" and not Path(checkpoint_path).is_dir():
                         raise FileNotFoundError(checkpoint_path)
-                    current_version = requested_version
+                    previous_version, current_version = current_version, requested_version
                     reload_started_at = time.time()
                     response: dict = {}
                     staged = reload_mode == "nccl" and request.get("staged", False)
@@ -268,9 +289,12 @@ def main() -> int:
                         with reload_guard:
                             guard_acquired_at = time.time()
                             if reload_mode == "nccl":
-                                if staged and not wait_for_publication_send(args, control_dir, request):
-                                    current_snapshot, current_session_id = requested_snapshot, requested_session_id
-                                    continue
+                                if staged:
+                                    revision = wait_for_publication_send(args, control_dir, request)
+                                    if revision is None:
+                                        current_version, discarded_request = previous_version, request_identity
+                                        continue
+                                    request["optimizer_revision"] = revision
                                 receiving = True
                                 stopped_at = guard_acquired_at
                                 response = reload_nccl(
@@ -322,7 +346,7 @@ def main() -> int:
                         )
                         if receiving:
                             raise
-                        current_snapshot, current_session_id = requested_snapshot, requested_session_id
+                        current_version, discarded_request = previous_version, request_identity
                         continue
                     ack_path = control_dir / f"ack_{args.instance_id}_{current_version}.json"
                     ready_at = time.time()
