@@ -163,38 +163,6 @@ If your platform has a compatible vLLM wheel, you can simplify installation by
 using that wheel instead of a source build. On clusters, install inside the same
 environment that Slurm jobs will activate.
 
-## Qwen3-14B elastic R2E run on 16 GPUs
-
-This example runs 100 updates with the corrected learner and the training settings from job 1938329. A group contains four responses, and each update consumes 96 responses. The Core uses four GPUs with tensor parallelism of four. The other three four-GPU nodes start with the observed rollout layout (one TP4, two TP2 and four TP1 services). The scheduler can lend GPUs to a four-GPU Hybrid replica during training. [Experiment configuration](configs/r2e_qwen3_14b_16gpu.yaml)
-
-Use a shared checkout, a shared GPU Python environment with Megatron-Core and vLLM, and a local copy of Qwen3-14B accessible on all four nodes. Prepare the task index from the directory containing the 13 R2E-Gym V1 Parquet shards. The example uses seed 42 to choose 800 training tasks and a separate held-out cohort. It scores the same 20 held-out tasks before training and every 20 updates. [R2E-Gym V1 dataset](https://huggingface.co/datasets/R2E-Gym/R2E-Gym-V1)
-
-```bash
-python data/prepare_r2e_gym.py /shared/data/R2E-Gym-V1/data
-sbatch scripts/submit_r2e_qwen3_14b_16gpu.slurm \
-  --source "$PWD" --model /shared/models/Qwen3-14B \
-  --tasks /shared/data/R2E-Gym-V1/data/index.jsonl \
-  --run-dir /shared/runs/r2e-14b-001
-```
-
-Use a new run directory visible to every node. It contains `planned.yaml` with the physical layout, `train.log`, and `logs/eval/heldout-step-*.json` with per-task rewards and their mean. The original job used an earlier gradient implementation and its own frozen task split.
-
-To use the TP4 waterlevel policy, launch the same Slurm wrapper with the alternate configuration and a fresh run directory.
-
-```bash
-sbatch scripts/submit_r2e_qwen3_14b_16gpu.slurm \
-  --source "$PWD" --model /shared/models/Qwen3-14B \
-  --tasks /shared/data/R2E-Gym-V1/data/index.jsonl \
-  --run-dir /shared/runs/r2e-14b-waterlevel-001 \
-  --config "$PWD/configs/r2e_qwen3_14b_16gpu_tp4_waterlevel.yaml"
-```
-
-With this preset the scheduler withdraws the four-GPU service `rollout-0` when at most 80 trajectories remain unfinished in the current update. The six remaining services admit up to 80 concurrent trajectories as existing work drains. A Hybrid replica prepared on CPU loads the Core revision over NCCL, claims complete groups and sends gradients back over NCCL. The Core applies one optimizer update across all 96 responses.
-
-After the update, the scheduler retains the Hybrid when at most 80 trajectories remain unfinished in the next batch. Otherwise it returns the service before publication. After every target confirms installation, the dispatcher reopens generation. The Core can train ready groups during the preceding publication and waits for confirmation before its next optimizer update. The last update returns the service and waits for all seven targets. This preset disables held-out evaluation and writes step receipts under the run directory's `phases/`.
-
-For the 100-update run with two Hybrid replicas, use the [Qwen3-14B waterlevel example](examples/r2e_qwen3_14b_waterlevel/README.md). It includes the public task-index preparation script, measured startup lengths, four-node Slurm commands, per-update reference results and a completed-run checker.
-
 ## Testing
 
 Run CPU-friendly tests first:
