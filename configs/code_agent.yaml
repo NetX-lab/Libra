@@ -33,12 +33,15 @@ rollout_gpus: 2
 max_turns: 5
 
 
-# mode: local | remote
+# mode: local | remote (sandbox_fusion) | floo (Floo sandboxes)
+# For mode "floo": pip install floo-sandbox and set FLOO_API_KEY in the
+# environment (FLOO_KEY is accepted as an alias); no sandbox service to host.
 
 
 code_executor:
   mode: "local"
   sandbox_fusion_url: null
+  floo_app_name: "libra-code-executor"
   timeout: 10
   memory_limit_mb: 1024
   language: "python"
