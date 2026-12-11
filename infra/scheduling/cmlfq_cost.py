@@ -85,6 +85,8 @@ class CMLFQRoutingCosts:
         if self.rollout_model is None:
             return 0.0
         model = self.rollout_model
+        if hasattr(model, "compute_prefill_sequence_time"):
+            return model.compute_prefill_sequence_time(max(0, context), tp)
         chunk = max(1, int(model.L_chunk))
         return max(0, context) / chunk * model.compute_prefill_step_time(1, chunk, tp)
 

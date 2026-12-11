@@ -93,6 +93,16 @@ try:
         LibIbverbsRuntime,
         RingPeerChannelServer,
     )
+    from .state_transfer import (
+        AsyncSnapshotManager,
+        DonorLoadBalancer,
+        LiveStateServer,
+        assign_load_balanced_donor_lanes,
+        get_last_receive_stats,
+        query_donor_load,
+        receive_live_state,
+        receive_live_state_load_balanced,
+    )
     _DECOUPLED_RING_EXPORTS = [
         "HostPinnedRingDescriptor",
         "RingKernelAbortedError",
@@ -106,6 +116,14 @@ try:
         "DecoupledRingAllReduceTransport",
         "LibIbverbsRuntime",
         "RingPeerChannelServer",
+        "AsyncSnapshotManager",
+        "DonorLoadBalancer",
+        "LiveStateServer",
+        "assign_load_balanced_donor_lanes",
+        "get_last_receive_stats",
+        "query_donor_load",
+        "receive_live_state",
+        "receive_live_state_load_balanced",
     ]
 except ModuleNotFoundError as exc:  # pragma: no cover - local dev without torch
     if exc.name != "torch":

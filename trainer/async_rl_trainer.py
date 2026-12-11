@@ -2363,6 +2363,28 @@ class AsyncRLTrainer:
         if bind_host == "127.0.0.1" and public_host not in {"", "127.0.0.1", "localhost"}:
             bind_host = "0.0.0.0"
 
+        configure_state_xfer = getattr(self.train_engine, "configure_elastic_state_transfer", None)
+        if callable(configure_state_xfer):
+            if hasattr(self, "_runtime_reconfiguration_coord_dir") and hasattr(self.config, "log_dir"):
+                coord_dir = self._runtime_reconfiguration_coord_dir()
+            elif getattr(planner_cfg, "runtime_reconfiguration_coord_dir", ""):
+                coord_dir = Path(planner_cfg.runtime_reconfiguration_coord_dir)
+            else:
+                coord_dir = Path(getattr(self.config, "log_dir", "./logs")) / "runtime_reconfiguration"
+            configure_state_xfer(
+                transport=str(getattr(planner_cfg, "state_transfer_backend", "auto") or "auto"),
+                rdma_device=str(planner_cfg.native_rdma_device),
+                rdma_ib_port=int(planner_cfg.native_rdma_ib_port),
+                rdma_gid_index=int(planner_cfg.native_rdma_gid_index),
+                per_step_async_snapshot=(
+                    bool(getattr(planner_cfg, "per_step_async_snapshot_enabled", True))
+                    and not bool(native_receive)
+                ),
+                max_retained=int(getattr(planner_cfg, "per_step_snapshot_max_retained", 2)),
+                receipt_dir=coord_dir / "per_step_snapshots",
+                advertised_host=public_host,
+            )
+
         transport_backend = str(planner_cfg.gradient_transport_backend or "decoupled_ring")
         if native_receive:
             server = ElasticGradientServer(

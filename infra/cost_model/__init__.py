@@ -3,11 +3,18 @@
 from .model import (
     CostModel,
     RolloutCostModel,
+    RolloutOperatorPolynomialProfile,
     TrainingCostModel,
     RequestInfo,
     RolloutClusterConfig,
     TrainParallelConfig,
     CostModelResult,
+)
+from .polynomial_fitter import (
+    fit_rollout_polynomial_from_e2e_measurements,
+    fit_rollout_polynomial_from_operator_traces,
+    fit_training_polynomial_from_records,
+    solve_nonnegative_ridge,
 )
 from .memory_budget import (
     RecomputeLogprobsMemoryEstimate,
@@ -59,11 +66,16 @@ from .startup_profile import (
 __all__ = [
     "CostModel",
     "RolloutCostModel",
+    "RolloutOperatorPolynomialProfile",
     "TrainingCostModel",
     "RequestInfo",
     "RolloutClusterConfig",
     "TrainParallelConfig",
     "CostModelResult",
+    "fit_rollout_polynomial_from_e2e_measurements",
+    "fit_rollout_polynomial_from_operator_traces",
+    "fit_training_polynomial_from_records",
+    "solve_nonnegative_ridge",
     "RecomputeLogprobsMemoryEstimate",
     "estimate_recompute_logprobs_memory",
     "ShadowCalibrator",

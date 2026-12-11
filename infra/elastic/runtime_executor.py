@@ -729,18 +729,51 @@ class RuntimeElasticExecutor:
                     self.dispatcher.resume()
                 result.actions.append("dispatcher_resume")
 
+    def _try_collect_per_step_async_receipts(self, revision: int) -> list[dict[str, Any]] | None:
+        from RL_Framework.infra.elastic.runtime_boundary import read_record
+
+        receipt_dir = self._coordination_dir() / "per_step_snapshots"
+        if not receipt_dir.is_dir():
+            return None
+        size = max(1, int(getattr(self.train_engine, "world_size", 1)))
+        first_path = receipt_dir / f"rev_{revision}_rank_0.json"
+        if not first_path.is_file():
+            return None
+        deadline = time.monotonic() + 2.0
+        while True:
+            receipts = []
+            for rank in range(size):
+                rec = read_record(receipt_dir / f"rev_{revision}_rank_{rank}.json")
+                if rec.get("rank") == rank and int(rec.get("optimizer_revision", -1)) == revision and rec.get("snapshot_uri"):
+                    receipts.append(rec)
+            if len(receipts) == size:
+                pin_mgr = getattr(self.train_engine, "_elastic_async_snapshot_mgr", None)
+                if pin_mgr is not None:
+                    pin_mgr.pin_revision(revision)
+                return receipts
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.01)
+
     def _capture_core_snapshot(self) -> str:
         from RL_Framework.infra.elastic.core_reconfiguration import dispatch_core_command
         revision = int(getattr(self.train_engine, "optimizer_revision", 0))
         if revision in self._snapshot_manifests:
             return self._snapshot_manifests[revision]
         weights = gradient_only_workers(self.config)
-        options = {"target": {"state_kind": "weights"}} if weights else {}
-        receipts = dispatch_core_command(self, "capture", **options)
-        return self._store_core_manifest(receipts, revision, weights)
+        receipts = None if weights else self._try_collect_per_step_async_receipts(revision)
+        capture_source = "per_step_async"
+        if receipts is None:
+            options = {"target": {"state_kind": "weights"}} if weights else {}
+            receipts = dispatch_core_command(self, "capture", **options)
+            capture_source = "boundary_collective"
+        return self._store_core_manifest(receipts, revision, weights, capture_source=capture_source)
 
-    def _store_core_manifest(self, receipts, revision, weights):
+    def _store_core_manifest(self, receipts, revision, weights, *, capture_source: str = "boundary_collective"):
+        from RL_Framework.infra.elastic.state_transfer import assign_load_balanced_donor_lanes
+
         lanes: dict[str, dict[str, str]] = {}
+        complete_lanes_by_core: dict[str, set[str]] = {}
         for receipt in receipts:
             if int(receipt["optimizer_revision"]) != revision:
                 raise RuntimeError("core snapshot ranks disagree on optimizer revision")
@@ -751,19 +784,45 @@ class RuntimeElasticExecutor:
                      + int(lane.get("pipeline_parallel_rank", 0)) * int(self.config.train_tp_size)
                      * int(self.config.train_cp_size))
             lanes.setdefault(core_id, {})[str(index)] = receipt["snapshot_uri"]
+            if not weights:
+                has_complete = receipt.get("has_complete_state")
+                if has_complete is None:
+                    use_dist_opt = bool(getattr(self.config, "use_distributed_optimizer", True))
+                    has_complete = (not use_dist_opt) or int(lane["data_parallel_rank"]) == 0 or int(self.config.train_ep_size) > 1
+                if bool(has_complete):
+                    complete_lanes_by_core.setdefault(core_id, set()).add(str(index))
         width = self._elastic_replica_size_gpus()
-        if (set(lanes) != {f"dp{i}" for i in range(int(self.config.train_dp_size))}
-                or any(set(value) != {str(i) for i in range(width)} for value in lanes.values())):
+        all_core_ids = [f"dp{i}" for i in range(int(self.config.train_dp_size))]
+        expected_lane_keys = {str(i) for i in range(width)}
+        if set(lanes) != set(all_core_ids) or any(set(value) != expected_lane_keys for value in lanes.values()):
             raise RuntimeError("core snapshot is missing model-parallel lanes")
         # DistributedOptimizer gathers each TP lane's complete Adam/master
-        # state on its DP-zero rank. Only full-state installs need that copy.
-        # A gradient-only worker returns gradients on its weight supplier's pair.
+        # state on its DP-zero rank. When multiple Core DP replicas hold
+        # complete state (e.g., non-sharded / replicated host snapshots),
+        # assign_load_balanced_donor_lanes balances Hybrid P2P transfers across
+        # all complete donors so |H_i| <= ceil(N_h / N_c).
+        donor_pool: dict[str, list[str]] = {}
         if not weights and int(self.config.train_ep_size) == 1:
-            lanes = {core: dict(lanes["dp0"]) for core in lanes}
-        manifest = {
-            "format": "libra-ehp-lanes-v1", "optimizer_revision": revision,
-            "snapshot_id": uuid.uuid4().hex, "lanes": lanes,
+            complete_core_ids = [
+                cid for cid in all_core_ids if complete_lanes_by_core.get(cid) == expected_lane_keys
+            ]
+            if not complete_core_ids:
+                complete_core_ids = ["dp0"]
+            lanes, donor_pool = assign_load_balanced_donor_lanes(
+                lanes,
+                complete_core_ids=complete_core_ids,
+                all_core_ids=all_core_ids,
+                replica_width=width,
+            )
+        manifest: dict[str, Any] = {
+            "format": "libra-ehp-lanes-v1",
+            "optimizer_revision": revision,
+            "snapshot_id": uuid.uuid4().hex,
+            "capture_mode": capture_source,
+            "lanes": lanes,
         }
+        if not weights:
+            manifest["donor_pool"] = donor_pool
         if weights:
             manifest["state_kind"] = "weights"
             if getattr(self.train_engine, "hybrid_weight_transport", "tcp") == "nccl":

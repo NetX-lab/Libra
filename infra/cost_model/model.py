@@ -103,8 +103,159 @@ class CostModelResult:
 
 
 # ---------------------------------------------------------------------------
-
+# Vidur-Triaged Operator-Level Polynomial Latency Profile (§4.5, Appendix B.1)
 # ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RolloutOperatorPolynomialProfile:
+    """Per-layer polynomial latency estimators replacing Vidur's Random Forests (§4.5).
+
+    All coefficients represent *seconds per Transformer layer* for a fixed TP degree:
+    * Prefill Linear / MLP / Projections — O(L):
+        T_lin_pre(N_tok) = eta_linear_prefill * N_tok + theta_linear_prefill
+    * Prefill Attention — O(L^2):
+        T_attn_pre(L_q, L_kv, B) = gamma_attn_prefill * (B * L_q * L_kv)
+                                 + eta_attn_prefill * (B * L_q)
+                                 + theta_attn_prefill
+      (For unchunked single-sequence prefill B=1, L_q=L_kv=L:
+       T_Attn(L) = gamma * L^2 + eta * L + theta, matching §4.5 verbatim.)
+    * Prefill Norm / Elementwise — O(L):
+        T_norm_pre(N_tok) = eta_norm_prefill * N_tok + theta_norm_prefill
+    * Prefill TP Communication — O(L):
+        T_comm_pre(N_tok) = 1[tp > 1] * (eta_comm_prefill * N_tok + theta_comm_prefill)
+    * Decode Linear / MLP / Projections — O(B_dec):
+        T_lin_dec(B_dec) = eta_linear_decode * B_dec + theta_linear_decode
+    * Decode PagedAttention — O(N_kv):
+        T_attn_dec(N_kv, B_dec) = eta_attn_decode * N_kv
+                                + beta_attn_decode * B_dec
+                                + theta_attn_decode
+    * Decode Norm / Sampling & TP Communication — O(B_dec):
+        T_norm_dec(B_dec) = eta_norm_decode * B_dec + theta_norm_decode
+        T_comm_dec(B_dec) = 1[tp > 1] * (eta_comm_decode * B_dec + theta_comm_decode)
+    """
+
+    eta_linear_prefill: float = 0.0
+    theta_linear_prefill: float = 0.0
+    gamma_attn_prefill: float = 0.0
+    eta_attn_prefill: float = 0.0
+    theta_attn_prefill: float = 0.0
+    eta_norm_prefill: float = 0.0
+    theta_norm_prefill: float = 0.0
+    eta_comm_prefill: float = 0.0
+    theta_comm_prefill: float = 0.0
+
+    eta_linear_decode: float = 0.0
+    theta_linear_decode: float = 0.0
+    eta_attn_decode: float = 0.0
+    beta_attn_decode: float = 0.0
+    theta_attn_decode: float = 0.0
+    eta_norm_decode: float = 0.0
+    theta_norm_decode: float = 0.0
+    eta_comm_decode: float = 0.0
+    theta_comm_decode: float = 0.0
+
+    def evaluate_prefill_layer(
+        self,
+        B_prefill: int,
+        L_chunk: int,
+        tp: int,
+        *,
+        kv_prefix_len: int = 0,
+    ) -> dict[str, float]:
+        b = max(0, int(B_prefill))
+        l_q = max(0, int(L_chunk))
+        if b == 0 or l_q == 0:
+            return {"linear_s": 0.0, "attention_s": 0.0, "norm_s": 0.0, "comm_s": 0.0, "total_s": 0.0}
+        l_kv = max(0, int(kv_prefix_len)) + l_q
+        n_tok = float(b * l_q)
+        n_attn_pairs = float(b * l_q * l_kv)
+        t_lin = self.eta_linear_prefill * n_tok + self.theta_linear_prefill
+        t_attn = (
+            self.gamma_attn_prefill * n_attn_pairs
+            + self.eta_attn_prefill * n_tok
+            + self.theta_attn_prefill
+        )
+        t_norm = self.eta_norm_prefill * n_tok + self.theta_norm_prefill
+        t_comm = (
+            (self.eta_comm_prefill * n_tok + self.theta_comm_prefill)
+            if int(tp) > 1
+            else 0.0
+        )
+        total = t_lin + t_attn + t_norm + t_comm
+        return {
+            "linear_s": t_lin,
+            "attention_s": t_attn,
+            "norm_s": t_norm,
+            "comm_s": t_comm,
+            "total_s": total,
+        }
+
+    def evaluate_decode_layer(
+        self,
+        total_active_tokens: int,
+        tp: int,
+        *,
+        batch_size: int = 1,
+    ) -> dict[str, float]:
+        n_kv = float(max(0, int(total_active_tokens)))
+        b_dec = float(max(1, int(batch_size)))
+        t_lin = self.eta_linear_decode * b_dec + self.theta_linear_decode
+        t_attn = (
+            self.eta_attn_decode * n_kv
+            + self.beta_attn_decode * b_dec
+            + self.theta_attn_decode
+        )
+        t_norm = self.eta_norm_decode * b_dec + self.theta_norm_decode
+        t_comm = (
+            (self.eta_comm_decode * b_dec + self.theta_comm_decode)
+            if int(tp) > 1
+            else 0.0
+        )
+        total = t_lin + t_attn + t_norm + t_comm
+        return {
+            "linear_s": t_lin,
+            "attention_s": t_attn,
+            "norm_s": t_norm,
+            "comm_s": t_comm,
+            "total_s": total,
+        }
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "eta_linear_prefill": float(self.eta_linear_prefill),
+            "theta_linear_prefill": float(self.theta_linear_prefill),
+            "gamma_attn_prefill": float(self.gamma_attn_prefill),
+            "eta_attn_prefill": float(self.eta_attn_prefill),
+            "theta_attn_prefill": float(self.theta_attn_prefill),
+            "eta_norm_prefill": float(self.eta_norm_prefill),
+            "theta_norm_prefill": float(self.theta_norm_prefill),
+            "eta_comm_prefill": float(self.eta_comm_prefill),
+            "theta_comm_prefill": float(self.theta_comm_prefill),
+            "eta_linear_decode": float(self.eta_linear_decode),
+            "theta_linear_decode": float(self.theta_linear_decode),
+            "eta_attn_decode": float(self.eta_attn_decode),
+            "beta_attn_decode": float(self.beta_attn_decode),
+            "theta_attn_decode": float(self.theta_attn_decode),
+            "eta_norm_decode": float(self.eta_norm_decode),
+            "theta_norm_decode": float(self.theta_norm_decode),
+            "eta_comm_decode": float(self.eta_comm_decode),
+            "theta_comm_decode": float(self.theta_comm_decode),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        d: dict[str, Any] | None,
+        *,
+        base: "RolloutOperatorPolynomialProfile | None" = None,
+    ) -> "RolloutOperatorPolynomialProfile":
+        seed = base.to_dict() if base is not None else {}
+        if d:
+            for key in cls.__dataclass_fields__:
+                if key in d and d[key] is not None:
+                    seed[key] = max(0.0, float(d[key]))
+        return cls(**seed)
+
 
 class RolloutCostModel:
     """Rollout cost model implementation."""
@@ -129,6 +280,7 @@ class RolloutCostModel:
         max_queue_limit: int = 256,
         effective_num_params: float | None = None,
         calibration: dict | None = None,
+        polynomial_profiles: dict[str | int, Any] | None = None,
     ):
         self.P = num_params
         self.P_active = effective_num_params or num_params
@@ -148,6 +300,9 @@ class RolloutCostModel:
         self.act_workspace = act_workspace_bytes
         self.max_queue_limit = max_queue_limit
         self.calibration = dict(calibration or {})
+        self.polynomial_profiles: dict[str, dict[str, Any] | RolloutOperatorPolynomialProfile] = {
+            str(k): v for k, v in (polynomial_profiles or {}).items()
+        }
 
     # ========================================================================
 
@@ -180,51 +335,176 @@ class RolloutCostModel:
 
     # ========================================================================
 
-    def compute_prefill_step_time(self, B_prefill: int, L_chunk: int, tp: int) -> float:
-        """Compute prefill step time."""
-        d = self.d_model
+    def hardware_prior_polynomial(self, tp: int) -> RolloutOperatorPolynomialProfile:
+        """Derive analytical roof-line prior coefficients (gamma, eta, theta) per layer."""
+        tp_eff = max(1, int(tp))
+        n_layers = max(1, int(self.n_layers))
+        d = float(self.d_model)
 
         if self.P_active != self.P:
-            linear_flops_per_layer = (
-                2.0
-                * self.P_active
-                / max(self.n_layers, 1)
-                * B_prefill
-                * L_chunk
-            )
+            linear_flops_per_tok_layer = 2.0 * float(self.P_active) / n_layers
         else:
-            linear_flops_per_layer = (
-                24.0 * B_prefill * L_chunk * (d ** 2)
+            linear_flops_per_tok_layer = 24.0 * (d ** 2)
+
+        effective_flops = (
+            tp_eff
+            * float(self.flops_peak)
+            * max(float(self.prefill_mfu), 1e-6)
+        )
+        eta_lin_pre = linear_flops_per_tok_layer / effective_flops
+        gamma_attn_pre = (4.0 * d) / effective_flops
+        theta_comm = 2.0 * float(self.tp_comm_overhead) if tp_eff > 1 else 0.0
+
+        effective_bw = float(self.mem_bw) * max(float(self.decode_bw_util), 1e-6)
+        weights_per_gpu_layer = (
+            float(self.P_active) * float(self.dtype_bytes) / tp_eff
+        ) / n_layers
+        s_token_kv_layer = float(self.compute_token_kv_bytes(tp_eff)) / n_layers
+
+        return RolloutOperatorPolynomialProfile(
+            eta_linear_prefill=eta_lin_pre,
+            theta_linear_prefill=0.0,
+            gamma_attn_prefill=gamma_attn_pre,
+            eta_attn_prefill=0.0,
+            theta_attn_prefill=0.0,
+            eta_norm_prefill=0.0,
+            theta_norm_prefill=0.0,
+            eta_comm_prefill=0.0,
+            theta_comm_prefill=theta_comm,
+            eta_linear_decode=0.0,
+            theta_linear_decode=weights_per_gpu_layer / effective_bw,
+            eta_attn_decode=s_token_kv_layer / effective_bw,
+            beta_attn_decode=0.0,
+            theta_attn_decode=0.0,
+            eta_norm_decode=0.0,
+            theta_norm_decode=0.0,
+            eta_comm_decode=0.0,
+            theta_comm_decode=theta_comm,
+        )
+
+    def get_operator_polynomial(self, tp: int) -> RolloutOperatorPolynomialProfile:
+        """Return the active Vidur-triaged operator polynomial profile for `tp`."""
+        prior = self.hardware_prior_polynomial(tp)
+        key = str(int(tp))
+        profile_override = self.polynomial_profiles.get(key)
+        if isinstance(profile_override, RolloutOperatorPolynomialProfile):
+            prior = profile_override
+        elif isinstance(profile_override, dict):
+            prior = RolloutOperatorPolynomialProfile.from_dict(profile_override, base=prior)
+
+        cal_tp = self.calibration.get(key)
+        if isinstance(cal_tp, dict) and isinstance(cal_tp.get("polynomial"), dict):
+            prior = RolloutOperatorPolynomialProfile.from_dict(cal_tp["polynomial"], base=prior)
+        return prior
+
+    def has_fitted_polynomial(self, tp: int) -> bool:
+        key = str(int(tp))
+        if key in self.polynomial_profiles:
+            return True
+        cal_tp = self.calibration.get(key)
+        return isinstance(cal_tp, dict) and isinstance(cal_tp.get("polynomial"), dict)
+
+    def compute_prefill_operator_breakdown(
+        self,
+        B_prefill: int,
+        L_chunk: int,
+        tp: int,
+        *,
+        kv_prefix_len: int = 0,
+    ) -> dict[str, float]:
+        """Aggregate Vidur-triaged O(L) Linear and O(L^2) Attention polynomials across layers."""
+        poly = self.get_operator_polynomial(tp)
+        layer = poly.evaluate_prefill_layer(
+            B_prefill=B_prefill,
+            L_chunk=L_chunk,
+            tp=tp,
+            kv_prefix_len=kv_prefix_len,
+        )
+        scale = float(self.calibration.get(str(int(tp)), {}).get("prefill_scale", 1.0))
+        layers = float(self.n_layers)
+        return {
+            key: val * layers * scale
+            for key, val in layer.items()
+        }
+
+    def compute_decode_operator_breakdown(
+        self,
+        total_active_tokens: int,
+        tp: int,
+        *,
+        batch_size: int = 1,
+    ) -> dict[str, float]:
+        """Aggregate Vidur-triaged Decode Linear O(B) & Attention O(L_ctx) polynomials across layers."""
+        poly = self.get_operator_polynomial(tp)
+        layer = poly.evaluate_decode_layer(
+            total_active_tokens=total_active_tokens,
+            tp=tp,
+            batch_size=batch_size,
+        )
+        scale = float(self.calibration.get(str(int(tp)), {}).get("decode_scale", 1.0))
+        layers = float(self.n_layers)
+        return {
+            key: val * layers * scale
+            for key, val in layer.items()
+        }
+
+    def compute_prefill_step_time(
+        self,
+        B_prefill: int,
+        L_chunk: int,
+        tp: int,
+        *,
+        kv_prefix_len: int = 0,
+    ) -> float:
+        """Compute prefill step time via per-operator O(L) Linear + O(L^2) Attention polynomials."""
+        return self.compute_prefill_operator_breakdown(
+            B_prefill=B_prefill,
+            L_chunk=L_chunk,
+            tp=tp,
+            kv_prefix_len=kv_prefix_len,
+        )["total_s"]
+
+    def compute_prefill_sequence_time(
+        self,
+        prompt_length: int,
+        tp: int,
+        *,
+        chunked: bool | None = None,
+    ) -> float:
+        """Evaluate total prefill latency for one sequence of length `L`, preserving O(L^2) attention."""
+        length = max(0, int(prompt_length))
+        if length == 0:
+            return 0.0
+        use_chunking = (self.L_chunk > 0 and length > self.L_chunk) if chunked is None else bool(chunked)
+        if not use_chunking or self.L_chunk <= 0:
+            return self.compute_prefill_step_time(B_prefill=1, L_chunk=length, tp=tp, kv_prefix_len=0)
+        chunk_size = max(1, int(self.L_chunk))
+        total_s = 0.0
+        prefix = 0
+        while prefix < length:
+            cur = min(chunk_size, length - prefix)
+            total_s += self.compute_prefill_step_time(
+                B_prefill=1,
+                L_chunk=cur,
+                tp=tp,
+                kv_prefix_len=prefix,
             )
+            prefix += cur
+        return total_s
 
-        attn_flops_per_layer = 4.0 * B_prefill * (L_chunk ** 2) * d
-
-        total_flops = self.n_layers * (linear_flops_per_layer + attn_flops_per_layer)
-
-        effective_flops = tp * self.flops_peak * max(self.prefill_mfu, 1e-6)
-        t_comp = total_flops / effective_flops
-
-        t_comm = 2.0 * self.n_layers * self.tp_comm_overhead if tp > 1 else 0.0
-        return (t_comp + t_comm) * float(
-            self.calibration.get(str(tp), {}).get("prefill_scale", 1.0))
-
-    def compute_decode_step_time(self, total_active_tokens: int, tp: int) -> float:
-        """Compute decode step time."""
-
-        weights_per_gpu = self.P_active * self.dtype_bytes / tp
-        s_token_kv = self.compute_token_kv_bytes(tp)  # per-GPU per-token
-        kv_read_per_gpu = total_active_tokens * s_token_kv
-
-        d_read = weights_per_gpu + kv_read_per_gpu
-
-        # d_read is already per GPU. Using aggregate TP bandwidth here
-        # would count tensor-parallel sharding a second time.
-        effective_bw = self.mem_bw * max(self.decode_bw_util, 1e-6)
-        t_mem = d_read / effective_bw
-
-        t_comm = 2.0 * self.n_layers * self.tp_comm_overhead if tp > 1 else 0.0
-        return (t_mem + t_comm) * float(
-            self.calibration.get(str(tp), {}).get("decode_scale", 1.0))
+    def compute_decode_step_time(
+        self,
+        total_active_tokens: int,
+        tp: int,
+        *,
+        batch_size: int = 1,
+    ) -> float:
+        """Compute decode step time via per-operator Decode Linear & PagedAttention polynomials."""
+        return self.compute_decode_operator_breakdown(
+            total_active_tokens=total_active_tokens,
+            tp=tp,
+            batch_size=batch_size,
+        )["total_s"]
 
     # ========================================================================
 
@@ -234,7 +514,11 @@ class RolloutCostModel:
         """Compute instance throughput."""
         b_bar = self.compute_steady_state_batch(tp, avg_prompt_len, avg_gen_len)
         avg_active_tokens = b_bar * (avg_prompt_len + avg_gen_len / 2.0)
-        t_step = self.compute_decode_step_time(int(avg_active_tokens), tp)
+        t_step = self.compute_decode_step_time(
+            int(avg_active_tokens),
+            tp,
+            batch_size=max(1, int(round(b_bar))),
+        )
         if t_step <= 0:
             return float("inf")
         return b_bar / t_step
@@ -299,15 +583,14 @@ class RolloutCostModel:
     def compute_instance_makespan(
         self, requests: list[RequestInfo], tp: int,
     ) -> float:
-        """Accumulate finite-cohort decode work as requests finish and slots refill."""
+        """Accumulate per-request O(L^2) prefill and finite-cohort decode work."""
         if not requests:
             return 0.0
         total_prompt_tokens = sum(r.prompt_length for r in requests)
-        t_prefill_step = self.compute_prefill_step_time(
-            B_prefill=1, L_chunk=self.L_chunk, tp=tp
+        total_prefill_time = sum(
+            self.compute_prefill_sequence_time(r.prompt_length, tp)
+            for r in requests
         )
-        n_prefill_steps = total_prompt_tokens / max(self.L_chunk, 1)
-        total_prefill_time = n_prefill_steps * t_prefill_step
         decoding = [request for request in requests if request.gen_length > 0]
         if not decoding:
             return total_prefill_time
@@ -315,8 +598,8 @@ class RolloutCostModel:
             tp, total_prompt_tokens / len(requests),
             sum(request.gen_length for request in requests) / len(requests),
         ))))
-        # Decode-step cost is linear in the active contexts. Integrate it at
-        # each completion interval's midpoint, retaining the last long request.
+        # Decode-step cost is affine in active KV tokens and active batch size.
+        # Integrate at each completion interval's midpoint, retaining long tails.
         active = []
         pending = 0
         elapsed_steps = active_tokens = total_decode_time = 0.0
@@ -332,7 +615,9 @@ class RolloutCostModel:
             steps = finish_steps - elapsed_steps
             midpoint_tokens = active_tokens + len(active) * steps / 2.0
             total_decode_time += steps * self.compute_decode_step_time(
-                int(max(0.0, midpoint_tokens)), tp,
+                int(max(0.0, midpoint_tokens)),
+                tp,
+                batch_size=len(active),
             )
             active_tokens += len(active) * steps
             elapsed_steps = finish_steps
@@ -919,7 +1204,10 @@ class CostModel:
             kv_frag_rate=prof.kv_frag_rate,
             act_workspace_bytes=prof.act_workspace_bytes,
             effective_num_params=ma.effective_num_params,
+            polynomial_profiles=getattr(prof, "rollout_polynomials", None),
         )
+
+        train_poly = dict((self.calibration.get("training") or {}).get("polynomial") or {})
 
         self.training_model = TrainingCostModel(
             num_params=ma.num_params,
@@ -935,16 +1223,16 @@ class CostModel:
             bw_inter_node=hw.bw_inter_node,
             gpus_per_node=hw.gpus_per_node,
             latency_inter_node=hw.latency_inter_node,
-            alpha_mlp_fwd=prof.alpha_mlp_fwd,
-            beta_mlp_fwd=prof.beta_mlp_fwd,
-            alpha_mlp_bwd=prof.alpha_mlp_bwd,
-            beta_mlp_bwd=prof.beta_mlp_bwd,
-            alpha_attn_fwd=prof.alpha_attn_fwd,
-            beta_attn_fwd=prof.beta_attn_fwd,
-            gamma_attn_fwd=prof.gamma_attn_fwd,
-            alpha_attn_bwd=prof.alpha_attn_bwd,
-            beta_attn_bwd=prof.beta_attn_bwd,
-            gamma_attn_bwd=prof.gamma_attn_bwd,
+            alpha_mlp_fwd=float(train_poly.get("alpha_mlp_fwd", prof.alpha_mlp_fwd)),
+            beta_mlp_fwd=float(train_poly.get("beta_mlp_fwd", prof.beta_mlp_fwd)),
+            alpha_mlp_bwd=float(train_poly.get("alpha_mlp_bwd", prof.alpha_mlp_bwd)),
+            beta_mlp_bwd=float(train_poly.get("beta_mlp_bwd", prof.beta_mlp_bwd)),
+            alpha_attn_fwd=float(train_poly.get("alpha_attn_fwd", prof.alpha_attn_fwd)),
+            beta_attn_fwd=float(train_poly.get("beta_attn_fwd", prof.beta_attn_fwd)),
+            gamma_attn_fwd=float(train_poly.get("gamma_attn_fwd", prof.gamma_attn_fwd)),
+            alpha_attn_bwd=float(train_poly.get("alpha_attn_bwd", prof.alpha_attn_bwd)),
+            beta_attn_bwd=float(train_poly.get("beta_attn_bwd", prof.beta_attn_bwd)),
+            gamma_attn_bwd=float(train_poly.get("gamma_attn_bwd", prof.gamma_attn_bwd)),
             rho_compute_bound=prof.rho_compute_bound,
             rho_memory_bound=prof.rho_memory_bound,
             theta_slowdown=prof.theta_slowdown,

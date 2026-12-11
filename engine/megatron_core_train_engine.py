@@ -129,7 +129,15 @@ class MegatronCoreTrainEngine:
         self.hybrid_weight_transport = hybrid_weight_transport
         self._native_weight_snapshots = {}
         self._elastic_state_server = None
+        self._elastic_async_snapshot_mgr = None
         self._elastic_snapshot_urls = {}
+        self._elastic_snapshot_complete_flags: dict[int, bool] = {}
+        self._per_step_async_snapshot_enabled = False
+        self._per_step_snapshot_max_retained = 2
+        self._per_step_snapshot_receipt_dir: Path | None = None
+        self._state_transfer_transport: str | bool = "auto"
+        self._state_transfer_rdma_config: dict[str, Any] = {}
+        self._state_transfer_advertised_host: str | None = None
         self._elastic_model_lock = threading.RLock()
         self._elastic_batch_partition = None
         self._elastic_expected_state_version = 0
@@ -653,11 +661,18 @@ class MegatronCoreTrainEngine:
         return self._reduce_stats(merged)
 
     def _commit_optimizer_step(self):
+        self.wait_pending_elastic_state_snapshot()
         with getattr(self, "_elastic_model_lock", nullcontext()):
             update_successful, grad_norm, _ = self.optimizer.step()
             if not update_successful:
                 raise FloatingPointError("Megatron optimizer rejected the update")
             self.optimizer_revision += 1
+            if (
+                getattr(self, "_per_step_async_snapshot_enabled", False)
+                and not getattr(self, "elastic_gradient_delivery_only", False)
+                and not getattr(self, "gradient_only", False)
+            ):
+                self.capture_elastic_state_snapshot_async()
         return grad_norm
 
     def save_weights(self, path: str, version: int):
@@ -841,10 +856,15 @@ class MegatronCoreTrainEngine:
         )
 
     def close_elastic_communication_domain(self) -> None:
+        if getattr(self, "_elastic_async_snapshot_mgr", None) is not None:
+            self._elastic_async_snapshot_mgr.close()
+            self._elastic_async_snapshot_mgr = None
         if self._elastic_state_server is not None:
             self._elastic_state_server.close()
             self._elastic_state_server = None
         self._elastic_snapshot_urls.clear()
+        if hasattr(self, "_elastic_snapshot_complete_flags"):
+            self._elastic_snapshot_complete_flags.clear()
         self._native_weight_snapshots.clear()
         group = self._elastic_gradient_process_group
         self._elastic_gradient_process_group = None
@@ -1070,9 +1090,22 @@ class MegatronCoreTrainEngine:
             return tuple(items) if isinstance(value, tuple) else items
         return copy.deepcopy(value)
 
-    def capture_elastic_state(self):
-        """Clone current parameters, optimizer master parameters and Adam state."""
-        self._synchronize_optimizer_parameters()
+    @classmethod
+    def _distributed_state_is_complete(cls, dist_state: Any) -> bool:
+        if dist_state is None:
+            return True
+        kind = dist_state.get("kind")
+        if kind == "dp_zero":
+            return dist_state.get("state") is not None
+        if kind == "chain":
+            return all(cls._distributed_state_is_complete(c) for c in dist_state.get("children", ()))
+        return True
+
+    def _raw_elastic_state_references(self) -> dict[str, Any]:
+        """Collect tensor references without synchronous CPU copy for overlapped DMA staging."""
+        if self.optimizer is not None and hasattr(self.optimizer, "finish_param_sync"):
+            for index in range(len(self.model)):
+                self.optimizer.finish_param_sync(index)
         optimizer = self.optimizer.state_dict()
         # MCore DistributedOptimizer deliberately omits DP-zero parameter and
         # Adam shards from state_dict; include its actual DP-zero state too.
@@ -1080,13 +1113,30 @@ class MegatronCoreTrainEngine:
         return {
             "format_version": 1,
             "snapshot_id": uuid.uuid4().hex,
-            "model": self._clone_cpu_state([chunk.state_dict() for chunk in self.model]),
-            "optimizer": self._clone_cpu_state(optimizer),
-            "distributed_optimizer": self._clone_cpu_state(distributed_state),
+            "model": [chunk.state_dict() for chunk in self.model],
+            "optimizer": optimizer,
+            "distributed_optimizer": distributed_state,
             "has_distributed_optimizer": distributed_state is not None,
             "optimizer_revision": int(self.optimizer_revision),
             "version": int(self.current_version),
             "parallel_state": self.get_parallel_state(),
+        }
+
+    def capture_elastic_state(self):
+        """Clone current parameters, optimizer master parameters and Adam state."""
+        self.wait_pending_elastic_state_snapshot()
+        self._synchronize_optimizer_parameters()
+        raw = self._raw_elastic_state_references()
+        return {
+            "format_version": raw["format_version"],
+            "snapshot_id": raw["snapshot_id"],
+            "model": self._clone_cpu_state(raw["model"]),
+            "optimizer": self._clone_cpu_state(raw["optimizer"]),
+            "distributed_optimizer": self._clone_cpu_state(raw["distributed_optimizer"]),
+            "has_distributed_optimizer": raw["has_distributed_optimizer"],
+            "optimizer_revision": raw["optimizer_revision"],
+            "version": raw["version"],
+            "parallel_state": raw["parallel_state"],
         }
 
     @classmethod
@@ -1167,36 +1217,160 @@ class MegatronCoreTrainEngine:
         self._elastic_state_receipt = receipt
         return receipt
 
+    def configure_elastic_state_transfer(
+        self,
+        *,
+        transport: str | bool = "auto",
+        rdma_device: str = "auto",
+        rdma_ib_port: int = 1,
+        rdma_gid_index: int = 0,
+        per_step_async_snapshot: bool = True,
+        max_retained: int = 2,
+        receipt_dir: str | Path | None = None,
+        advertised_host: str | None = None,
+    ) -> None:
+        self._state_transfer_transport = transport
+        self._state_transfer_rdma_config = {
+            "rdma_device": str(rdma_device or "auto"),
+            "rdma_ib_port": int(rdma_ib_port),
+            "rdma_gid_index": int(rdma_gid_index),
+        }
+        if advertised_host:
+            self._state_transfer_advertised_host = str(advertised_host)
+        self._per_step_async_snapshot_enabled = bool(per_step_async_snapshot)
+        self._per_step_snapshot_max_retained = max(1, int(max_retained))
+        self._per_step_snapshot_receipt_dir = Path(receipt_dir) if receipt_dir else None
+
+    def _ensure_elastic_state_server(self):
+        from RL_Framework.infra.elastic.state_transfer import LiveStateServer
+
+        if self._elastic_state_server is None:
+            rdma_cfg = getattr(self, "_state_transfer_rdma_config", {}) or {}
+            self._elastic_state_server = LiveStateServer(
+                advertised_host=getattr(self, "_state_transfer_advertised_host", None),
+                transport=getattr(self, "_state_transfer_transport", "auto"),
+                rdma_device=str(rdma_cfg.get("rdma_device", "auto")),
+                rdma_ib_port=int(rdma_cfg.get("rdma_ib_port", 1)),
+                rdma_gid_index=int(rdma_cfg.get("rdma_gid_index", 0)),
+            )
+        return self._elastic_state_server
+
+    def _ensure_async_snapshot_manager(self):
+        from RL_Framework.infra.elastic.state_transfer import AsyncSnapshotManager
+
+        server = self._ensure_elastic_state_server()
+        if getattr(self, "_elastic_async_snapshot_mgr", None) is None:
+            self._elastic_async_snapshot_mgr = AsyncSnapshotManager(
+                server,
+                max_retained=int(getattr(self, "_per_step_snapshot_max_retained", 2)),
+            )
+        return self._elastic_async_snapshot_mgr
+
+    def wait_pending_elastic_state_snapshot(self) -> None:
+        mgr = getattr(self, "_elastic_async_snapshot_mgr", None)
+        if mgr is not None:
+            mgr.wait_pending()
+
+    def has_complete_elastic_state_snapshot(self, version: int) -> bool:
+        flags = getattr(self, "_elastic_snapshot_complete_flags", {})
+        return bool(flags.get(int(version), True))
+
+    def _write_per_step_snapshot_receipt(self, revision: int, uri: str, complete: bool) -> None:
+        receipt_dir = getattr(self, "_per_step_snapshot_receipt_dir", None)
+        if receipt_dir is None:
+            return
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        path = receipt_dir / f"rev_{int(revision)}_rank_{int(self.rank)}.json"
+        tmp = path.with_suffix(f".tmp.{os.getpid()}")
+        record = {
+            "rank": int(self.rank),
+            "optimizer_revision": int(revision),
+            "snapshot_uri": str(uri),
+            "has_complete_state": bool(complete),
+            "lane": self.get_elastic_lane_state(),
+        }
+        tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+
+    def _reset_elastic_snapshots_on_topology_change(self, signature) -> None:
+        if getattr(self, "_elastic_snapshot_topology", signature) != signature:
+            for previous in list(self._elastic_snapshot_urls):
+                if isinstance(previous, tuple) and len(previous) == 2 and previous[1] == "weights":
+                    self.release_elastic_state_snapshot(previous[0], weights_only=True)
+                else:
+                    self.release_elastic_state_snapshot(previous)
+            self._native_weight_snapshots.clear()
+            self._native_source_id = None
+            self._elastic_snapshot_urls.clear()
+        self._elastic_snapshot_topology = signature
+
+    def capture_elastic_state_snapshot_async(self) -> int:
+        """Asynchronously overlap GPU->CPU host-memory snapshot capture at step end."""
+        with getattr(self, "_elastic_model_lock", nullcontext()):
+            mgr = self._ensure_async_snapshot_manager()
+            revision = int(self.optimizer_revision)
+            signature = tuple(sorted((key, repr(value)) for key, value in self.get_parallel_state().items()))
+            self._reset_elastic_snapshots_on_topology_change(signature)
+
+            complete_holder = {"complete": True}
+
+            def _supply_raw_state() -> dict[str, Any]:
+                raw = self._raw_elastic_state_references()
+                complete_holder["complete"] = self._distributed_state_is_complete(
+                    raw.get("distributed_optimizer")
+                )
+                return raw
+
+            uri = mgr.capture_step_async(revision, _supply_raw_state)
+            self._elastic_snapshot_urls[revision] = uri
+            if not hasattr(self, "_elastic_snapshot_complete_flags"):
+                self._elastic_snapshot_complete_flags = {}
+            self._elastic_snapshot_complete_flags[revision] = bool(complete_holder["complete"])
+            self._write_per_step_snapshot_receipt(revision, uri, bool(complete_holder["complete"]))
+            return revision
+
     def capture_elastic_state_snapshot(self, worker_id, target_core_id, *, weights_only=False):
         del worker_id, target_core_id
-        from RL_Framework.infra.elastic.state_transfer import LiveStateServer
-        with self._elastic_model_lock:
+        with getattr(self, "_elastic_model_lock", nullcontext()):
             revision = int(self.optimizer_revision)
             parallel = self.get_parallel_state()
             signature = tuple(sorted((key, repr(value)) for key, value in parallel.items()))
-            if getattr(self, "_elastic_snapshot_topology", signature) != signature:
-                if self._elastic_state_server is not None:
-                    for uri in self._elastic_snapshot_urls.values():
-                        if not uri.startswith("ehp-nccl://"):
-                            self._elastic_state_server.release(uri)
-                self._native_weight_snapshots.clear()
-                self._native_source_id = None
-                self._elastic_snapshot_urls.clear()
-            self._elastic_snapshot_topology = signature
+            self._reset_elastic_snapshots_on_topology_change(signature)
             key = (revision, "weights") if weights_only else revision
-            if key not in self._elastic_snapshot_urls:
-                if weights_only:
+            if weights_only:
+                if key not in self._elastic_snapshot_urls:
                     from RL_Framework.infra.elastic.native_nccl import capture_lane
-                    uri = capture_lane(self, revision, parallel)
-                else:
-                    if self._elastic_state_server is None:
-                        self._elastic_state_server = LiveStateServer()
-                    uri = self._elastic_state_server.publish(self.capture_elastic_state())
-                self._elastic_snapshot_urls[key] = uri
+                    self._elastic_snapshot_urls[key] = capture_lane(self, revision, parallel)
+                return revision
+
+            server = self._ensure_elastic_state_server()
+            mgr = getattr(self, "_elastic_async_snapshot_mgr", None)
+            if mgr is not None:
+                existing_uri = mgr.get_uri(revision)
+                if existing_uri is not None:
+                    mgr.pin_revision(revision)
+                    self._elastic_snapshot_urls[revision] = existing_uri
+                    return revision
+            if revision not in self._elastic_snapshot_urls or not server.has_snapshot(self._elastic_snapshot_urls[revision]):
+                payload = self.capture_elastic_state()
+                if not hasattr(self, "_elastic_snapshot_complete_flags"):
+                    self._elastic_snapshot_complete_flags = {}
+                self._elastic_snapshot_complete_flags[revision] = self._distributed_state_is_complete(
+                    payload.get("distributed_optimizer")
+                )
+                self._elastic_snapshot_urls[revision] = server.publish(payload)
+            elif mgr is not None:
+                mgr.pin_revision(revision)
             return revision
 
     def get_elastic_state_snapshot_path(self, version, *, weights_only=False):
         key = (int(version), "weights") if weights_only else int(version)
+        if not weights_only:
+            mgr = getattr(self, "_elastic_async_snapshot_mgr", None)
+            if mgr is not None:
+                async_uri = mgr.get_uri(int(version))
+                if async_uri is not None:
+                    self._elastic_snapshot_urls[int(version)] = async_uri
         try:
             return self._elastic_snapshot_urls[key]
         except KeyError as exc:
@@ -1204,43 +1378,89 @@ class MegatronCoreTrainEngine:
 
     def release_elastic_state_snapshot(self, version, *, weights_only=False):
         key = (int(version), "weights") if weights_only else int(version)
+        if not weights_only:
+            mgr = getattr(self, "_elastic_async_snapshot_mgr", None)
+            if mgr is not None:
+                mgr.release_revision(int(version))
+            if hasattr(self, "_elastic_snapshot_complete_flags"):
+                self._elastic_snapshot_complete_flags.pop(int(version), None)
         uri = self._elastic_snapshot_urls.pop(key, None)
         if uri is not None:
-            if uri.startswith("ehp-nccl://"):
+            if str(uri).startswith("ehp-nccl://"):
                 self._native_weight_snapshots.pop(uri, None)
-            else:
+            elif self._elastic_state_server is not None:
                 self._elastic_state_server.release(uri)
 
     def load_elastic_state_snapshot(self, snapshot_path, *, target_core_id=None, replica_rank=None):
-        from RL_Framework.infra.elastic.state_transfer import receive_live_state
+        from RL_Framework.infra.elastic.state_transfer import (
+            get_last_receive_stats,
+            receive_live_state,
+            receive_live_state_load_balanced,
+        )
+
         uri = snapshot_path
         manifest = None
+        lane = int(os.environ.get("RANK", "0")) if replica_rank is None else int(replica_rank)
+        rdma_cfg = getattr(self, "_state_transfer_rdma_config", {}) or {}
+        transport_pref = getattr(self, "_state_transfer_transport", "auto")
         if not str(snapshot_path).startswith("ehp://"):
             manifest = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
             if manifest.get("format") != "libra-ehp-lanes-v1":
                 raise ValueError("invalid live EHP lane manifest")
             if target_core_id is None:
                 raise ValueError("target core identity is required for a live EHP lane manifest")
-            lane = int(os.environ.get("RANK", "0")) if replica_rank is None else int(replica_rank)
             uri = manifest["lanes"][str(target_core_id)][str(lane)]
             if getattr(self, "gradient_only", False) and int(manifest["optimizer_revision"]) < self.optimizer_revision:
                 raise ValueError("cannot install an older Hybrid model revision")
-        if str(uri).startswith('ehp-nccl://'):
+        if str(uri).startswith("ehp-nccl://"):
             from RL_Framework.infra.elastic.native_nccl import receive_native_snapshot
 
             return receive_native_snapshot(self, snapshot_path, target_core_id, lane, uri, manifest)
-        payload = receive_live_state(uri)
+        if manifest is not None:
+            donor_pool = list((manifest.get("donor_pool") or {}).get(str(lane), ()))
+            if donor_pool:
+                payload, actual_donor_uri = receive_live_state_load_balanced(
+                    donor_pool,
+                    preferred_uri=uri,
+                    probe_live_load=False,
+                    transport=transport_pref,
+                    rdma_device=str(rdma_cfg.get("rdma_device", "auto")),
+                    rdma_ib_port=int(rdma_cfg.get("rdma_ib_port", 1)),
+                    rdma_gid_index=int(rdma_cfg.get("rdma_gid_index", 0)),
+                )
+            else:
+                payload = receive_live_state(
+                    uri,
+                    transport=transport_pref,
+                    rdma_device=str(rdma_cfg.get("rdma_device", "auto")),
+                    rdma_ib_port=int(rdma_cfg.get("rdma_ib_port", 1)),
+                    rdma_gid_index=int(rdma_cfg.get("rdma_gid_index", 0)),
+                )
+                actual_donor_uri = str(uri)
+        else:
+            payload = receive_live_state(
+                uri,
+                transport=transport_pref,
+                rdma_device=str(rdma_cfg.get("rdma_device", "auto")),
+                rdma_ib_port=int(rdma_cfg.get("rdma_ib_port", 1)),
+                rdma_gid_index=int(rdma_cfg.get("rdma_gid_index", 0)),
+            )
+            actual_donor_uri = str(uri)
         if manifest is not None:
             if int(payload["optimizer_revision"]) != int(manifest["optimizer_revision"]):
                 raise ValueError("live EHP manifest revision does not match transferred state")
             if payload.get("state_kind", "full") != manifest.get("state_kind", "full"):
                 raise ValueError("live EHP manifest kind does not match transferred state")
         receipt = self.restore_elastic_state(payload)
+        xfer_stats = get_last_receive_stats()
+        if xfer_stats.get("transport_mode"):
+            receipt["state_transport"] = str(xfer_stats["transport_mode"])
         if manifest is not None:
             receipt["lane_snapshot_id"] = receipt["snapshot_id"]
             receipt["snapshot_id"] = manifest["snapshot_id"]
             receipt["target_core_id"] = str(target_core_id)
             receipt["source_uri"] = str(uri)
+            receipt["actual_donor_uri"] = str(actual_donor_uri)
         return receipt
 
     def _iter_micro_batches(self, trajectories: list[dict[str, Any]]):
