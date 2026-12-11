@@ -322,7 +322,12 @@ class InterReplicaGradientDomain:
     def decoupled_communication_domains(self) -> bool:
         return bool(self.communication_domains.decoupled)
 
+    @property
+    def uses_self_managed_ring_transport(self) -> bool:
+        return bool(getattr(self.transport, "decoupled_self_managed", False))
+
     def communication_state(self) -> dict[str, bool]:
+        self_managed = self.uses_self_managed_ring_transport
         return {
             "decoupled": self.decoupled_communication_domains,
             "has_core_process_group": (
@@ -330,22 +335,29 @@ class InterReplicaGradientDomain:
             ),
             "has_hybrid_process_group": (
                 self.communication_domains.hybrid_process_group is not None
+                or self_managed
             ),
             "uses_core_group_for_elastic_reduce": (
                 not self.decoupled_communication_domains
+                and not self_managed
                 and self.communication_domains.gradient_process_group
                 is self.communication_domains.core_process_group
             ),
             "isolated_group_verified": (
-                self.communication_domains.hybrid_process_group is not None
-                and self.communication_domains.hybrid_process_group
-                is not self.communication_domains.core_process_group
+                self_managed
+                or (
+                    self.communication_domains.hybrid_process_group is not None
+                    and self.communication_domains.hybrid_process_group
+                    is not self.communication_domains.core_process_group
+                )
             ),
         }
 
     def validate_communication_isolation(self) -> None:
         """Fail closed when the elastic collective can alias Megatron DP."""
         if not self.decoupled_communication_domains:
+            return
+        if self.uses_self_managed_ring_transport:
             return
         hybrid_group = self.communication_domains.hybrid_process_group
         core_group = self.communication_domains.core_process_group
@@ -551,11 +563,12 @@ class InterReplicaGradientDomain:
             and dist.is_available()
             and dist.is_initialized()
         )
-        if distributed and self.decoupled_communication_domains:
+        self_managed_ring = self.uses_self_managed_ring_transport
+        if (distributed or self_managed_ring) and self.decoupled_communication_domains:
             self.validate_communication_isolation()
         provided_core_ids = tuple(rid for rid in self.core_replica_ids if rid in core_gradients)
         missing = set(self.core_replica_ids) - set(core_gradients)
-        if missing and not distributed:
+        if missing and not (distributed or self_managed_ring):
             raise ValueError(f"missing core gradients for: {sorted(missing)}")
         if not provided_core_ids:
             raise ValueError("no local core gradients were provided")
@@ -689,9 +702,13 @@ class InterReplicaGradientDomain:
                     accepted_hybrid_stats.append(payload.stats)
 
         # In a real distributed launch each rank owns one core replica lane. The
-        # transport call performs the RDMA/NCCL all-reduce. For local tests we
-        # compute the same reduction explicitly across the in-memory core map.
-        if distributed and self.process_group is not None:
+        # transport call performs the RDMA/NCCL all-reduce. When backed by
+        # `DecoupledRingAllReduceTransport`, the 2-SM ring kernel + CPU control
+        # plane executes directly without any `torch.distributed` process group.
+        use_transport_collective = (distributed and self.process_group is not None) or (
+            self_managed_ring and len(provided_core_ids) == 1
+        )
+        if use_transport_collective:
             if in_place:
                 if not defer_core_exchange:
                     for tensors in effective.values():
@@ -729,7 +746,7 @@ class InterReplicaGradientDomain:
 
     @torch.no_grad()
     def exchange_core_buffers(self, tensors, *, weighted):
-        if self.process_group is None:
+        if self.process_group is None and not self.uses_self_managed_ring_transport:
             return
         for tensor in tensors:
             width = max(DEFAULT_CHUNK_BYTES // max(tensor.element_size(), 1), 1)

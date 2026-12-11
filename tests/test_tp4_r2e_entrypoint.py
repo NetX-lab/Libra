@@ -72,7 +72,7 @@ else:
         ("tp1", [0]), ("tp1", [1]), ("tp1", [2]), ("tp1", [3])]
     planner = config.global_resource_planner
     assert planner.tp4_waterlevel_enabled is waterlevel
-    assert planner.gradient_transport_backend == ("nccl" if waterlevel else "tcp")
+    assert planner.gradient_transport_backend == ("nccl" if waterlevel else "decoupled_ring")
     if waterlevel:
         assert planner.tp4_loan_target == services[0].instance_id
         assert planner.tp4_survivor_service_ids == [s.instance_id for s in services[1:]]

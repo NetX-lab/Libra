@@ -164,7 +164,7 @@ global_resource_planner:
   hybrid_worker_task_dir: resource/elastic-tasks
   hybrid_worker_remote_control_enabled: true
   hybrid_worker_remote_control_dir: resource/elastic-tasks
-  gradient_transport_backend: tcp
+  gradient_transport_backend: decoupled_ring  # decoupled_ring (default) | tcp (compat fallback) | native_rdma | nccl
   runtime_peer_request_wait_s: 3600
   runtime_rollout_log_dir: resource/rollout-logs
   runtime_rollout_manifest_path: resource/rollout-manifest.json

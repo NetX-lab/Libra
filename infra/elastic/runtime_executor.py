@@ -2487,8 +2487,11 @@ class RuntimeElasticExecutor:
             self.train_engine, "get_elastic_gradient_process_group"
         ):
             hybrid_group = self.train_engine.get_elastic_gradient_process_group()
+        existing_domain = getattr(self.train_engine, "elastic_gradient_domain", None)
+        inherited_transport = getattr(existing_domain, "transport", None)
         gradient_domain = InterReplicaGradientDomain(
             core_replica_ids=core_ids,
+            transport=inherited_transport,
             communication_domains=GradientCommunicationDomains(
                 core_process_group=core_group,
                 hybrid_process_group=hybrid_group,
@@ -2809,7 +2812,7 @@ class RuntimeElasticExecutor:
         cfg = self.config.global_resource_planner
         on_payload = getattr(self.train_engine, "enqueue_hybrid_gradient_payload", lambda payload: None)
         backend = cfg.gradient_transport_backend
-        if backend == "native_rdma":
+        if backend in {"native_rdma", "decoupled_ring"}:
             from RL_Framework.infra.elastic.native_rdma import (
                 NativeRDMAConfig,
                 NativeRDMAGradientServer,
@@ -2825,8 +2828,10 @@ class RuntimeElasticExecutor:
                     gid_index=int(cfg.native_rdma_gid_index),
                     ib_port=int(cfg.native_rdma_ib_port),
                     max_bytes=int(cfg.native_rdma_max_bytes),
+                    chunk_bytes=int(getattr(cfg, "decoupled_ring_chunk_bytes", 16 * 1024 * 1024)),
                 ),
                 work_dir=cfg.hybrid_worker_task_dir,
+                update_timeout=float(getattr(cfg, "hybrid_update_timeout_s", 300.0)),
             )
         else:
             from RL_Framework.infra.elastic.gradient_ipc import ElasticGradientServer

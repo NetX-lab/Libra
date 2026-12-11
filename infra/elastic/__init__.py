@@ -74,8 +74,52 @@ except ModuleNotFoundError as exc:  # pragma: no cover - local dev without torch
         raise
     _NATIVE_RDMA_EXPORTS = []
 
-__all__ = _HYBRID_POOL_EXPORTS + _GRADIENT_IPC_EXPORTS + [
-    "ManagedRolloutProcess",
-    "RuntimeElasticExecutor",
-    "RuntimeReconfigurationResult",
-] + _NATIVE_RDMA_EXPORTS
+try:
+    from .ring_kernel_ops import (
+        HostPinnedRingDescriptor,
+        RingKernelAbortedError,
+        RingKernelTimeoutError,
+        RingTopologyView,
+        TwoSMRingKernelExecutor,
+    )
+    from .consensus_control_plane import (
+        ReplicaControlAgent,
+        RingConsensusService,
+        RingMemberEndpoint,
+        RingRoutingSnapshot,
+    )
+    from .decoupled_ring_transport import (
+        DecoupledRingAllReduceTransport,
+        LibIbverbsRuntime,
+        RingPeerChannelServer,
+    )
+    _DECOUPLED_RING_EXPORTS = [
+        "HostPinnedRingDescriptor",
+        "RingKernelAbortedError",
+        "RingKernelTimeoutError",
+        "RingTopologyView",
+        "TwoSMRingKernelExecutor",
+        "ReplicaControlAgent",
+        "RingConsensusService",
+        "RingMemberEndpoint",
+        "RingRoutingSnapshot",
+        "DecoupledRingAllReduceTransport",
+        "LibIbverbsRuntime",
+        "RingPeerChannelServer",
+    ]
+except ModuleNotFoundError as exc:  # pragma: no cover - local dev without torch
+    if exc.name != "torch":
+        raise
+    _DECOUPLED_RING_EXPORTS = []
+
+__all__ = (
+    _HYBRID_POOL_EXPORTS
+    + _GRADIENT_IPC_EXPORTS
+    + [
+        "ManagedRolloutProcess",
+        "RuntimeElasticExecutor",
+        "RuntimeReconfigurationResult",
+    ]
+    + _NATIVE_RDMA_EXPORTS
+    + _DECOUPLED_RING_EXPORTS
+)

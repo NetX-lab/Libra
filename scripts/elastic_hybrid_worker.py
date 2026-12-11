@@ -28,8 +28,8 @@ def parse_args(argv=None):
     parser.add_argument("--gradient-host", required=True)
     parser.add_argument("--gradient-port", type=int, required=True)
     parser.add_argument("--authkey", default="")
-    parser.add_argument("--gradient-transport", choices=["tcp", "native_rdma", "nccl"], default="tcp")
-    parser.add_argument("--native-rdma-device", default="mlx5_0")
+    parser.add_argument("--gradient-transport", choices=["decoupled_ring", "tcp", "native_rdma", "nccl"], default="decoupled_ring")
+    parser.add_argument("--native-rdma-device", default="auto")
     parser.add_argument("--native-rdma-gid-index", type=int, default=0)
     parser.add_argument("--native-rdma-ib-port", type=int, default=1)
     parser.add_argument("--native-rdma-max-bytes", type=int, default=64 * 1024 * 1024)
@@ -179,7 +179,7 @@ def _endpoint_for_lane(args, engine):
 
 def _gradient_client(args, endpoint_data):
     endpoint = GradientEndpoint(str(endpoint_data["host"]), int(endpoint_data["port"]), str(endpoint_data.get("authkey", "")))
-    if str(endpoint_data.get("backend", args.gradient_transport)) == "native_rdma":
+    if str(endpoint_data.get("backend", args.gradient_transport)) in {"native_rdma", "decoupled_ring"}:
         from RL_Framework.infra.elastic.native_rdma import NativeRDMAConfig, NativeRDMAGradientClient
         return NativeRDMAGradientClient(endpoint, rdma_config=NativeRDMAConfig(device=args.native_rdma_device, gid_index=args.native_rdma_gid_index, ib_port=args.native_rdma_ib_port, max_bytes=args.native_rdma_max_bytes))
     return ElasticGradientClient(endpoint)
@@ -281,7 +281,7 @@ def _serve_tasks(args, engine, residency=None):
     endpoint = GradientEndpoint(args.gradient_host, args.gradient_port, args.authkey)
     if engine is not None:
         client = _gradient_client(args, _endpoint_for_lane(args, engine))
-    elif args.gradient_transport == "native_rdma":
+    elif args.gradient_transport in {"native_rdma", "decoupled_ring"}:
         from RL_Framework.infra.elastic.native_rdma import (
             NativeRDMAConfig,
             NativeRDMAGradientClient,
@@ -298,9 +298,6 @@ def _serve_tasks(args, engine, residency=None):
         )
     else:
         client = ElasticGradientClient(endpoint)
-    if engine is not None and args.gradient_transport == "native_rdma" and (
-            getattr(engine, "gradient_only", False) or getattr(engine, "hybrid_lockstep_gradient_sync", True)):
-        raise RuntimeError("lockstep EHP requires TCP GradientUpdate ACK; native_rdma transport is one-way")
     if args.payload_file:
         payload = _load_payload_file(Path(args.payload_file), worker_id=args.worker_id, target_core_id=args.target_core_id, args=args)
         if payload is not None:

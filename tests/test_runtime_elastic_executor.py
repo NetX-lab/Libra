@@ -1619,12 +1619,13 @@ def test_hybrid_worker_command_launches_mcore_in_own_process_group(mode, replica
 
 
 
+@pytest.mark.parametrize("transport_backend", [None, "tcp"])
 @pytest.mark.parametrize("public_host, local_ranks, expected_host", [
     ("", "1", "train-b"),
     ("train-a", "1", "train-b"),
     ("train-alias", "2", "train-alias"),
 ])
-def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypatch, public_host, local_ranks, expected_host):
+def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypatch, public_host, local_ranks, expected_host, transport_backend):
     from RL_Framework.infra.elastic.gradient_ipc import GradientEndpoint
     from RL_Framework.scripts import elastic_hybrid_worker as worker
     from RL_Framework.trainer import async_rl_trainer as trainer_module
@@ -1637,6 +1638,8 @@ def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypat
     cfg.global_resource_planner.elastic_hybrid_planning_enabled = True
     cfg.global_resource_planner.hybrid_worker_task_dir = str(task_root)
     cfg.global_resource_planner.gradient_server_public_host = public_host
+    if transport_backend is not None:
+        cfg.global_resource_planner.gradient_transport_backend = transport_backend
     lane = dict(data_parallel_rank=1, tensor_parallel_rank=0,
         pipeline_parallel_rank=0, context_parallel_rank=0)
     engine = SimpleNamespace(
@@ -1648,6 +1651,8 @@ def test_hybrid_worker_command_reads_published_lane_endpoint(tmp_path, monkeypat
     )
     endpoint = GradientEndpoint('core-host', 12345, 'lane-auth')
     monkeypatch.setattr(trainer_module, 'ElasticGradientServer',
+        lambda **kwargs: SimpleNamespace(endpoint=endpoint, start=lambda: endpoint, close=lambda: None))
+    monkeypatch.setattr(trainer_module, 'NativeRDMAGradientServer',
         lambda **kwargs: SimpleNamespace(endpoint=endpoint, start=lambda: endpoint, close=lambda: None))
     executor = RuntimeElasticExecutor(config=cfg, planner=GlobalResourcePlanner.from_config(cfg))
     producer = object.__new__(trainer_module.AsyncRLTrainer)
