@@ -248,6 +248,9 @@ class ProfilingConfig:
     # Offline backend calibration, shared by GRP, CMLFQ and EHP.
     calibration: dict = field(default_factory=dict)
 
+    # Optional per-TP Vidur-style operator polynomial profiles (§4.5).
+    rollout_polynomials: dict = field(default_factory=dict)
+
     @classmethod
     def from_dict(cls, d: dict) -> "ProfilingConfig":
         """Build an instance from a dictionary."""
@@ -658,6 +661,9 @@ class GlobalResourcePlannerConfig:
     native_rdma_device: str = "auto"
     native_rdma_gid_index: int = 0
     native_rdma_ib_port: int = 1
+    per_step_async_snapshot_enabled: bool = True
+    per_step_snapshot_max_retained: int = 2
+    state_transfer_backend: str = "auto"  # auto (ibverbs RDMA if available else tcp) | rdma | tcp
     native_rdma_max_bytes: int = 67108864
     hybrid_worker_mode: str = "megatron_core"
     hybrid_worker_config_path: str = ""

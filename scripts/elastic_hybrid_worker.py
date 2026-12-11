@@ -152,6 +152,16 @@ def _initialize_megatron_worker(args):
             raise RuntimeError(f"Hybrid factory changed the requested {key} model parallelism")
     from RL_Framework.engine.logprob_compat import install as install_bounded_logprob
     install_bounded_logprob(engine)
+    configure_state_xfer = getattr(engine, "configure_elastic_state_transfer", None)
+    if callable(configure_state_xfer):
+        planner_cfg = config.global_resource_planner
+        configure_state_xfer(
+            transport=str(getattr(planner_cfg, "state_transfer_backend", "auto") or "auto"),
+            rdma_device=str(args.native_rdma_device or getattr(planner_cfg, "native_rdma_device", "auto")),
+            rdma_ib_port=int(args.native_rdma_ib_port),
+            rdma_gid_index=int(args.native_rdma_gid_index),
+            per_step_async_snapshot=False,
+        )
     if args.initialize_only:
         engine.prepare_elastic_gradient_communication()
     else:

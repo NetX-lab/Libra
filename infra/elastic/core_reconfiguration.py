@@ -17,11 +17,15 @@ def _run_operation(engine, command, trainer=None):
     weight_args = {"weights_only": True} if command.get("target", {}).get("state_kind") == "weights" else {}
     if operation == "capture":
         revision = int(engine.capture_elastic_state_snapshot("boundary", "all", **weight_args))
-        return {
+        result = {
             "optimizer_revision": revision,
             "snapshot_uri": engine.get_elastic_state_snapshot_path(revision, **weight_args),
             "lane": engine.get_elastic_lane_state(),
         }
+        if not weight_args:
+            complete_fn = getattr(engine, "has_complete_elastic_state_snapshot", None)
+            result["has_complete_state"] = bool(complete_fn(revision)) if callable(complete_fn) else True
+        return result
     if operation == "send_native_weights":
         from .native_nccl import send_lane
         return send_lane(engine, command["target"])

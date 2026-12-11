@@ -454,46 +454,107 @@ def _fit_calibration(
     rollout_files: dict[int, dict[str, Any]],
     train_dp1: dict[str, Any],
     hybrid_gradient_s: float,
+    *,
+    fit_polynomials: bool = True,
 ) -> dict[str, Any]:
-    from RL_Framework.config import ProfilingConfig
     from RL_Framework.infra.cost_model.model import CostModel, RequestInfo, TrainParallelConfig
+    from RL_Framework.infra.cost_model.polynomial_fitter import (
+        fit_rollout_polynomial_from_e2e_measurements,
+        fit_rollout_polynomial_from_operator_traces,
+        fit_training_polynomial_from_records,
+    )
 
-    raw_prof = replace(prof_base, calibration={})
+    raw_prof = replace(prof_base, calibration={}, rollout_polynomials={})
     raw_cm = CostModel(hardware=hw, model_arch=ma, profiling=raw_prof, max_seq_length=8192, recompute_logprobs=True)
 
-    rollout_cal = {}
+    rollout_cal: dict[str, Any] = {}
     for tp, data in sorted(rollout_files.items()):
+        entry: dict[str, Any] = {}
+        poly_profile = None
+        if fit_polynomials:
+            if data.get("operator_traces"):
+                poly_profile = fit_rollout_polynomial_from_operator_traces(
+                    data["operator_traces"],
+                    n_layers=ma.n_layers,
+                    tp=tp,
+                    prior=raw_cm.rollout_model.hardware_prior_polynomial(tp),
+                    traces_are_per_layer=bool(data.get("traces_are_per_layer", True)),
+                )
+            elif data.get("prefill") or data.get("decode"):
+                poly_profile = fit_rollout_polynomial_from_e2e_measurements(
+                    data.get("prefill", ()),
+                    data.get("decode", ()),
+                    rollout_model=raw_cm.rollout_model,
+                    tp=tp,
+                )
+
+        if poly_profile is not None:
+            entry["polynomial"] = {
+                k: round(float(v), 15) for k, v in poly_profile.to_dict().items()
+            }
+            # Evaluate residual scalar calibration on top of fitted O(L)/O(L^2) polynomials (near 1.0).
+            poly_cm = CostModel(
+                hardware=hw,
+                model_arch=ma,
+                profiling=replace(raw_prof, calibration={"rollout": {str(tp): {"polynomial": entry["polynomial"]}}}),
+                max_seq_length=8192,
+                recompute_logprobs=True,
+            )
+            eval_ro = poly_cm.rollout_model
+        else:
+            eval_ro = raw_cm.rollout_model
+
         pre_preds, pre_acts = [], []
-        for item in data["prefill"]:
+        for item in data.get("prefill", ()):
             reqs = [RequestInfo(p, 0) for p, _ in item["requests"]]
-            pre_preds.append(raw_cm.rollout_model.compute_instance_makespan(reqs, tp))
+            pre_preds.append(eval_ro.compute_instance_makespan(reqs, tp))
             pre_acts.append(item["median_s"])
-        pre_scale = _ratio_ols(pre_preds, pre_acts)
+        pre_scale = _ratio_ols(pre_preds, pre_acts) if pre_preds else 1.0
 
         dec_preds, dec_acts = [], []
-        for item in data["decode"]:
+        for item in data.get("decode", ()):
             reqs = [RequestInfo(p, g) for p, g in item["requests"]]
-            # Isolate pure decode time from raw model (prefill prompt_only subtracted)
-            full_raw = raw_cm.rollout_model.compute_instance_makespan(reqs, tp)
-            pre_only = raw_cm.rollout_model.compute_instance_makespan(
+            full_raw = eval_ro.compute_instance_makespan(reqs, tp)
+            pre_only = eval_ro.compute_instance_makespan(
                 [RequestInfo(p, 0) for p, _ in item["requests"]], tp
             )
             dec_preds.append(max(1e-9, full_raw - pre_only))
             dec_acts.append(item["pure_decode_s"])
-        dec_scale = _ratio_ols(dec_preds, dec_acts)
-        rollout_cal[str(tp)] = {
-            "prefill_scale": round(pre_scale, 6),
-            "decode_scale": round(dec_scale, 6),
-        }
+        dec_scale = _ratio_ols(dec_preds, dec_acts) if dec_preds else 1.0
+
+        entry["prefill_scale"] = round(pre_scale, 6)
+        entry["decode_scale"] = round(dec_scale, 6)
+        rollout_cal[str(tp)] = entry
 
     cal_records = [r for r in train_dp1["records"] if r["role"] == "calibration"]
     opt_s = statistics.median(r["optimizer_s"] for r in cal_records)
+
+    train_poly_dict: dict[str, float] | None = None
+    if fit_polynomials and cal_records:
+        fitted_tr = fit_training_polynomial_from_records(
+            cal_records,
+            training_model=raw_cm.training_model,
+            tp=int(train_dp1["tp"]),
+            dp=int(train_dp1.get("dp", 1)),
+            b_micro=1,
+            recompute_micro_batch_size=1,
+        )
+        train_poly_dict = {k: round(float(v), 15) for k, v in fitted_tr.items()}
+        eval_tr_cm = CostModel(
+            hardware=hw,
+            model_arch=ma,
+            profiling=replace(raw_prof, calibration={"training": {"polynomial": train_poly_dict}}),
+            max_seq_length=8192,
+            recompute_logprobs=True,
+        )
+    else:
+        eval_tr_cm = raw_cm
 
     cfg_dp1 = TrainParallelConfig(tp=train_dp1["tp"], dp=1, b_micro=1)
     anc_preds, anc_acts = [], []
     comp_preds, comp_acts = [], []
     for r in cal_records:
-        _, det = raw_cm.evaluate_training(cfg_dp1, r["B_global"], r["lengths"])
+        _, det = eval_tr_cm.evaluate_training(cfg_dp1, r["B_global"], r["lengths"])
         anc_preds.append(det["anchor_s"])
         anc_acts.append(r["recompute_logprobs_s"])
         comp_preds.append(det["compute_s"])
@@ -501,14 +562,17 @@ def _fit_calibration(
 
     anchor_scale = _ratio_ols(anc_preds, anc_acts)
     compute_scale = _ratio_ols(comp_preds, comp_acts)
+    training_entry: dict[str, Any] = {
+        "compute_scale": round(compute_scale, 6),
+        "anchor_scale": round(anchor_scale, 6),
+        "optimizer_s": round(opt_s, 6),
+        "hybrid_gradient_s": round(hybrid_gradient_s, 6),
+    }
+    if train_poly_dict is not None:
+        training_entry["polynomial"] = train_poly_dict
     return {
         "rollout": rollout_cal,
-        "training": {
-            "compute_scale": round(compute_scale, 6),
-            "anchor_scale": round(anchor_scale, 6),
-            "optimizer_s": round(opt_s, 6),
-            "hybrid_gradient_s": round(hybrid_gradient_s, 6),
-        },
+        "training": training_entry,
     }
 
 
@@ -744,6 +808,147 @@ def cmd_fit_and_validate(args: argparse.Namespace) -> None:
     print(json.dumps(report["e2e_summary"], indent=2))
 
 
+def cmd_measure_operators(args: argparse.Namespace) -> None:
+    """Profile per-layer Vidur-triaged O(L) Linear & O(L^2) Attention operators and fit polynomials."""
+    import torch
+    import torch.nn.functional as F
+    from RL_Framework.config import HardwareConfig, ModelArchConfig
+    from RL_Framework.infra.cost_model.model import CostModel
+    from RL_Framework.infra.cost_model.polynomial_fitter import fit_rollout_polynomial_from_operator_traces
+
+    ma = ModelArchConfig.from_file(args.model_arch)
+    hw = HardwareConfig.from_file(args.hardware) if args.hardware else HardwareConfig()
+    tp = max(1, int(args.tp))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+
+    d = int(ma.d_model)
+    inter = int(ma.intermediate_size)
+    n_heads_local = max(1, int(ma.n_heads) // tp)
+    n_kv_local = max(1, (int(ma.n_kv_heads) + tp - 1) // tp)
+    head_dim = int(ma.head_dim)
+
+    w_qkv = torch.randn(((n_heads_local + 2 * n_kv_local) * head_dim, d), device=device, dtype=dtype)
+    w_o = torch.randn((d // tp, n_heads_local * head_dim), device=device, dtype=dtype).t().contiguous()
+    w_gate_up = torch.randn((2 * max(1, inter // tp), d), device=device, dtype=dtype)
+    w_down = torch.randn((d, max(1, inter // tp)), device=device, dtype=dtype)
+    norm_w = torch.ones((d,), device=device, dtype=dtype)
+
+    def _bench(fn, repeats: int = 5) -> float:
+        fn()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        times = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            fn()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append(time.perf_counter() - t0)
+        return float(statistics.median(times))
+
+    traces: list[dict[str, Any]] = []
+    seq_lengths = [int(x) for x in args.seq_lengths.split(",") if x.strip()]
+    batch_sizes = [int(x) for x in args.decode_batches.split(",") if x.strip()]
+
+    for seq_len in seq_lengths:
+        x = torch.randn((1, seq_len, d), device=device, dtype=dtype)
+        q = torch.randn((1, n_heads_local, seq_len, head_dim), device=device, dtype=dtype)
+        k = torch.randn((1, n_kv_local, seq_len, head_dim), device=device, dtype=dtype)
+        v = torch.randn((1, n_kv_local, seq_len, head_dim), device=device, dtype=dtype)
+        if n_kv_local != n_heads_local:
+            rep = max(1, n_heads_local // n_kv_local)
+            k_exp = k.repeat_interleave(rep, dim=1)[:, :n_heads_local]
+            v_exp = v.repeat_interleave(rep, dim=1)[:, :n_heads_local]
+        else:
+            k_exp, v_exp = k, v
+
+        def _pre_lin():
+            qkv = F.linear(x, w_qkv)
+            _ = F.linear(qkv[..., : n_heads_local * head_dim], w_o.t())
+            gu = F.linear(x, w_gate_up)
+            g, u = gu.chunk(2, dim=-1)
+            _ = F.linear(F.silu(g) * u, w_down)
+
+        def _pre_attn():
+            _ = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True)
+
+        def _pre_norm():
+            _ = F.rms_norm(x, (d,), norm_w, eps=1e-6) * 2.0
+
+        t_lin = _bench(_pre_lin)
+        t_attn = _bench(_pre_attn)
+        t_norm = _bench(_pre_norm)
+        traces.extend([
+            {"phase": "prefill", "operator": "linear", "seq_len": seq_len, "kv_len": seq_len, "batch_size": 1, "latency_s": t_lin},
+            {"phase": "prefill", "operator": "attention", "seq_len": seq_len, "kv_len": seq_len, "batch_size": 1, "latency_s": t_attn},
+            {"phase": "prefill", "operator": "norm", "seq_len": seq_len, "kv_len": seq_len, "batch_size": 1, "latency_s": t_norm},
+        ])
+        del x, q, k, v, k_exp, v_exp
+
+    for b_dec in batch_sizes:
+        x_b = torch.randn((b_dec, 1, d), device=device, dtype=dtype)
+
+        def _dec_lin():
+            qkv = F.linear(x_b, w_qkv)
+            _ = F.linear(qkv[..., : n_heads_local * head_dim], w_o.t())
+            gu = F.linear(x_b, w_gate_up)
+            g, u = gu.chunk(2, dim=-1)
+            _ = F.linear(F.silu(g) * u, w_down)
+
+        def _dec_norm():
+            _ = F.rms_norm(x_b, (d,), norm_w, eps=1e-6) * 2.0
+
+        traces.append({"phase": "decode", "operator": "linear", "seq_len": 1, "batch_size": b_dec, "latency_s": _bench(_dec_lin)})
+        traces.append({"phase": "decode", "operator": "norm", "seq_len": 1, "batch_size": b_dec, "latency_s": _bench(_dec_norm)})
+
+        for ctx_len in seq_lengths:
+            q_d = torch.randn((b_dec, n_heads_local, 1, head_dim), device=device, dtype=dtype)
+            k_d = torch.randn((b_dec, n_kv_local, ctx_len, head_dim), device=device, dtype=dtype)
+            v_d = torch.randn((b_dec, n_kv_local, ctx_len, head_dim), device=device, dtype=dtype)
+            if n_kv_local != n_heads_local:
+                rep = max(1, n_heads_local // n_kv_local)
+                k_de = k_d.repeat_interleave(rep, dim=1)[:, :n_heads_local]
+                v_de = v_d.repeat_interleave(rep, dim=1)[:, :n_heads_local]
+            else:
+                k_de, v_de = k_d, v_d
+
+            def _dec_attn():
+                _ = F.scaled_dot_product_attention(q_d, k_de, v_de, is_causal=False)
+
+            traces.append({
+                "phase": "decode",
+                "operator": "attention",
+                "seq_len": ctx_len,
+                "active_tokens": b_dec * ctx_len,
+                "batch_size": b_dec,
+                "latency_s": _bench(_dec_attn),
+            })
+            del q_d, k_d, v_d, k_de, v_de
+        del x_b
+
+    cm = CostModel(hardware=hw, model_arch=ma)
+    poly = fit_rollout_polynomial_from_operator_traces(
+        traces,
+        n_layers=ma.n_layers,
+        tp=tp,
+        prior=cm.rollout_model.hardware_prior_polynomial(tp),
+        traces_are_per_layer=True,
+    )
+    payload = {
+        "tp": tp,
+        "device": str(device),
+        "dtype": str(dtype),
+        "traces_are_per_layer": True,
+        "fitted_polynomial": poly.to_dict(),
+        "operator_traces": traces,
+    }
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"[Operators TP={tp}] wrote {out}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -767,6 +972,14 @@ def main() -> None:
     p_tr.add_argument("--micro-batch-size", type=int, default=1)
     p_tr.add_argument("--recompute-micro-batch-size", type=int, default=1)
 
+    p_op = sub.add_parser("measure-operators")
+    p_op.add_argument("--model-arch", required=True)
+    p_op.add_argument("--hardware", default="")
+    p_op.add_argument("--tp", type=int, default=1)
+    p_op.add_argument("--seq-lengths", default="256,512,1024,2048,4096")
+    p_op.add_argument("--decode-batches", default="1,4,16")
+    p_op.add_argument("--output", required=True)
+
     p_fit = sub.add_parser("fit-and-validate")
     p_fit.add_argument("--h20-hw", required=True)
     p_fit.add_argument("--a100-hw", required=True)
@@ -783,6 +996,8 @@ def main() -> None:
         cmd_measure_rollout(args)
     elif args.cmd == "measure-training":
         cmd_measure_training(args)
+    elif args.cmd == "measure-operators":
+        cmd_measure_operators(args)
     else:
         cmd_fit_and_validate(args)
 
