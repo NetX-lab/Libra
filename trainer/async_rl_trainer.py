@@ -40,6 +40,7 @@ from RL_Framework.infra.elastic.batch_partition import (
 )
 from RL_Framework.infra.elastic.runtime_boundary import RuntimeBoundaryProtocol, read_record
 from RL_Framework.infra.elastic.gradient_ipc import ElasticGradientServer, GradientUpdate
+from RL_Framework.infra.elastic.native_rdma import NativeRDMAConfig, NativeRDMAGradientServer
 from RL_Framework.infra.execution.async_runner import AsyncTaskRunner
 from RL_Framework.infra.execution.batch_dispatcher import BatchTaskDispatcher, TaskInput
 from RL_Framework.infra.observability.history_collector import HistoryDataCollector, ResourceConfig
@@ -140,7 +141,9 @@ class AsyncRLTrainer:
             if trace_enabled
             else None
         )
-        self._elastic_gradient_server: ElasticGradientServer | None = None
+        self._elastic_gradient_server: Any | None = None
+        self._ring_consensus_services: list[Any] = []
+        self._ring_transport: Any | None = None
         self._elastic_membership_epochs: dict[str, int] = {}
         self._elastic_membership_run_id = ""
         self._pending_hybrid_training_batches: dict[str, list[dict[str, Any]]] = {}
@@ -2117,6 +2120,20 @@ class AsyncRLTrainer:
                 self._elastic_gradient_server.close()
             self._elastic_gradient_server = None
 
+        if getattr(self, "_ring_transport", None) is not None:
+            try:
+                self._ring_transport.close()
+            except Exception:
+                pass
+            self._ring_transport = None
+        for svc in getattr(self, "_ring_consensus_services", ()):
+            try:
+                svc.close()
+            except Exception:
+                pass
+        if hasattr(self, "_ring_consensus_services"):
+            self._ring_consensus_services.clear()
+
         close_elastic = getattr(
             self.train_engine,
             "close_elastic_communication_domain",
@@ -2330,19 +2347,11 @@ class AsyncRLTrainer:
             from RL_Framework.infra.elastic.native_nccl import receive_gradients
 
             native_receive["receive_nccl"] = lambda session: receive_gradients(self.train_engine, session)
-        server = ElasticGradientServer(
-            host=str(planner_cfg.gradient_server_host),
-            port=0,
-            authkey=str(planner_cfg.gradient_server_authkey),
-            on_payload=self.train_engine.enqueue_hybrid_gradient_payload,
-            update_timeout=float(planner_cfg.hybrid_update_timeout_s),
-            **native_receive,
-        )
-        endpoint = server.start()
-        self._elastic_gradient_server = server
-        if self.is_main_process and self.runtime_elastic_executor is not None:
-            self.runtime_elastic_executor.gradient_server = server
-        lane = getattr(self.train_engine, "get_elastic_lane_state", lambda: {})()
+        if not hasattr(self, "_ring_consensus_services"):
+            self._ring_consensus_services = []
+        if not hasattr(self, "_ring_transport"):
+            self._ring_transport = None
+
         node_host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
         local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
         core_world = int(getattr(self.train_engine, "world_size", os.environ.get("WORLD_SIZE", "1")))
@@ -2350,17 +2359,112 @@ class AsyncRLTrainer:
         multi_node = (core_world > local_world if local_world > 0
                       else int(getattr(self.config, "num_nodes", 1) or 1) > 1)
         public_host = node_host if multi_node else str(planner_cfg.gradient_server_public_host or node_host)
+        bind_host = str(planner_cfg.gradient_server_host or "127.0.0.1")
+        if bind_host == "127.0.0.1" and public_host not in {"", "127.0.0.1", "localhost"}:
+            bind_host = "0.0.0.0"
+
+        transport_backend = str(planner_cfg.gradient_transport_backend or "decoupled_ring")
+        if native_receive:
+            server = ElasticGradientServer(
+                host=bind_host,
+                port=0,
+                authkey=str(planner_cfg.gradient_server_authkey),
+                on_payload=self.train_engine.enqueue_hybrid_gradient_payload,
+                update_timeout=float(planner_cfg.hybrid_update_timeout_s),
+                **native_receive,
+            )
+            advertised_backend = "nccl"
+        elif transport_backend in {"native_rdma", "decoupled_ring"}:
+            server = NativeRDMAGradientServer(
+                host=bind_host,
+                port=0,
+                authkey=str(planner_cfg.gradient_server_authkey),
+                on_payload=self.train_engine.enqueue_hybrid_gradient_payload,
+                rdma_config=NativeRDMAConfig(
+                    device=str(planner_cfg.native_rdma_device),
+                    gid_index=int(planner_cfg.native_rdma_gid_index),
+                    ib_port=int(planner_cfg.native_rdma_ib_port),
+                    max_bytes=int(planner_cfg.native_rdma_max_bytes),
+                    chunk_bytes=int(planner_cfg.decoupled_ring_chunk_bytes),
+                ),
+                update_timeout=float(planner_cfg.hybrid_update_timeout_s),
+            )
+            advertised_backend = "native_rdma"
+        else:
+            server = ElasticGradientServer(
+                host=bind_host,
+                port=0,
+                authkey=str(planner_cfg.gradient_server_authkey),
+                on_payload=self.train_engine.enqueue_hybrid_gradient_payload,
+                update_timeout=float(planner_cfg.hybrid_update_timeout_s),
+            )
+            advertised_backend = "tcp"
+        endpoint = server.start()
+        self._elastic_gradient_server = server
+        if self.is_main_process and self.runtime_elastic_executor is not None:
+            self.runtime_elastic_executor.gradient_server = server
+        lane = getattr(self.train_engine, "get_elastic_lane_state", lambda: {})()
         self._write_json_atomic(
             endpoint_dir / f"rank_{self.rank}.json",
-            {**endpoint.to_dict(), **lane, "host": public_host, "backend": "nccl" if native_receive else "tcp"},
+            {**endpoint.to_dict(), **lane, "host": public_host, "backend": advertised_backend},
         )
         session_path = task_dir / "membership_session.json"
+        ring_consensus_dir = task_dir / "ring_consensus"
         if self.is_main_process:
             self._write_json_atomic(session_path, {"run_id": uuid.uuid4().hex})
+            if transport_backend == "decoupled_ring" and not native_receive and domain is not None:
+                from RL_Framework.infra.elastic.consensus_control_plane import RingConsensusService
+
+                ring_consensus_dir.mkdir(parents=True, exist_ok=True)
+                for lane_idx in range(max(1, int(replica_width))):
+                    svc = RingConsensusService(
+                        host=bind_host,
+                        port=0,
+                        authkey=str(planner_cfg.gradient_server_authkey),
+                        heartbeat_timeout_s=float(planner_cfg.decoupled_ring_heartbeat_timeout_s),
+                    )
+                    _, c_port = svc.start()
+                    self._ring_consensus_services.append(svc)
+                    self._write_json_atomic(
+                        ring_consensus_dir / f"lane_{lane_idx}.json",
+                        {"host": public_host, "port": int(c_port)},
+                    )
         # Reuse the existing endpoint setup barrier: the fresh leader record
         # must be visible before any rank accepts membership from this run.
         if dist.is_initialized():
             dist.barrier()
+        if transport_backend == "decoupled_ring" and not native_receive and domain is not None:
+            from RL_Framework.infra.elastic.decoupled_ring_transport import DecoupledRingAllReduceTransport
+
+            local_lane = int(getattr(domain, "local_replica_rank", 0))
+            c_info = json.loads((ring_consensus_dir / f"lane_{local_lane}.json").read_text(encoding="utf-8"))
+            dp_rank = int(lane.get("data_parallel_rank", 0))
+            ring_tx = DecoupledRingAllReduceTransport(
+                member_id=f"dp{dp_rank}",
+                consensus_host=str(c_info["host"]),
+                consensus_port=int(c_info["port"]),
+                data_bind_host=bind_host,
+                data_public_host=public_host,
+                role="core",
+                authkey=str(planner_cfg.gradient_server_authkey),
+                chunk_bytes=int(planner_cfg.decoupled_ring_chunk_bytes),
+                max_inflight_chunks=int(planner_cfg.decoupled_ring_max_inflight_chunks),
+                heartbeat_interval_s=float(planner_cfg.decoupled_ring_heartbeat_interval_s),
+                step_timeout_s=float(planner_cfg.decoupled_ring_step_timeout_s),
+                use_ibverbs=planner_cfg.decoupled_ring_use_ibverbs,
+                ib_device=str(planner_cfg.native_rdma_device),
+                ib_port=int(planner_cfg.native_rdma_ib_port),
+                gid_index=int(planner_cfg.native_rdma_gid_index),
+            )
+            ring_tx.start()
+            domain.transport = ring_tx
+            self._ring_transport = ring_tx
+            if (
+                self.is_main_process
+                and self.runtime_elastic_executor is not None
+                and self.runtime_elastic_executor.elastic_pool is not None
+            ):
+                self.runtime_elastic_executor.elastic_pool.gradient_domain.transport = ring_tx
         session = json.loads(session_path.read_text(encoding="utf-8"))
         run_id = session.get("run_id")
         if not isinstance(run_id, str) or not run_id:
@@ -2934,6 +3038,8 @@ class AsyncRLTrainer:
             setter = getattr(self.train_engine, "set_elastic_gradient_domain", None)
             if callable(setter):
                 setter(domain)
+        if getattr(self, "_ring_transport", None) is not None and domain is not None:
+            domain.transport = self._ring_transport
 
         hybrid_targets = {
             str(worker_id): str(target_core)

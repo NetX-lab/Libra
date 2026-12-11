@@ -643,13 +643,19 @@ class GlobalResourcePlannerConfig:
     tp4_retain_threshold: int = 80
     waterlevel_max_replicas: int = 1
     trajectory_capacity_by_routes: dict[str, int] = field(default_factory=dict)
-    gradient_transport_backend: str = "tcp"  # tcp | native_rdma | nccl
+    gradient_transport_backend: str = "decoupled_ring"  # decoupled_ring (default) | tcp (compat fallback) | native_rdma | nccl
     decouple_communication_domains: bool = True
+    decoupled_ring_chunk_bytes: int = 16 * 1024 * 1024
+    decoupled_ring_max_inflight_chunks: int = 2
+    decoupled_ring_heartbeat_interval_s: float = 0.2
+    decoupled_ring_heartbeat_timeout_s: float = 2.0
+    decoupled_ring_step_timeout_s: float = 10.0
+    decoupled_ring_use_ibverbs: bool | str = "auto"
     gradient_server_host: str = "127.0.0.1"
     gradient_server_public_host: str = ""
     gradient_server_port: int = 0
     gradient_server_authkey: str = "rl-framework-elastic"
-    native_rdma_device: str = "mlx5_0"
+    native_rdma_device: str = "auto"
     native_rdma_gid_index: int = 0
     native_rdma_ib_port: int = 1
     native_rdma_max_bytes: int = 67108864

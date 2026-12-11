@@ -92,11 +92,11 @@ global_resource_planner:
   hybrid_worker_launch_enabled: false
   hybrid_worker_python: "python"
   hybrid_worker_task_dir: "./logs/elastic_training_tasks"
-  gradient_transport_backend: "tcp"  # tcp | native_rdma
+  gradient_transport_backend: "decoupled_ring"  # decoupled_ring (default) | tcp (compat fallback) | native_rdma
   gradient_server_host: "127.0.0.1"
   gradient_server_port: 0
   gradient_server_authkey: "rl-framework-elastic"
-  native_rdma_device: "mlx5_0"
+  native_rdma_device: "auto"
   native_rdma_gid_index: 0
   native_rdma_ib_port: 1
   native_rdma_max_bytes: 67108864
