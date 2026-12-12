@@ -90,9 +90,12 @@ def generate_training_configs(
     allowed_tp: list[int] | None = None,
     allowed_pp: list[int] | None = None,
     allowed_ep: list[int] | None = None,
+    allowed_cp: list[int] | None = None,
     is_moe: bool = False,
     num_experts: int = 1,
     micro_batch_sizes: list[int] | None = None,
+    moe_ep_shares_tp_cp: bool = False,
+    expert_tensor_parallel_size: int = 1,
 ) -> list[TrainParallelConfig]:
     """Generate training configs."""
     if allowed_tp is None:
@@ -101,6 +104,7 @@ def generate_training_configs(
     if allowed_pp is None:
         allowed_pp = [2 ** i for i in range(int(np.log2(max_pp)) + 1)]
         allowed_pp = [p for p in allowed_pp if p <= n_total_gpus]
+    cp_values = sorted(set(int(c) for c in (allowed_cp or [1]) if int(c) >= 1))
     if micro_batch_sizes is None:
         micro_batch_sizes = [1, 2, 4, 8]
     if allowed_ep is None:
@@ -112,28 +116,38 @@ def generate_training_configs(
                 if value <= n_total_gpus and num_experts % value == 0
             ]
 
+    etp = max(1, int(expert_tensor_parallel_size))
     configs = []
     for tp in allowed_tp:
-        for ep in allowed_ep:
-            if not is_moe and ep != 1:
-                continue
-            if num_experts % ep:
-                continue
-            for pp in allowed_pp:
-                if tp * ep * pp > n_total_gpus:
+        for pp in allowed_pp:
+            for cp in cp_values:
+                denom = tp * pp * cp
+                if denom > n_total_gpus:
                     continue
-
-                remaining = n_total_gpus // (tp * ep * pp)
-                if remaining < 1:
-                    continue
-
-                for dp in range(1, remaining + 1):
-                    if tp * ep * pp * dp > n_total_gpus:
-                        break
-                    for b_micro in micro_batch_sizes:
-                        configs.append(TrainParallelConfig(
-                            tp=tp, ep=ep, pp=pp, dp=dp, b_micro=b_micro,
-                        ))
+                if moe_ep_shares_tp_cp:
+                    max_dp = n_total_gpus // denom
+                    for dp in range(1, max_dp + 1):
+                        stage_ranks = tp * cp * dp
+                        for ep in allowed_ep:
+                            if (not is_moe and ep != 1) or num_experts % ep:
+                                continue
+                            if stage_ranks % (etp * ep):
+                                continue
+                            for b_micro in micro_batch_sizes:
+                                configs.append(TrainParallelConfig(
+                                    tp=tp, ep=ep, pp=pp, dp=dp, cp=cp, b_micro=b_micro,
+                                    etp=etp, ep_shares_tp_cp=True,
+                                ))
+                else:
+                    for ep in allowed_ep:
+                        if (not is_moe and ep != 1) or num_experts % ep or tp * ep * pp * cp > n_total_gpus:
+                            continue
+                        remaining = n_total_gpus // (tp * ep * pp * cp)
+                        for dp in range(1, remaining + 1):
+                            for b_micro in micro_batch_sizes:
+                                configs.append(TrainParallelConfig(
+                                    tp=tp, ep=ep, pp=pp, dp=dp, cp=cp, b_micro=b_micro,
+                                ))
     return configs
 
 
@@ -248,7 +262,7 @@ class TwoLevelNestedOptimizer:
         model = self._training_model()
         n_micro = max(
             1,
-            B_global // max(1, config.ep * config.dp * config.b_micro),
+            B_global // max(1, config.data_parallel_degree * config.b_micro),
         )
         bubble_ratio = (config.pp - 1) / max(config.pp + n_micro - 1, 1)
         if model is None:
@@ -258,10 +272,11 @@ class TwoLevelNestedOptimizer:
                 "pipeline_bubble_ratio": bubble_ratio,
             }
         compute = (
-            model.compute_pure_attn_time(sequence_length, config.b_micro, config.tp)
-            + model.compute_pure_mlp_time(sequence_length, config.b_micro, config.tp)
+            model.compute_pure_attn_time(sequence_length, config.b_micro, config.tp, cp=config.cp)
+            + model.compute_pure_mlp_time(sequence_length, config.b_micro, config.tp, cp=config.cp)
         )
-        tp_comm = model.compute_tp_comm(config.tp, config.b_micro, sequence_length)
+        L_cp = max(1, sequence_length // max(1, config.cp))
+        tp_comm = model.compute_tp_comm(config.tp, config.b_micro, L_cp)
         ep_comm = model.compute_ep_comm(config, sequence_length)
         return {
             "tp_comm_compute_ratio": tp_comm / max(compute, 1e-12),
@@ -278,16 +293,19 @@ class TwoLevelNestedOptimizer:
         allowed_train_tp: list[int] | None = None,
         allowed_train_ep: list[int] | None = None,
         allowed_train_pp: list[int] | None = None,
+        allowed_train_cp: list[int] | None = None,
         micro_batch_sizes: list[int] | None = None,
         train_cp_size: int = 1,
+        moe_ep_shares_tp_cp: bool = False,
+        expert_tensor_parallel_size: int = 1,
         dp_batch_group_size: int = 1,
         result: OptimizationResult | None = None,
     ) -> list[TrainParallelConfig]:
-        """Enumerate the TP->EP->PP->DP tree and prune invalid branches."""
+        """Enumerate the TP->EP->PP->CP->DP tree and prune invalid branches."""
         arch = self._model_arch()
         is_moe = bool(getattr(arch, "is_moe", False))
         num_experts = max(1, int(getattr(arch, "num_experts", 1)))
-        cp = max(1, int(train_cp_size))
+        cp_values = sorted(set(int(c) for c in (allowed_train_cp or [max(1, int(train_cp_size))]) if int(c) >= 1))
         max_tp = min(8, n_train_gpus)
         tp_values = sorted(set(allowed_train_tp or [1, 2, 4, 8]))
         tp_values = [tp for tp in tp_values if tp <= max_tp]
@@ -299,67 +317,71 @@ class TwoLevelNestedOptimizer:
             ]
         else:
             ep_values = [1]
+        etp = max(1, int(expert_tensor_parallel_size))
         batch_sizes = sorted(set(micro_batch_sizes or [1, 2, 4, 8]))
         max_length = max(sequence_lengths or [1024])
         configs: list[TrainParallelConfig] = []
 
         for tp in tp_values:
-            if n_train_gpus % (tp * cp):
-                continue
-            for ep in ep_values:
-                if (not is_moe and ep != 1) or num_experts % ep:
+            for cp in cp_values:
+                if n_train_gpus % (tp * cp):
                     continue
-                base = tp * ep * cp
-                if base > n_train_gpus or n_train_gpus % base:
-                    continue
+                pp_base = tp * cp
                 if allowed_train_pp:
                     pp_values = sorted(set(int(pp) for pp in allowed_train_pp))
                 else:
-                    pp_values = list(range(1, n_train_gpus // base + 1))
+                    pp_values = list(range(1, n_train_gpus // pp_base + 1))
                 for pp in pp_values:
-                    denominator = base * pp
-                    if denominator > n_train_gpus or n_train_gpus % denominator:
-                        continue
-                    dp = n_train_gpus // denominator
-                    for b_micro in batch_sizes:
-                        candidate = TrainParallelConfig(
-                            tp=tp,
-                            ep=ep,
-                            pp=pp,
-                            dp=dp,
-                            cp=cp,
-                            b_micro=b_micro,
-                        )
-                        runtime_dp = ep * dp
-                        if B_global % max(1, runtime_dp * b_micro):
+                    if moe_ep_shares_tp_cp:
+                        denom = pp_base * pp
+                        if denom > n_train_gpus or n_train_gpus % denom:
                             continue
-                        if (B_global // runtime_dp) % max(
-                            1, int(dp_batch_group_size)
-                        ):
-                            continue
-                        if result is not None:
-                            result.n_configs_explored += 1
-                        if self.cost_model.check_train_oom(
-                            candidate, B_global, max_length
-                        ):
+                        dp = n_train_gpus // denom
+                        stage_ranks = tp * cp * dp
+                        valid_eps = [
+                            ep for ep in ep_values
+                            if (is_moe or ep == 1) and num_experts % ep == 0 and stage_ranks % (etp * ep) == 0
+                        ]
+                        dp_val = dp
+                    else:
+                        valid_eps = []
+                        for ep in ep_values:
+                            if (not is_moe and ep != 1) or num_experts % ep:
+                                continue
+                            denom = pp_base * ep * pp
+                            if denom <= n_train_gpus and n_train_gpus % denom == 0:
+                                valid_eps.append(ep)
+                    for ep in valid_eps:
+                        dp_eff = dp_val if moe_ep_shares_tp_cp else n_train_gpus // (pp_base * ep * pp)
+                        for b_micro in batch_sizes:
+                            candidate = TrainParallelConfig(
+                                tp=tp, ep=ep, pp=pp, dp=dp_eff, cp=cp, b_micro=b_micro,
+                                etp=etp, ep_shares_tp_cp=moe_ep_shares_tp_cp,
+                            )
+                            runtime_dp = candidate.data_parallel_degree
+                            if B_global % max(1, runtime_dp * b_micro):
+                                continue
+                            if (B_global // runtime_dp) % max(1, int(dp_batch_group_size)):
+                                continue
                             if result is not None:
-                                result.n_configs_pruned_oom += 1
-                            continue
-                        metrics = self._pruning_metrics(
-                            candidate, B_global, max_length
-                        )
-                        if (
-                            metrics["tp_comm_compute_ratio"]
-                            > self.train_comm_compute_ratio_threshold
-                            or metrics["ep_comm_compute_ratio"]
-                            > self.train_ep_comm_compute_ratio_threshold
-                            or metrics["pipeline_bubble_ratio"]
-                            > self.train_pipeline_bubble_ratio_threshold
-                        ):
-                            if result is not None:
-                                result.n_configs_pruned_early_stop += 1
-                            continue
-                        configs.append(candidate)
+                                result.n_configs_explored += 1
+                            if self.cost_model.check_train_oom(candidate, B_global, max_length):
+                                if result is not None:
+                                    result.n_configs_pruned_oom += 1
+                                continue
+                            metrics = self._pruning_metrics(candidate, B_global, max_length)
+                            if (
+                                metrics["tp_comm_compute_ratio"]
+                                > self.train_comm_compute_ratio_threshold
+                                or metrics["ep_comm_compute_ratio"]
+                                > self.train_ep_comm_compute_ratio_threshold
+                                or metrics["pipeline_bubble_ratio"]
+                                > self.train_pipeline_bubble_ratio_threshold
+                            ):
+                                if result is not None:
+                                    result.n_configs_pruned_early_stop += 1
+                                continue
+                            configs.append(candidate)
         return configs
 
     def _instance_cost(
@@ -540,6 +562,9 @@ class TwoLevelNestedOptimizer:
         min_rollout_gpus: int = 1,
         rollout_node_tp_pattern: list[int] | None = None,
         train_cp_size: int = 1,
+        allowed_train_cp: list[int] | None = None,
+        moe_ep_shares_tp_cp: bool = False,
+        expert_tensor_parallel_size: int = 1,
         dp_batch_group_size: int = 1,
         training_sequence_lengths: list[int] | None = None,
         rollout_calls_per_trace: float = 1.0,
@@ -584,8 +609,11 @@ class TwoLevelNestedOptimizer:
                 allowed_train_tp=allowed_train_tp,
                 allowed_train_ep=allowed_train_ep,
                 allowed_train_pp=allowed_train_pp,
+                allowed_train_cp=allowed_train_cp,
                 micro_batch_sizes=micro_batch_sizes,
                 train_cp_size=train_cp_size,
+                moe_ep_shares_tp_cp=moe_ep_shares_tp_cp,
+                expert_tensor_parallel_size=expert_tensor_parallel_size,
                 dp_batch_group_size=dp_batch_group_size,
                 result=result,
             )
