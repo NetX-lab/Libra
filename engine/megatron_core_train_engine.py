@@ -876,6 +876,232 @@ class MegatronCoreTrainEngine:
                 pass
         self._elastic_gradient_process_group_owned = False
 
+    def rebuild_core_parallelism(
+        self,
+        *,
+        train_tp_size: int,
+        train_pp_size: int = 1,
+        train_cp_size: int = 1,
+        train_ep_size: int = 1,
+        micro_batch_size: int | None = None,
+        rebuild_checkpoint_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Collectively reshard and rebuild Core ``(TP, EP, PP, CP, DP)`` inside a slack window (§4.4, §7.4)."""
+        import gc
+        import shutil
+
+        new_tp = max(1, int(train_tp_size))
+        new_pp = max(1, int(train_pp_size))
+        new_cp = max(1, int(train_cp_size))
+        new_ep = max(1, int(train_ep_size))
+        if new_pp != 1 and not getattr(self, "supports_pipeline_parallelism", False):
+            raise ValueError("MegatronCoreTrainEngine requires supports_pipeline_parallelism for PP > 1")
+        denom = new_tp * new_pp * new_cp
+        if self.world_size % denom != 0:
+            raise ValueError(
+                f"Core world_size={self.world_size} is not divisible by tp*pp*cp={denom}"
+            )
+        new_dp = self.world_size // denom
+        if new_ep > 1 and new_dp % new_ep != 0:
+            raise ValueError(
+                f"Core DP={new_dp} is not divisible by train_ep_size={new_ep}"
+            )
+
+        if micro_batch_size is not None and int(micro_batch_size) > 0:
+            self.micro_batch_size = int(micro_batch_size)
+
+        if (
+            new_tp == int(self.train_tp_size)
+            and new_pp == int(self.train_pp_size)
+            and new_cp == int(self.train_cp_size)
+            and new_ep == int(self.train_ep_size)
+        ):
+            return {
+                "rebuilt": False,
+                "optimizer_revision": int(self.optimizer_revision),
+                "version": int(self.current_version),
+                "parallel_state": self.get_parallel_state(),
+            }
+
+        from megatron.core.distributed import DistributedDataParallelConfig
+        from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+        if not self.use_transformer_engine:
+            from RL_Framework.engine.megatron_core_attention import torch_sdpa_layer_spec
+
+        saved_version = int(self.current_version)
+        saved_revision = int(self.optimizer_revision)
+        self.wait_pending_elastic_state_snapshot()
+        self._synchronize_optimizer_parameters()
+
+        ckpt_root = (
+            Path(rebuild_checkpoint_dir)
+            if rebuild_checkpoint_dir
+            else (self.checkpoints.sync_path / f"_tier2_core_rebuild_rev{saved_revision}")
+        )
+        # Use a dedicated non-cached torch_dist manager so Megatron-Core dist_checkpointing
+        # reshards arbitrary (TP, PP, CP, EP, DP) model + DistributedOptimizer shards cleanly.
+        rebuild_ckpt = MegatronDistributedCheckpointManager(
+            sync_path=str(ckpt_root),
+            checkpoint_format="torch_dist",
+            fully_parallel_save=False,
+            async_save=False,
+        )
+        prev_export_only = os.environ.get("MEGATRON_ROLLOUT_EXPORT_ONLY")
+        os.environ["MEGATRON_ROLLOUT_EXPORT_ONLY"] = "0"
+        try:
+            rebuild_ckpt.save(
+                model=self.model,
+                optimizer=self.optimizer,
+                bridge=self.bridge,
+                version=saved_revision,
+                topology=self.get_parallel_state(),
+                export_for_rollout=False,
+            )
+        finally:
+            if prev_export_only is None:
+                os.environ.pop("MEGATRON_ROLLOUT_EXPORT_ONLY", None)
+            else:
+                os.environ["MEGATRON_ROLLOUT_EXPORT_ONLY"] = prev_export_only
+
+        had_isolated_ccl = bool(self._elastic_gradient_process_group is not None)
+        had_optimizer = bool(self.optimizer is not None) and not bool(
+            getattr(self, "gradient_only", False)
+        )
+        self.close_elastic_communication_domain()
+        self.elastic_gradient_domain = None
+        if hasattr(self, "_hybrid_gradient_communication_groups"):
+            self._hybrid_gradient_communication_groups.clear()
+
+        self.optimizer = None
+        self.model = []
+        parallel_state = self._parallel_state()
+        parallel_state.destroy_model_parallel()
+        try:
+            from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+            tracker = get_cuda_rng_tracker()
+            if hasattr(tracker, "reset"):
+                tracker.reset()
+        except Exception:
+            pass
+        try:
+            from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+            destroy_num_microbatches_calculator()
+        except Exception:
+            pass
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if dist.is_initialized():
+            dist.barrier()
+
+        self.train_tp_size = new_tp
+        self.train_pp_size = new_pp
+        self.train_cp_size = new_cp
+        self.train_ep_size = new_ep
+        if new_tp > 1:
+            install_bounded_logprob(self)
+
+        try:
+            self.provider = self.bridge.to_megatron_provider(load_weights=False)
+        except TypeError:
+            self.provider = self.bridge.to_megatron_provider(load_weights=True)
+        if not self.use_transformer_engine:
+            self.provider.transformer_layer_spec = torch_sdpa_layer_spec
+        self._configure_provider(self.max_seq_length)
+        self.provider.finalize()
+        self.provider.initialize_model_parallel(seed=42)
+
+        ddp_config = DistributedDataParallelConfig(
+            grad_reduce_in_fp32=self.grad_reduce_in_fp32,
+            overlap_grad_reduce=False,
+            overlap_param_gather=False,
+            use_distributed_optimizer=self.use_distributed_optimizer,
+            check_for_nan_in_grad=True,
+        )
+        self.model = self.provider.provide_distributed_model(
+            ddp_config=ddp_config,
+            wrap_with_ddp=had_optimizer,
+            bf16=True,
+            use_cpu_initialization=self.use_cpu_initialization,
+            data_parallel_random_init=False,
+        )
+        if had_optimizer:
+            optimizer_config = OptimizerConfig(
+                optimizer="adam",
+                lr=self.learning_rate,
+                min_lr=0.0,
+                weight_decay=0.01,
+                adam_beta1=0.9,
+                adam_beta2=0.95,
+                adam_eps=1e-8,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                use_precision_aware_optimizer=self.use_precision_aware_optimizer,
+                main_grads_dtype=self.main_grads_dtype,
+                main_params_dtype=self.main_params_dtype,
+                exp_avg_dtype=self.exp_avg_dtype,
+                exp_avg_sq_dtype=self.exp_avg_sq_dtype,
+                clip_grad=1.0,
+                use_distributed_optimizer=self.use_distributed_optimizer,
+                overlap_param_gather=False,
+                optimizer_cpu_offload=self.optimizer_cpu_offload,
+                optimizer_offload_fraction=self.optimizer_offload_fraction,
+                overlap_cpu_optimizer_d2h_h2d=False,
+                pin_cpu_grads=self.optimizer_pin_cpu_grads,
+                pin_cpu_params=self.optimizer_pin_cpu_params,
+            )
+            self.optimizer = get_megatron_optimizer(
+                optimizer_config,
+                self.model,
+                use_gloo_process_groups=True,
+            )
+
+        rebuild_ckpt.load(
+            model=self.model,
+            optimizer=self.optimizer,
+            version=saved_revision,
+        )
+        if self.optimizer is not None:
+            bound_default_torch_adam_memory(
+                self.optimizer,
+                release_main_gradients=(
+                    getattr(self, "use_distributed_optimizer", False)
+                    and not getattr(self, "grad_reduce_in_fp32", False)
+                    and not getattr(self, "optimizer_cpu_offload", False)
+                ),
+            )
+        self.current_version = saved_version
+        self.optimizer_revision = saved_revision
+        self._synchronize_optimizer_parameters()
+
+        # Reset cached strategies on the main checkpoint manager so future periodic saves
+        # reflect the newly rebuilt parallel distribution.
+        self.checkpoints._save_strategy = None
+        self.checkpoints._load_strategy = None
+
+        if had_isolated_ccl and dist.is_initialized():
+            self.initialize_elastic_communication_domain()
+
+        if dist.is_initialized():
+            dist.barrier()
+        if self.is_main_process:
+            shutil.rmtree(ckpt_root, ignore_errors=True)
+            print(
+                "[Tier2CoreRebuild] MegatronCoreTrainEngine rebuilt parallelism: "
+                f"tp={self.train_tp_size}, pp={self.train_pp_size}, "
+                f"cp={self.train_cp_size}, ep={self.train_ep_size}, "
+                f"dp={self.get_data_parallel_world_size()}, rev={self.optimizer_revision}",
+                flush=True,
+            )
+        if dist.is_initialized():
+            dist.barrier()
+        return {
+            "rebuilt": True,
+            "optimizer_revision": int(self.optimizer_revision),
+            "version": int(self.current_version),
+            "parallel_state": self.get_parallel_state(),
+        }
+
     def get_elastic_gradient_process_group(self):
         return self._elastic_gradient_process_group
 

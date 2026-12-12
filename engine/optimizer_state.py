@@ -55,3 +55,70 @@ def optimizer_state_load_context(optimizer):
                     step = state.get("step")
                     if isinstance(step, torch.Tensor):
                         state["step"] = step.detach().clone()
+
+
+def optimizer_has_initialized_state(optimizer) -> bool:
+    """Return True if all underlying Torch Adam/AdamW sub-optimizers have step/moment state."""
+    if optimizer is None:
+        return False
+    parts = getattr(optimizer, "chained_optimizers", (optimizer,))
+    saw_inner = False
+    for part in parts:
+        inner = getattr(part, "optimizer", None)
+        if isinstance(inner, (torch.optim.Adam, torch.optim.AdamW)):
+            saw_inner = True
+            if len(inner.state) == 0:
+                return False
+    return saw_inner or optimizer is not None
+
+
+@contextmanager
+def optimizer_sharded_template_context(optimizer, *, default_step: int = 1):
+    """Allow MCore 0.14 ``sharded_state_dict(..., is_loading=True)`` on a fresh Torch Adam optimizer.
+
+    Without Apex/TE, ``DistributedOptimizer.state_dict()`` asserts ``len(steps) == 1`` across
+    ``self.optimizer.state.values()``, which is empty on a newly constructed optimizer before
+    its first ``step()``, yet ``load_state_dict()`` requires ``len(self.optimizer.state) == 0``
+    to allocate empty ``exp_avg`` / ``exp_avg_sq`` shards. Supplying a temporary metadata
+    ``state_dict`` when ``inner.state`` is empty satisfies both contracts without mutating
+    ``inner.state`` before ``load_state_dict`` runs.
+    """
+    if optimizer is None:
+        yield
+        return
+    parts = getattr(optimizer, "chained_optimizers", (optimizer,))
+    restores = []
+    absent = object()
+    step_value = float(max(1, int(default_step)))
+    try:
+        for part in parts:
+            inner = getattr(part, "optimizer", None)
+            native_sd = getattr(part, "state_dict", None)
+            if not isinstance(inner, (torch.optim.Adam, torch.optim.AdamW)) or not callable(native_sd):
+                continue
+            name = "state_dict"
+            previous = vars(part).get(name, absent)
+
+            def template_state_dict(*, part=part, inner=inner, native_sd=native_sd):
+                if len(inner.state) > 0:
+                    return native_sd()
+                inner_sd = inner.state_dict()
+                sd = {"optimizer": {k: v for k, v in inner_sd.items() if k != "state"}}
+                for pg in sd["optimizer"]["param_groups"]:
+                    pg.pop("params", None)
+                    pg["step"] = step_value
+                grad_scaler = getattr(part, "grad_scaler", None)
+                if grad_scaler is not None:
+                    sd["grad_scaler"] = grad_scaler.state_dict()
+                return sd
+
+            setattr(part, name, template_state_dict)
+            restores.append((part, name, previous))
+        yield
+    finally:
+        for part, name, previous in reversed(restores):
+            if previous is absent:
+                delattr(part, name)
+            else:
+                setattr(part, name, previous)
+
