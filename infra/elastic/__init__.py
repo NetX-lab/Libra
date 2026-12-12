@@ -32,6 +32,12 @@ except ModuleNotFoundError as exc:  # pragma: no cover - local dev without torch
         raise
     _HYBRID_POOL_EXPORTS = []
 
+from .pipeline_slack import (
+    PendingTier2Rebuild,
+    PipelineSlackDetector,
+    SlackWindowObservation,
+    Tier2SlackRebuildController,
+)
 from .runtime_executor import (
     ManagedRolloutProcess,
     RuntimeElasticExecutor,
@@ -137,6 +143,10 @@ __all__ = (
         "ManagedRolloutProcess",
         "RuntimeElasticExecutor",
         "RuntimeReconfigurationResult",
+        "PendingTier2Rebuild",
+        "PipelineSlackDetector",
+        "SlackWindowObservation",
+        "Tier2SlackRebuildController",
     ]
     + _NATIVE_RDMA_EXPORTS
     + _DECOUPLED_RING_EXPORTS

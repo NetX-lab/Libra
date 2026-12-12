@@ -848,3 +848,81 @@ class Megatron3DTrainEngine:
     def step_scheduler(self):
         if self.scheduler is not None:
             self.scheduler.step()
+
+    def rebuild_core_parallelism(
+        self,
+        *,
+        train_tp_size: int,
+        train_pp_size: int = 1,
+        train_cp_size: int = 1,
+        train_ep_size: int = 1,
+        micro_batch_size: int | None = None,
+        rebuild_checkpoint_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Collectively rebuild Megatron3D ``(TP, PP, DP)`` Core Pool topology."""
+        del train_cp_size, train_ep_size
+        import shutil
+        import tempfile
+
+        new_tp = max(1, int(train_tp_size))
+        new_pp = max(1, int(train_pp_size))
+        if self.world_size % (new_tp * new_pp) != 0:
+            raise ValueError(
+                f"Core world_size={self.world_size} is not divisible by tp*pp={new_tp * new_pp}"
+            )
+        new_dp = self.world_size // (new_tp * new_pp)
+        if micro_batch_size is not None and int(micro_batch_size) > 0:
+            self.micro_batch_size = int(micro_batch_size)
+
+        if new_tp == self.train_tp_size and new_pp == self.train_pp_size and new_dp == self.train_dp_size:
+            return {
+                "rebuilt": False,
+                "version": int(self.current_version),
+                "parallel_state": self.get_parallel_state(),
+            }
+
+        saved_version = int(self.current_version)
+        tmp_dir = rebuild_checkpoint_dir or tempfile.mkdtemp(prefix="libra_m3d_rebuild_")
+        if dist.is_initialized():
+            holder = [tmp_dir if self.is_main_process else None]
+            dist.broadcast_object_list(holder, src=0)
+            tmp_dir = str(holder[0])
+
+        self.save_weights(tmp_dir, saved_version)
+        merged_hf_path = os.path.join(tmp_dir, f"v{saved_version}")
+
+        self.optimizer = None
+        self.model = None
+        if self.runtime is not None:
+            for grp_attr in ("tp_group", "pp_group", "dp_group", "model_replica_group"):
+                grp = getattr(self.runtime, grp_attr, None)
+                if grp is not None and dist.is_initialized():
+                    try:
+                        dist.destroy_process_group(grp)
+                    except Exception:
+                        pass
+        self.runtime = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        _maybe_barrier()
+
+        old_model_path = self.model_path
+        self.train_tp_size = new_tp
+        self.train_pp_size = new_pp
+        self.train_dp_size = new_dp
+        try:
+            self.model_path = merged_hf_path
+            self.initialize()
+        finally:
+            self.model_path = old_model_path
+        self.current_version = saved_version
+        _maybe_barrier()
+        if self.is_main_process:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        _maybe_barrier()
+        return {
+            "rebuilt": True,
+            "version": int(self.current_version),
+            "parallel_state": self.get_parallel_state(),
+        }

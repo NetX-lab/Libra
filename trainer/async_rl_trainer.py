@@ -120,6 +120,7 @@ class AsyncRLTrainer:
         self._runtime_follow_thread: threading.Thread | None = None
         self._runtime_follow_lock = threading.RLock()
         self._runtime_boundary_protocol: RuntimeBoundaryProtocol | None = None
+        self._runtime_pre_boundary: int | None = None
         self._runtime_post_boundary: int | None = None
         self._runtime_boundary_published = False
         self._runtime_announced_coord_id = ""
@@ -903,11 +904,12 @@ class AsyncRLTrainer:
                 self._configure_sync_aware_rollout_prefetch(step=step, batch_size=local_batch_size)
 
             if self.is_main_process:
-                # Reconcile late hybrid joins and publish their membership before
-                # opening the next step to peers.
+                # Reconcile late hybrid joins and check for a natural Pipeline Slack Window
+                # (training awaiting fresh rollout batches) to enact any deferred Tier-2
+                # Core Pool rebuild before opening the next step to peers (§4.4, §7.4).
                 if self.runtime_elastic_executor is not None:
                     self.runtime_elastic_executor.hybrid_runtime_state()
-                self._runtime_reconfiguration_boundary(step, "pre")
+                self._run_tier2_slack_rebuild_at_pre_boundary(step)
             else:
                 self._trace_train_phase(step, "follow_reconfig_start")
                 self._runtime_reconfiguration_boundary(step, "pre")
@@ -1045,6 +1047,11 @@ class AsyncRLTrainer:
             profiled_sequences = None
             history_resource_config = None
             if self.is_main_process:
+                if self.runtime_elastic_executor is not None:
+                    self.runtime_elastic_executor.slack_detector.observe_step_timings(
+                        rollout_wait_s=float(rollout_time),
+                        train_step_s=float(train_time + recompute_time),
+                    )
                 if publish_after_post:
                     if self.history_collector is not None:
                         # The update used the topology before the POST boundary.
@@ -2250,6 +2257,7 @@ class AsyncRLTrainer:
         self.global_resource_planner = GlobalResourcePlanner.from_config(self.config)
         self.global_resource_planner.runtime_capabilities = CoreRuntimeCapabilities.from_engine(
             self.train_engine,
+            planner_cfg=planner_cfg,
         )
         self.runtime_elastic_executor = RuntimeElasticExecutor(
             config=self.config,
@@ -2599,24 +2607,133 @@ class AsyncRLTrainer:
             expected_coord_id=decision["coord_id"],
         )
 
+    def _active_boundary_point(self) -> tuple[int | None, str]:
+        pre_step = getattr(self, "_runtime_pre_boundary", None)
+        if pre_step is not None:
+            return int(pre_step), "pre"
+        post_step = getattr(self, "_runtime_post_boundary", None)
+        if post_step is not None:
+            return int(post_step), "post"
+        return None, ""
+
     def _publish_runtime_boundary_transaction(self, coord_id: str, drain_required: bool) -> None:
         protocol = self._runtime_boundary_protocol
-        if protocol is None or self._runtime_post_boundary is None:
+        b_step, b_point = self._active_boundary_point()
+        if protocol is None or b_step is None:
             return
         if drain_required:
             request = read_record(self._runtime_reconfiguration_coord_dir() / "request.json")
             if request.get("coord_id") != coord_id or not self._runtime_state_is_current(request):
                 raise RuntimeError("cannot publish boundary before its drain request is visible")
-        protocol.publish(self._runtime_post_boundary, "post", coord_id=coord_id,
+        protocol.publish(b_step, b_point, coord_id=coord_id,
                          drain_required=drain_required)
         self._runtime_boundary_published = True
 
     def _publish_runtime_boundary_noop(self) -> None:
         protocol = self._runtime_boundary_protocol
-        if protocol is None or self._runtime_post_boundary is None:
+        b_step, b_point = self._active_boundary_point()
+        if protocol is None or b_step is None:
             return
-        protocol.publish(self._runtime_post_boundary, "post")
+        protocol.publish(b_step, b_point)
         self._runtime_boundary_published = True
+
+    def _run_tier2_slack_rebuild_at_pre_boundary(self, step: int) -> dict[str, Any]:
+        """Promote and execute a deferred Tier-2 Core Pool rebuild if step ``step`` opens in a Pipeline Slack Window."""
+        self._runtime_pre_boundary = step
+        self._runtime_boundary_published = False
+        pre_stats: dict[str, Any] = {}
+        try:
+            executor = self.runtime_elastic_executor
+            if executor is not None and executor.tier2_slack_controller.has_pending:
+                promoted_decision, pending_rec, slack_obs = (
+                    executor.poll_deferred_tier2_for_slack_window(step=step)
+                )
+                if promoted_decision is not None:
+                    if slack_obs is not None:
+                        print(
+                            "[Tier2SlackWindow] "
+                            f"step={step} promoting deferred Tier-2 rebuild "
+                            f"(queued_step={pending_rec.queued_step if pending_rec else step}, "
+                            f"ready={slack_obs.ready_samples}/{slack_obs.required_samples}, "
+                            f"est_slack={slack_obs.estimated_slack_s:.2f}s, "
+                            f"reason={slack_obs.trigger_reason})",
+                            flush=True,
+                        )
+                    self._apply_global_resource_planner_decision(
+                        step,
+                        promoted_decision,
+                        pre_stats,
+                        from_pre_slack_promotion=True,
+                    )
+                    if (
+                        self.global_resource_planner is not None
+                        and getattr(promoted_decision, "candidate_plan", None) is not None
+                    ):
+                        self.global_resource_planner._active_plan = promoted_decision.candidate_plan
+            return pre_stats
+        finally:
+            try:
+                if not self._runtime_boundary_published:
+                    self._runtime_reconfiguration_boundary(step, "pre")
+            finally:
+                self._runtime_pre_boundary = None
+
+    def _on_core_parallelism_rebuilt(self, target: dict[str, Any]) -> None:
+        """Synchronize trainer config and elastic endpoints on every Core rank after ``rebuild_core_parallelism``."""
+        tp = int(target.get("tp", self.config.train_tp_size))
+        pp = int(target.get("pp", self.config.train_pp_size))
+        cp = int(target.get("cp", self.config.train_cp_size))
+        ep = int(target.get("ep", self.config.train_ep_size))
+        dp_fn = getattr(self.train_engine, "get_data_parallel_world_size", None)
+        dp = int(target.get("dp", dp_fn() if callable(dp_fn) else self.config.train_dp_size))
+        b_micro = int(target.get("b_micro", self.config.micro_batch_size))
+
+        self.config.train_tp_size = tp
+        self.config.tp_size = tp
+        self.config.train_pp_size = pp
+        self.config.train_cp_size = cp
+        self.config.train_ep_size = ep
+        self.config.train_dp_size = dp
+        self.config.micro_batch_size = b_micro
+
+        if getattr(self, "_ring_transport", None) is not None:
+            try:
+                self._ring_transport.close()
+            except Exception:
+                pass
+            self._ring_transport = None
+        for svc in getattr(self, "_ring_consensus_services", ()):
+            try:
+                svc.close()
+            except Exception:
+                pass
+        if hasattr(self, "_ring_consensus_services"):
+            self._ring_consensus_services.clear()
+        if getattr(self, "_elastic_gradient_server", None) is not None:
+            try:
+                self._elastic_gradient_server.close()
+            except Exception:
+                pass
+            self._elastic_gradient_server = None
+            if self.runtime_elastic_executor is not None:
+                self.runtime_elastic_executor.gradient_server = None
+
+        planner_cfg = self.config.global_resource_planner
+        if planner_cfg.enabled and (
+            planner_cfg.elastic_hybrid_planning_enabled
+            or planner_cfg.hybrid_worker_launch_enabled
+        ):
+            if self.is_main_process:
+                task_dir = Path(planner_cfg.hybrid_worker_task_dir)
+                endpoint_dir = Path(planner_cfg.hybrid_worker_endpoint_dir or task_dir) / "core_endpoints"
+                ring_dir = task_dir / "ring_consensus"
+                for stale in list(endpoint_dir.glob("rank_*.json")) + list(ring_dir.glob("lane_*.json")):
+                    stale.unlink(missing_ok=True)
+            if dist.is_available() and dist.is_initialized():
+                dist.barrier()
+            self._init_nonblocking_elastic_core()
+            if self.runtime_elastic_executor is not None and self._elastic_membership_run_id:
+                self.runtime_elastic_executor.membership_run_id = self._elastic_membership_run_id
 
     def _run_waterlevel_boundary(self, step, batch, stats):
         from RL_Framework.infra.elastic.in_step_training import finish_waterlevel_boundary
@@ -3538,6 +3655,7 @@ class AsyncRLTrainer:
             "global_resource_planner",
             "global_resource_planner_profile",
             "global_resource_planner_runtime",
+            "global_resource_planner_slack",
         }
         return {key: value for key, value in stats.items() if key not in excluded}
 
@@ -3568,15 +3686,35 @@ class AsyncRLTrainer:
         finally:
             self._clear_runtime_reconfiguration_pending()
 
-    def _apply_global_resource_planner_decision(self, step: int, decision, stats: dict):
+    def _apply_global_resource_planner_decision(
+        self,
+        step: int,
+        decision,
+        stats: dict,
+        *,
+        from_pre_slack_promotion: bool = False,
+    ):
         if gradient_only_workers(self.config):
             stats["global_resource_planner"] = decision.to_dict()
             if decision.resource_should_reconfigure:
                 self._waterlevel_layout = decision
             return
-        self._execute_global_resource_plan(step, decision, stats)
+        self._execute_global_resource_plan(
+            step,
+            decision,
+            stats,
+            from_pre_slack_promotion=from_pre_slack_promotion,
+        )
 
-    def _execute_global_resource_plan(self, step, decision, stats, *, prepared=None):
+    def _execute_global_resource_plan(
+        self,
+        step,
+        decision,
+        stats,
+        *,
+        prepared=None,
+        from_pre_slack_promotion: bool = False,
+    ):
         planner = self.global_resource_planner
         recheck = getattr(planner, "recheck_elastic_signal", None)
         member_only = getattr(decision, "resource_should_reconfigure", None) is False
@@ -3601,6 +3739,68 @@ class AsyncRLTrainer:
             decision.candidate_plan = decision.current_plan
             decision.should_reconfigure = bool(signal is not None and signal.should_adjust)
             decision.reason = signal.reason if signal is not None else "no_elastic_estimate"
+
+        # Tier-2 Pipeline Slack Window gating (§4.4, §7.4): at the POST boundary,
+        # defer heavy Core/Resource rebuilds if training already has a fresh batch
+        # ready (no slack window), while allowing Tier-1 EHP signals to act immediately.
+        if (
+            not from_pre_slack_promotion
+            and prepared is None
+            and not gradient_only_workers(self.config)
+            and getattr(self, "_runtime_post_boundary", None) is not None
+            and self.runtime_elastic_executor is not None
+            and bool(getattr(decision, "should_reconfigure", False))
+            and getattr(decision, "candidate_plan", None) is not None
+            and getattr(decision, "resource_should_reconfigure", None) is not False
+        ):
+            should_defer, slack_obs, defer_reason = (
+                self.runtime_elastic_executor.evaluate_tier2_slack_deferral(
+                    step=step,
+                    decision=decision,
+                    fallback_rollout_s=float(stats.get("rollout_time", 0.0) or 0.0),
+                )
+            )
+            stats["global_resource_planner_slack"] = {
+                "step": int(step),
+                "deferred": bool(should_defer),
+                "reason": defer_reason,
+                "observation": slack_obs.to_dict(),
+            }
+            if should_defer:
+                print(
+                    "[Tier2SlackWindow] "
+                    f"step={step} deferring Tier-2 Core/Resource rebuild ({defer_reason}); "
+                    f"ready={slack_obs.ready_samples}/{slack_obs.required_samples} "
+                    f"est_slack={slack_obs.estimated_slack_s:.2f}s < "
+                    f"req_slack={slack_obs.required_slack_s:.2f}s",
+                    flush=True,
+                )
+                if planner is not None and getattr(decision, "current_plan", None) is not None:
+                    planner._active_plan = decision.current_plan
+                signal = getattr(decision, "elastic_hybrid_signal", None)
+                if signal is not None and getattr(signal, "should_adjust", False):
+                    from dataclasses import replace as _dc_replace
+                    decision = _dc_replace(
+                        decision,
+                        candidate_plan=decision.current_plan,
+                        resource_should_reconfigure=False,
+                        should_reconfigure=True,
+                        reason="tier1_ehp_while_tier2_deferred",
+                    )
+                else:
+                    from RL_Framework.infra.elastic.runtime_executor import RuntimeReconfigurationResult
+                    stats["global_resource_planner"] = decision.to_dict()
+                    deferred_res = RuntimeReconfigurationResult(
+                        applied=False,
+                        deferred=True,
+                        reason=defer_reason,
+                        actions=["tier2_deferred_awaiting_pipeline_slack"],
+                    )
+                    stats["global_resource_planner_runtime"] = deferred_res.to_dict()
+                    self._record_runtime_reconfiguration_event(step, decision, deferred_res)
+                    self._publish_runtime_boundary_noop()
+                    return
+
         stats["global_resource_planner"] = decision.to_dict()
 
         requested_reconfiguration = bool(

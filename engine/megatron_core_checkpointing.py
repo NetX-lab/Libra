@@ -111,6 +111,12 @@ class MegatronDistributedCheckpointManager:
             self._barrier()
             self._record_phase(version_dir, version, "after_streaming_hf_export")
 
+        from RL_Framework.engine.optimizer_state import optimizer_has_initialized_state
+        includes_opt = (
+            optimizer is not None
+            and not rollout_export_only
+            and optimizer_has_initialized_state(optimizer)
+        )
         manifest = MegatronCheckpointManifest(
             version=version,
             checkpoint_format=self.checkpoint_format,
@@ -124,7 +130,7 @@ class MegatronDistributedCheckpointManager:
             context_parallel_size=int(topology.get("train_cp", 1)),
             expert_parallel_size=int(topology.get("train_ep", 1)),
             data_parallel_size=int(topology.get("train_dp", 1)),
-            includes_optimizer=(optimizer is not None and not rollout_export_only),
+            includes_optimizer=includes_opt,
             completed_at=time.time(),
         )
         if self.rank == 0:
@@ -151,9 +157,12 @@ class MegatronDistributedCheckpointManager:
                 f"Incomplete Megatron checkpoint: {manifest_path} does not exist"
             )
 
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        load_optimizer = optimizer if bool(manifest.get("includes_optimizer", True)) else None
+
         template = self._build_sharded_state_dict(
             model=self._unwrap_model(model),
-            optimizer=optimizer,
+            optimizer=load_optimizer,
             version=version,
             is_loading=True,
         )
@@ -167,10 +176,10 @@ class MegatronDistributedCheckpointManager:
             ),
         )
         self._load_model_state(self._unwrap_model(model), loaded)
-        if optimizer is not None and "optimizer" in loaded:
+        if load_optimizer is not None and "optimizer" in loaded:
             from RL_Framework.engine.optimizer_state import optimizer_state_load_context
-            with optimizer_state_load_context(optimizer):
-                optimizer.load_state_dict(loaded["optimizer"])
+            with optimizer_state_load_context(load_optimizer):
+                load_optimizer.load_state_dict(loaded["optimizer"])
         self._barrier()
 
     def _build_sharded_state_dict(
@@ -191,11 +200,24 @@ class MegatronDistributedCheckpointManager:
             for index, model_chunk in enumerate(model):
                 state_dict[f"model{index}"] = model_chunk.sharded_state_dict()
 
+        if optimizer is not None and not is_loading:
+            from RL_Framework.engine.optimizer_state import optimizer_has_initialized_state
+            if not optimizer_has_initialized_state(optimizer):
+                optimizer = None
+
         if optimizer is not None:
-            state_dict["optimizer"] = optimizer.sharded_state_dict(
-                state_dict,
-                is_loading=is_loading,
-            )
+            if is_loading:
+                from RL_Framework.engine.optimizer_state import optimizer_sharded_template_context
+                with optimizer_sharded_template_context(optimizer, default_step=max(1, int(version))):
+                    state_dict["optimizer"] = optimizer.sharded_state_dict(
+                        state_dict,
+                        is_loading=is_loading,
+                    )
+            else:
+                state_dict["optimizer"] = optimizer.sharded_state_dict(
+                    state_dict,
+                    is_loading=is_loading,
+                )
         return state_dict
 
     @staticmethod

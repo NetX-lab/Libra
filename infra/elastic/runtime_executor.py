@@ -25,6 +25,12 @@ from RL_Framework.infra.cost_model.global_resource_planner import (
     GlobalResourcePlanner,
     PlannerDecision,
 )
+from RL_Framework.infra.elastic.pipeline_slack import (
+    PendingTier2Rebuild,
+    PipelineSlackDetector,
+    SlackWindowObservation,
+    Tier2SlackRebuildController,
+)
 
 from RL_Framework.infra.elastic.weight_refresh import (
     gradient_only_workers, held_processes, needs_refresh, owned_receipt, pending_install,
@@ -75,15 +81,17 @@ class RuntimeReconfigurationResult:
 
     applied: bool
     reason: str
+    deferred: bool = False
     actions: list[str] = field(default_factory=list)
     started_processes: list[ManagedRolloutProcess] = field(default_factory=list)
     stopped_processes: list[ManagedRolloutProcess] = field(default_factory=list)
     started_hybrid_workers: list[ManagedHybridWorkerProcess] = field(default_factory=list)
     training_actions: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    slack_accounting: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "applied": self.applied,
             "reason": self.reason,
             "actions": list(self.actions),
@@ -93,6 +101,11 @@ class RuntimeReconfigurationResult:
             "training_actions": list(self.training_actions),
             "errors": list(self.errors),
         }
+        if self.deferred:
+            out["deferred"] = True
+        if self.slack_accounting:
+            out["slack_accounting"] = dict(self.slack_accounting)
+        return out
 
 
 @dataclass(frozen=True)
@@ -203,6 +216,16 @@ class RuntimeElasticExecutor:
         self._active_runtime_coord_id: str = ""
         self._prewarmed_rollout_to_stop: list[ManagedRolloutProcess] = []
         self._blue_green_old_processes: list[ManagedRolloutProcess] = []
+        planner_cfg = getattr(config, "global_resource_planner", None)
+        self.slack_detector = PipelineSlackDetector(
+            min_slack_window_s=float(getattr(planner_cfg, "tier2_min_slack_window_s", 2.0)),
+            slack_absorption_ratio=float(getattr(planner_cfg, "tier2_slack_absorption_ratio", 0.5)),
+            estimated_rebuild_cost_s=float(getattr(planner_cfg, "tier2_estimated_rebuild_cost_s", 10.0)),
+            live_stall_threshold_s=float(getattr(planner_cfg, "tier2_live_stall_threshold_s", 0.20)),
+        )
+        self.tier2_slack_controller = Tier2SlackRebuildController()
+        self._active_slack_observation: SlackWindowObservation | None = None
+        self._core_parallelism_rebuilt_in_tx: bool = False
 
     def _hybrid_context(self, replica_id: str) -> dict[str, Any]:
         context = dict(getattr(self, "_hybrid_join_contexts", {}).get(replica_id, {}))
@@ -312,7 +335,10 @@ class RuntimeElasticExecutor:
             should_execute = plan is not None
             reason = "resume_in_step_return"
         current_train_gpus = int(self.config.train_gpus)
-        capabilities = CoreRuntimeCapabilities.from_engine(self.train_engine)
+        capabilities = CoreRuntimeCapabilities.from_engine(
+            self.train_engine,
+            planner_cfg=planner_cfg,
+        )
         if should_execute and resource_reconfiguration and capabilities is not None:
             rejection = capabilities.incompatibility(plan)
             if rejection:
@@ -330,28 +356,45 @@ class RuntimeElasticExecutor:
                 should_execute = True
                 resource_reconfiguration = False
                 reason = "pending_hybrid_boundary_work"
+        core_rebuild_needed = bool(
+            should_execute
+            and resource_reconfiguration
+            and plan is not None
+            and self._needs_core_parallel_rebuild(plan)
+        )
+        rollout_unchanged = bool(
+            plan is not None and self._rollout_layout_unchanged(plan)
+        )
+        pure_core_parallel_rebuild = bool(core_rebuild_needed and rollout_unchanged)
         rollout_runtime_enabled = bool(
             planner_cfg.apply_to_runtime
             or planner_cfg.runtime_manage_rollout_processes
         )
         strategy = planner_cfg.runtime_rollout_reconfigure_strategy
-        cluster_swap_enabled = self._cluster_swap_enabled(strategy)
+        cluster_swap_enabled = self._cluster_swap_enabled(strategy) and not pure_core_parallel_rebuild
         drain_before_reconfigure = bool(
             resource_reconfiguration
             and planner_cfg.runtime_drain_before_reconfigure
+            and not pure_core_parallel_rebuild
         )
-        should_pause_dispatcher = resource_reconfiguration and not (
-            cluster_swap_enabled and not drain_before_reconfigure
+        should_pause_dispatcher = (
+            resource_reconfiguration
+            and not pure_core_parallel_rebuild
+            and not (cluster_swap_enabled and not drain_before_reconfigure)
         )
 
         if should_execute and not planner_cfg.runtime_dynamic_reconfiguration_enabled:
             should_execute = False
             reason = "runtime_dynamic_reconfiguration_disabled"
 
-        collective_publication = (resource_reconfiguration and rollout_runtime_enabled
-                                  and getattr(self, "trainer", None) is not None)
+        collective_publication = (
+            resource_reconfiguration
+            and rollout_runtime_enabled
+            and not pure_core_parallel_rebuild
+            and getattr(self, "trainer", None) is not None
+        )
         coordinate_ranks = getattr(planner_cfg, "runtime_coordinate_reconfiguration_ranks", True)
-        if (should_execute and collective_publication and not coordinate_ranks
+        if (should_execute and (collective_publication or core_rebuild_needed) and not coordinate_ranks
                 and capabilities is not None and capabilities.world_size > 1):
             should_execute = False
             signal = None
@@ -375,7 +418,12 @@ class RuntimeElasticExecutor:
 
         drain_required = bool(
             should_execute
-            and (drain_before_reconfigure or collective_publication or not resource_reconfiguration)
+            and (
+                drain_before_reconfigure
+                or collective_publication
+                or core_rebuild_needed
+                or not resource_reconfiguration
+            )
             and coordinate_ranks
             and int(os.environ.get("WORLD_SIZE", "1") or "1") > 1
             and int(os.environ.get("RANK", "0") or "0") == 0
@@ -491,10 +539,14 @@ class RuntimeElasticExecutor:
             prepared.drain_required
             and self._peer_drain_completed_coord_id == prepared.coord_id
         )
+        core_rebuild_needed = self._needs_core_parallel_rebuild(plan)
+        rollout_unchanged = self._rollout_layout_unchanged(plan)
+        pure_core_parallel_rebuild = bool(core_rebuild_needed and rollout_unchanged)
         if (
             planner_cfg.runtime_manage_rollout_processes
             and strategy == "prewarm"
             and not cluster_swap_enabled
+            and not pure_core_parallel_rebuild
         ):
             self._adopt_existing_rollout_processes()
             self._apply_plan_to_runtime_config(plan)
@@ -585,9 +637,19 @@ class RuntimeElasticExecutor:
             )
             result.actions.append("rollout_engine_drain")
 
+        rebuild_started_wall = time.perf_counter()
+        self._core_parallelism_rebuilt_in_tx = False
         try:
-            if planner_cfg.runtime_manage_rollout_processes:
+            if planner_cfg.runtime_manage_rollout_processes and not pure_core_parallel_rebuild:
                 self._adopt_existing_rollout_processes()
+
+            if core_rebuild_needed:
+                self._release_all_hybrid_workers(reason="tier2_core_pool_rebuild", result=result)
+                if not coordinated_peers:
+                    self._coordinate_peer_rank_drain(plan, result)
+                    coordinated_peers = True
+                self._execute_core_parallelism_rebuild(plan, result)
+                self._core_parallelism_rebuilt_in_tx = True
 
             cluster_swap_applied = False
             if cluster_swap_enabled:
@@ -621,6 +683,7 @@ class RuntimeElasticExecutor:
 
             if (
                 not cluster_swap_applied
+                and not self._core_parallelism_rebuilt_in_tx
                 and planner_cfg.runtime_reconfigure_training
                 and not self._hybrid_worker_launch_enabled
             ):
@@ -640,7 +703,7 @@ class RuntimeElasticExecutor:
             if (
                 not prewarmed_rollout
                 and not config_applied
-                and rollout_runtime_enabled
+                and (rollout_runtime_enabled or self._core_parallelism_rebuilt_in_tx)
             ):
                 self._apply_plan_to_runtime_config(plan)
                 result.actions.append("apply_config")
@@ -657,7 +720,8 @@ class RuntimeElasticExecutor:
                 self._coordinate_peer_rank_drain(plan, result)
 
             rollout_reconfigured = bool(
-                cluster_swap_applied and self._rollout_engine_reconfigured
+                (cluster_swap_applied and self._rollout_engine_reconfigured)
+                or pure_core_parallel_rebuild
             )
             if prewarmed_rollout:
                 stopped, started = self._finish_prewarmed_rollout_cutover(plan)
@@ -667,6 +731,7 @@ class RuntimeElasticExecutor:
                 result.actions.append("reconfigure_rollout_processes:prewarm")
             elif (
                 not cluster_swap_applied
+                and not pure_core_parallel_rebuild
                 and planner_cfg.runtime_manage_rollout_processes
             ):
                 stopped, started = self._reconfigure_rollout_processes(
@@ -693,7 +758,7 @@ class RuntimeElasticExecutor:
                 if planner_cfg.runtime_manage_rollout_processes:
                     result.actions.append("wait_rollout_ready")
 
-            if self.trainer is not None and rollout_runtime_enabled:
+            if self.trainer is not None and rollout_runtime_enabled and not pure_core_parallel_rebuild:
                 # Recreated services start from the HF checkpoint. Publish the
                 # current optimizer state before any client can route work.
                 self._publish_current_rollout_weights()
@@ -716,6 +781,28 @@ class RuntimeElasticExecutor:
             self._write_rollout_manifest(plan, phase="applied")
             self._write_peer_rank_reconfiguration_state(plan, phase="applied")
 
+            rebuild_elapsed_s = time.perf_counter() - rebuild_started_wall
+            slack_obs = self._active_slack_observation
+            if slack_obs is None and isinstance(getattr(plan, "metadata", None), dict):
+                raw_slack = (plan.metadata.get("tier2_slack_window") or {}).get("observation")
+                if isinstance(raw_slack, dict):
+                    slack_obs = SlackWindowObservation(
+                        step=int(raw_slack.get("step", 0)),
+                        boundary_point=str(raw_slack.get("boundary_point", "pre")),
+                        pipeline_attached=bool(raw_slack.get("pipeline_attached", True)),
+                        required_samples=int(raw_slack.get("required_samples", 0)),
+                        ready_samples=int(raw_slack.get("ready_samples", 0)),
+                        deficit_samples=int(raw_slack.get("deficit_samples", 0)),
+                        awaiting_rollout_batch=bool(raw_slack.get("awaiting_rollout_batch", False)),
+                        estimated_slack_s=float(raw_slack.get("estimated_slack_s", 0.0)),
+                        in_slack_window=bool(raw_slack.get("in_slack_window", False)),
+                        trigger_reason=str(raw_slack.get("trigger_reason", "")),
+                    )
+            result.slack_accounting = self.tier2_slack_controller.record_rebuild_execution(
+                rebuild_elapsed_s=rebuild_elapsed_s,
+                observation=slack_obs,
+            )
+            self._active_slack_observation = None
             result.applied = True
             return result
         except Exception as exc:
@@ -1859,12 +1946,228 @@ class RuntimeElasticExecutor:
             or (strategy or cfg.runtime_rollout_reconfigure_strategy) == "cluster_swap"
         )
 
+    def _needs_core_parallel_rebuild(self, plan: GlobalResourcePlan | None) -> bool:
+        if plan is None or self.train_engine is None:
+            return False
+        tc = getattr(plan, "train_config", None)
+        if tc is None:
+            return False
+        planner_cfg = self.config.global_resource_planner
+        if not bool(getattr(planner_cfg, "tier2_core_rebuild_enabled", True)):
+            return False
+        if not callable(getattr(self.train_engine, "rebuild_core_parallelism", None)):
+            return False
+        world = getattr(self.train_engine, "world_size", None)
+        plan_train_gpus = getattr(plan, "train_gpus", world)
+        if isinstance(world, int) and world > 0 and plan_train_gpus is not None and int(plan_train_gpus) != world:
+            return False
+        getter = getattr(self.train_engine, "get_parallel_state", None)
+        state = getter() if callable(getter) else {}
+        cur_tp = int(state.get("train_tp", getattr(self.train_engine, "train_tp_size", self.config.train_tp_size)) or 1)
+        cur_pp = int(state.get("train_pp", getattr(self.train_engine, "train_pp_size", self.config.train_pp_size)) or 1)
+        cur_cp = int(state.get("train_cp", getattr(self.train_engine, "train_cp_size", self.config.train_cp_size)) or 1)
+        cur_ep = int(state.get("train_ep", getattr(self.train_engine, "train_ep_size", self.config.train_ep_size)) or 1)
+        return (
+            int(getattr(tc, "tp", cur_tp)) != cur_tp
+            or int(getattr(tc, "pp", cur_pp)) != cur_pp
+            or int(getattr(tc, "cp", 1)) != cur_cp
+            or int(getattr(tc, "ep", 1)) != cur_ep
+        )
+
+    def _rollout_layout_unchanged(self, plan: GlobalResourcePlan | None) -> bool:
+        if plan is None:
+            return True
+        cur_gpus = int(getattr(self.config, "rollout_gpus", 0) or 0)
+        plan_rollout_gpus = getattr(plan, "rollout_gpus", None)
+        if cur_gpus > 0 and plan_rollout_gpus is not None and int(plan_rollout_gpus) != cur_gpus:
+            return False
+        plan_tps = getattr(plan, "rollout_tp_list", None)
+        if plan_tps is None:
+            return False
+        instances = list(getattr(self.config.heterogeneous_rollout, "instances", None) or [])
+        if not instances:
+            return False
+        return [int(inst.tp) for inst in instances] == list(plan_tps)
+
+    def _execute_core_parallelism_rebuild(
+        self,
+        plan: GlobalResourcePlan,
+        result: RuntimeReconfigurationResult,
+    ) -> None:
+        from RL_Framework.infra.elastic.core_reconfiguration import dispatch_core_command
+
+        if self._snapshot_manifests:
+            self._release_unused_core_snapshots_at_boundary()
+            self._snapshot_manifests.clear()
+        tc = plan.train_config
+        runtime_dp = int(
+            getattr(tc, "data_parallel_degree", int(getattr(tc, "ep", 1)) * int(tc.dp))
+        )
+        target = {
+            "tp": int(tc.tp),
+            "pp": int(tc.pp),
+            "cp": int(getattr(tc, "cp", 1)),
+            "ep": int(getattr(tc, "ep", 1)),
+            "dp": runtime_dp,
+            "b_micro": int(tc.b_micro),
+            "rebuild_checkpoint_dir": str(
+                self._coordination_dir() / f"tier2_core_rebuild_{uuid.uuid4().hex[:8]}"
+            ),
+        }
+        world = int(getattr(self.train_engine, "world_size", 1) or 1)
+        coord_ranks = bool(
+            getattr(self.config.global_resource_planner, "runtime_coordinate_reconfiguration_ranks", True)
+        )
+        if world > 1 and coord_ranks:
+            dispatch_core_command(self, "rebuild_core_parallelism", target=target)
+        else:
+            self.train_engine.rebuild_core_parallelism(
+                train_tp_size=target["tp"],
+                train_pp_size=target["pp"],
+                train_cp_size=target["cp"],
+                train_ep_size=target["ep"],
+                micro_batch_size=target["b_micro"],
+                rebuild_checkpoint_dir=target["rebuild_checkpoint_dir"],
+            )
+            if self.trainer is not None and hasattr(self.trainer, "_on_core_parallelism_rebuilt"):
+                self.trainer._on_core_parallelism_rebuilt(target)
+
+        self.config.train_tp_size = int(tc.tp)
+        self.config.tp_size = int(tc.tp)
+        self.config.train_pp_size = int(tc.pp)
+        self.config.train_cp_size = int(getattr(tc, "cp", 1))
+        self.config.train_ep_size = int(getattr(tc, "ep", 1))
+        self.config.train_dp_size = runtime_dp
+        self.config.micro_batch_size = int(tc.b_micro)
+
+        if self.planner is not None and hasattr(self.planner, "refresh_runtime_capabilities"):
+            self.planner.refresh_runtime_capabilities(
+                self.train_engine,
+                planner_cfg=self.config.global_resource_planner,
+            )
+        if self.elastic_pool is not None:
+            self.elastic_pool.close()
+            self.elastic_pool = None
+        result.actions.append("tier2_core_pool_rebuild")
+        result.training_actions.append(
+            f"core_pool_parallel_rebuild:tp={tc.tp},ep={getattr(tc, 'ep', 1)},"
+            f"pp={tc.pp},cp={getattr(tc, 'cp', 1)},dp={runtime_dp}"
+        )
+
+    def observe_pipeline_slack(
+        self,
+        *,
+        step: int,
+        boundary_point: str = "pre",
+        current_plan: Any | None = None,
+        candidate_plan: Any | None = None,
+        **kwargs: Any,
+    ) -> SlackWindowObservation:
+        trainer = self.trainer
+        pending_groups = getattr(trainer, "_pending_grpo_groups", None) if trainer is not None else None
+        consumed_groups = getattr(trainer, "_consumed_grpo_group_ids", None) if trainer is not None else None
+        src_world = (
+            int(getattr(trainer, "_rollout_source_world_size", 1) or 1)
+            if trainer is not None
+            else 1
+        )
+        req_samples = kwargs.pop("required_samples", 0)
+        if req_samples <= 0 and trainer is not None and hasattr(trainer, "_source_batch_sample_count"):
+            req_samples = int(trainer._source_batch_sample_count())
+        elif req_samples <= 0:
+            req_samples = int(getattr(self.config, "batch_size", 0) or 0)
+        return self.slack_detector.observe(
+            step=step,
+            boundary_point=boundary_point,
+            dispatcher=self.dispatcher,
+            pending_grpo_groups=pending_groups,
+            consumed_grpo_group_ids=consumed_groups,
+            required_samples=req_samples,
+            n_samples_per_group=int(getattr(self.config, "n_samples", 1) or 1),
+            source_world_size=src_world,
+            current_plan=current_plan,
+            candidate_plan=candidate_plan,
+            **kwargs,
+        )
+
+    def evaluate_tier2_slack_deferral(
+        self,
+        *,
+        step: int,
+        decision: PlannerDecision,
+        **observe_kwargs: Any,
+    ) -> tuple[bool, SlackWindowObservation, str]:
+        planner_cfg = self.config.global_resource_planner
+        obs = self.observe_pipeline_slack(
+            step=step,
+            boundary_point="post",
+            current_plan=getattr(decision, "current_plan", None),
+            candidate_plan=getattr(decision, "candidate_plan", None),
+            **observe_kwargs,
+        )
+        defer_forced = os.environ.get("GRP_DEFER_FORCED_TO_SLACK", "0") == "1"
+        should_defer, reason = self.tier2_slack_controller.evaluate_post_boundary(
+            step=step,
+            decision=decision,
+            current_config=self.config,
+            observation=obs,
+            defer_enabled=bool(getattr(planner_cfg, "tier2_defer_to_slack_window", True)),
+            max_defer_steps=int(getattr(planner_cfg, "tier2_max_defer_steps", 16)),
+            defer_forced=defer_forced,
+        )
+        if not should_defer and obs.pipeline_attached:
+            self._active_slack_observation = obs
+        return should_defer, obs, reason
+
+    def poll_deferred_tier2_for_slack_window(
+        self,
+        *,
+        step: int,
+        **observe_kwargs: Any,
+    ) -> tuple[PlannerDecision | None, PendingTier2Rebuild | None, SlackWindowObservation | None]:
+        if not self.tier2_slack_controller.has_pending:
+            return None, None, None
+        planner_cfg = self.config.global_resource_planner
+        trainer = self.trainer
+        pending_groups = getattr(trainer, "_pending_grpo_groups", None) if trainer is not None else None
+        consumed_groups = getattr(trainer, "_consumed_grpo_group_ids", None) if trainer is not None else None
+        src_world = (
+            int(getattr(trainer, "_rollout_source_world_size", 1) or 1)
+            if trainer is not None
+            else 1
+        )
+        req_samples = observe_kwargs.pop("required_samples", 0)
+        if req_samples <= 0 and trainer is not None and hasattr(trainer, "_source_batch_sample_count"):
+            req_samples = int(trainer._source_batch_sample_count())
+        elif req_samples <= 0:
+            req_samples = int(getattr(self.config, "batch_size", 0) or 0)
+        cur_plan = getattr(self.planner, "active_plan", None) if self.planner is not None else None
+        decision, pending_rec, obs = self.tier2_slack_controller.poll_pre_boundary_promotion(
+            step=step,
+            detector=self.slack_detector,
+            probe_timeout_s=float(getattr(planner_cfg, "tier2_live_stall_probe_s", 0.25)),
+            max_defer_steps=int(getattr(planner_cfg, "tier2_max_defer_steps", 16)),
+            dispatcher=self.dispatcher,
+            pending_grpo_groups=pending_groups,
+            consumed_grpo_group_ids=consumed_groups,
+            required_samples=req_samples,
+            n_samples_per_group=int(getattr(self.config, "n_samples", 1) or 1),
+            source_world_size=src_world,
+            current_plan=cur_plan,
+            **observe_kwargs,
+        )
+        if decision is not None and obs is not None:
+            self._active_slack_observation = obs
+        return decision, pending_rec, obs
+
     def _runtime_plan_already_applied(
         self,
         plan: GlobalResourcePlan,
         *,
         current_train_gpus: int,
     ) -> bool:
+        if self._needs_core_parallel_rebuild(plan):
+            return False
         planner_cfg = self.config.global_resource_planner
         if (
             planner_cfg.runtime_reconfigure_training

@@ -33,6 +33,22 @@ def _run_operation(engine, command, trainer=None):
         for revision in command.get("revisions", []):
             engine.release_elastic_state_snapshot(int(revision), **weight_args)
         return {}
+    if operation == "rebuild_core_parallelism":
+        target = dict(command["target"])
+        rebuild_fn = getattr(engine, "rebuild_core_parallelism", None)
+        if not callable(rebuild_fn):
+            raise RuntimeError("training engine does not support Tier-2 Core Pool parallelism rebuild")
+        receipt = rebuild_fn(
+            train_tp_size=int(target["tp"]),
+            train_pp_size=int(target.get("pp", 1)),
+            train_cp_size=int(target.get("cp", 1)),
+            train_ep_size=int(target.get("ep", 1)),
+            micro_batch_size=int(target.get("b_micro", getattr(engine, "micro_batch_size", 1))),
+            rebuild_checkpoint_dir=target.get("rebuild_checkpoint_dir"),
+        )
+        if trainer is not None and hasattr(trainer, "_on_core_parallelism_rebuilt"):
+            trainer._on_core_parallelism_rebuilt(target)
+        return dict(receipt or {})
     if operation == "publish":
         if trainer is None:
             raise RuntimeError("collective publication requires the live trainer")

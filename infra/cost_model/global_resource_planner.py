@@ -203,10 +203,13 @@ def bounded_update_time(
 
 @dataclass(frozen=True)
 class CoreRuntimeCapabilities:
-    """Fixed Core layout on the already initialized physical ranks.
+    """Core layout and Tier-2 rebuild capabilities on initialized physical ranks.
 
     Hybrid replicas use a separate process group and do not enlarge this rank
-    set. No capability is supplied to startup GRP, which may choose its size.
+    set. When ``rebuild_tp_dp`` / ``rebuild_pp`` / ``rebuild_cp_ep`` are enabled
+    by an engine supporting ``rebuild_core_parallelism``, Tier-2 Core Pool
+    reconstruction can rebuild internal ``(TP, EP, PP, CP, DP)`` parallelism
+    strategies inside a Pipeline Slack Window (§4.4, §7.4).
     """
     world_size: int
     tp: int
@@ -214,10 +217,22 @@ class CoreRuntimeCapabilities:
     cp: int
     ep: int
     dp: int
-    rebuild_tp_dp: bool = field(default=False, init=False)
+    rebuild_tp_dp: bool = False
+    rebuild_pp: bool = False
+    rebuild_cp_ep: bool = False
+    allow_physical_rank_resize: bool = False
+
+    @property
+    def supports_tier2_core_rebuild(self) -> bool:
+        return bool(
+            self.rebuild_tp_dp
+            or self.rebuild_pp
+            or self.rebuild_cp_ep
+            or self.allow_physical_rank_resize
+        )
 
     @classmethod
-    def from_engine(cls, engine):
+    def from_engine(cls, engine, *, planner_cfg=None):
         world = getattr(engine, "world_size", None)
         if not isinstance(world, int) or world < 1:
             return None
@@ -225,14 +240,42 @@ class CoreRuntimeCapabilities:
         state = getter() if callable(getter) else {}
         dimensions = {axis: int(state.get(f"train_{axis}",
             getattr(engine, f"train_{axis}_size", 1))) for axis in ("tp", "pp", "cp", "ep", "dp")}
-        return cls(world_size=world, **dimensions)
+        tier2_enabled = (
+            True
+            if planner_cfg is None
+            else bool(getattr(planner_cfg, "tier2_core_rebuild_enabled", True))
+        )
+        can_rebuild = tier2_enabled and callable(
+            getattr(engine, "rebuild_core_parallelism", None)
+        )
+        backend = str(state.get("backend", getattr(engine, "train_backend", "")))
+        supports_pp = can_rebuild and bool(
+            getattr(engine, "supports_pipeline_parallelism", backend != "megatron_core")
+        )
+        supports_cp_ep = can_rebuild and bool(
+            getattr(engine, "supports_cp_ep_rebuild", backend == "megatron_core")
+        )
+        allow_resize = bool(
+            planner_cfg is not None
+            and getattr(planner_cfg, "tier2_allow_physical_rank_resize", False)
+        )
+        return cls(
+            world_size=world,
+            rebuild_tp_dp=can_rebuild,
+            rebuild_pp=supports_pp,
+            rebuild_cp_ep=supports_cp_ep,
+            allow_physical_rank_resize=allow_resize,
+            **dimensions,
+        )
 
     def incompatibility(self, plan):
         topology = plan.train_config
-        if int(plan.train_gpus) != self.world_size:
+        if not self.allow_physical_rank_resize and int(plan.train_gpus) != self.world_size:
             return "physical_core_rank_set_changed"
-        for axis in ("pp", "cp", "ep"):
-            if int(getattr(topology, axis, 1)) != getattr(self, axis):
+        if not self.rebuild_pp and int(getattr(topology, "pp", 1)) != self.pp:
+            return "core_pp_rebuild_unsupported"
+        for axis in ("cp", "ep"):
+            if not self.rebuild_cp_ep and int(getattr(topology, axis, 1)) != getattr(self, axis):
                 return f"core_{axis}_rebuild_unsupported"
         if not self.rebuild_tp_dp and (int(topology.tp) != self.tp
                 or int(topology.dp) * int(getattr(topology, "ep", 1)) != self.dp):
@@ -243,7 +286,11 @@ class CoreRuntimeCapabilities:
         return {"physical_rank_count": self.world_size, "tp": self.tp, "pp": self.pp,
             "cp": self.cp, "ep": self.ep, "dp": self.dp,
             "rebuild_tp_dp": self.rebuild_tp_dp,
-            "physical_rank_resize": False, "source": "initialized_training_engine"}
+            "rebuild_pp": self.rebuild_pp,
+            "rebuild_cp_ep": self.rebuild_cp_ep,
+            "physical_rank_resize": self.allow_physical_rank_resize,
+            "supports_tier2_core_rebuild": self.supports_tier2_core_rebuild,
+            "source": "initialized_training_engine"}
 
 
 @dataclass
@@ -501,6 +548,7 @@ class GlobalResourcePlanner:
         rollout_train_imbalance_threshold: float = 1.25,
         elastic_hybrid_planning_enabled: bool = False,
         elastic_hybrid_signal_ttl_steps: int = 20,
+        tier2_persistence_steps: int = 2,
         verbose: bool = False,
     ):
         self.evaluator = evaluator
@@ -542,8 +590,11 @@ class GlobalResourcePlanner:
         self.elastic_hybrid_signal_ttl_steps = max(
             1, int(elastic_hybrid_signal_ttl_steps)
         )
+        self.tier2_persistence_steps = max(1, int(tier2_persistence_steps))
         self.verbose = verbose
         self.runtime_capabilities: CoreRuntimeCapabilities | None = None
+        self._tier2_persistent_drift_streak: int = 0
+        self._tier2_last_candidate_signature: tuple[Any, ...] | None = None
 
         self.optimizer = TwoLevelNestedOptimizer(
             cost_model=evaluator,
@@ -598,8 +649,19 @@ class GlobalResourcePlanner:
             rollout_train_imbalance_threshold=planner_cfg.runtime_rollout_train_imbalance_threshold,
             elastic_hybrid_planning_enabled=planner_cfg.elastic_hybrid_planning_enabled,
             elastic_hybrid_signal_ttl_steps=planner_cfg.elastic_hybrid_signal_ttl_steps,
+            tier2_persistence_steps=getattr(planner_cfg, "tier2_persistence_steps", 2),
             verbose=planner_cfg.verbose,
         )
+
+    def refresh_runtime_capabilities(self, engine: Any, planner_cfg: Any = None) -> CoreRuntimeCapabilities | None:
+        """Refresh cached Core capabilities after a Tier-2 Core Pool parallelism rebuild."""
+        self.runtime_capabilities = CoreRuntimeCapabilities.from_engine(
+            engine,
+            planner_cfg=planner_cfg,
+        )
+        self._tier2_persistent_drift_streak = 0
+        self._tier2_last_candidate_signature = None
+        return self.runtime_capabilities
 
     @property
     def active_plan(self) -> GlobalResourcePlan | None:
@@ -845,7 +907,8 @@ class GlobalResourcePlanner:
         waterlevel = getattr(config.global_resource_planner, "tp4_waterlevel_enabled", False)
         live_core = self.runtime_capabilities if waterlevel else None
         if (not waterlevel and self.runtime_capabilities is not None and self.elastic_hybrid_planning_enabled
-                and not explicit_repartition):
+                and not explicit_repartition
+                and not self.runtime_capabilities.supports_tier2_core_rebuild):
             costs = self._member_planning_costs(config, workload)
             current = self._build_current_plan(config, workload, costs=costs)
             signal = self._build_elastic_hybrid_signal(step=step, config=config,
@@ -995,9 +1058,10 @@ class GlobalResourcePlanner:
                     n_total_gpus=self.n_total_gpus, requests=workload,
                     B_global=config.batch_size,
                     allowed_train_tp=(self.allowed_train_tp if capabilities.rebuild_tp_dp else [capabilities.tp]),
-                    allowed_train_ep=[capabilities.ep], allowed_train_pp=[capabilities.pp],
+                    allowed_train_ep=(self.allowed_train_ep if capabilities.rebuild_cp_ep else [capabilities.ep]),
+                    allowed_train_pp=(self.allowed_train_pp if capabilities.rebuild_pp else [capabilities.pp]),
                     micro_batch_sizes=self.micro_batch_sizes,
-                    fixed_train_gpus=capabilities.world_size,
+                    fixed_train_gpus=(0 if capabilities.allow_physical_rank_resize else capabilities.world_size),
                     allocation_granularity_gpus=self.allocation_granularity_gpus,
                     min_train_gpus=self.min_train_gpus, min_rollout_gpus=self.min_rollout_gpus,
                     rollout_node_tp_pattern=list(config.global_resource_planner.rollout_node_tp_pattern or []),
@@ -1037,7 +1101,7 @@ class GlobalResourcePlanner:
         elastic_adjust = bool(
             elastic_signal is not None and elastic_signal.should_adjust
         )
-        resource_should = (
+        raw_resource_qualifies = (
             (not same_plan or force_runtime_reconfigure)
             and not (rejected and forced_candidate)
             and (
@@ -1046,17 +1110,73 @@ class GlobalResourcePlanner:
                 or (net_gain > 0.0 and gain_ratio >= self.min_gain_ratio)
             )
         )
+        # Two-tier hysteresis (§4.4): when Tier-1 EHP is active alongside Tier-2
+        # Core Pool rebuilds, transient single-window spikes are absorbed by EHP
+        # while persistent demand shifts across ``tier2_persistence_steps``
+        # consecutive evaluations trigger a Tier-2 Core/Rollout rebuild.
+        required_persistence = (
+            max(
+                1,
+                int(
+                    getattr(
+                        config.global_resource_planner,
+                        "tier2_persistence_steps",
+                        self.tier2_persistence_steps,
+                    )
+                    or 1
+                ),
+            )
+            if (not waterlevel and self.elastic_hybrid_planning_enabled and not forced_candidate and not force_runtime_reconfigure)
+            else 1
+        )
+        if raw_resource_qualifies:
+            tc = candidate.train_config
+            cand_sig = (
+                int(tc.tp),
+                int(getattr(tc, "ep", 1)),
+                int(tc.pp),
+                int(getattr(tc, "cp", 1)),
+                int(tc.dp),
+                tuple(candidate.rollout_tp_list),
+            )
+            if self._tier2_last_candidate_signature == cand_sig or self._tier2_last_candidate_signature is None:
+                self._tier2_persistent_drift_streak += 1
+            else:
+                self._tier2_persistent_drift_streak = max(1, self._tier2_persistent_drift_streak + 1)
+            self._tier2_last_candidate_signature = cand_sig
+        else:
+            self._tier2_persistent_drift_streak = 0
+            self._tier2_last_candidate_signature = None
+
+        persistence_satisfied = (
+            raw_resource_qualifies
+            and self._tier2_persistent_drift_streak >= required_persistence
+        )
+        candidate.metadata["tier2_persistence"] = {
+            "raw_qualifies": bool(raw_resource_qualifies),
+            "streak": int(self._tier2_persistent_drift_streak),
+            "required": int(required_persistence),
+            "satisfied": bool(persistence_satisfied),
+        }
+        resource_should = bool(persistence_satisfied)
+        if resource_should:
+            self._tier2_persistent_drift_streak = 0
+            self._tier2_last_candidate_signature = None
+
         should = resource_should or elastic_adjust
         reason = (
-            "elastic_hybrid_adjustment"
-            if elastic_adjust
-            else
             "forced_reconfigure"
-            if should and forced_candidate
+            if resource_should and forced_candidate
             else "forced_runtime_reconfigure"
-            if should and force_runtime_reconfigure
+            if resource_should and force_runtime_reconfigure
+            else "tier2_persistent_shift_reconfigure"
+            if (resource_should and self.elastic_hybrid_planning_enabled and required_persistence > 1)
             else "reconfigure"
-            if should
+            if resource_should
+            else "elastic_hybrid_adjustment"
+            if elastic_adjust
+            else "transient_drift_absorbed_by_tier1"
+            if (raw_resource_qualifies and not persistence_satisfied)
             else "same_plan"
             if same_plan
             else "gain_below_threshold"

@@ -664,6 +664,16 @@ class GlobalResourcePlannerConfig:
     per_step_async_snapshot_enabled: bool = True
     per_step_snapshot_max_retained: int = 2
     state_transfer_backend: str = "auto"  # auto (ibverbs RDMA if available else tcp) | rdma | tcp
+    tier2_core_rebuild_enabled: bool = True
+    tier2_defer_to_slack_window: bool = True
+    tier2_persistence_steps: int = 2
+    tier2_min_slack_window_s: float = 2.0
+    tier2_slack_absorption_ratio: float = 0.5
+    tier2_estimated_rebuild_cost_s: float = 10.0
+    tier2_live_stall_probe_s: float = 0.25
+    tier2_live_stall_threshold_s: float = 0.20
+    tier2_max_defer_steps: int = 16
+    tier2_allow_physical_rank_resize: bool = False
     native_rdma_max_bytes: int = 67108864
     hybrid_worker_mode: str = "megatron_core"
     hybrid_worker_config_path: str = ""
