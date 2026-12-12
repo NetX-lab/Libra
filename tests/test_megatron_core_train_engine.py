@@ -299,3 +299,32 @@ def test_tensor_parallel_logprobs_and_local_gradients_match_unsharded_vocab(tmp_
         _compare_vocab_shards, args=(f"file://{tmp_path / 'rendezvous'}", bounded),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("trans_b", [False, True])
+def test_pytorch_grouped_gemm_fallback_matches_per_expert_gemm_and_zero_token_grads(trans_b):
+    from RL_Framework.engine.megatron_core_attention import pytorch_grouped_gemm_fallback
+
+    torch.manual_seed(7)
+    batch_sizes = torch.tensor([3, 0, 2], dtype=torch.int64)
+    a = torch.randn((5, 8), dtype=torch.float32, requires_grad=True)
+    b_shape = (3, 6, 8) if trans_b else (3, 8, 6)
+    b = torch.randn(b_shape, dtype=torch.float32, requires_grad=True)
+    grad_out = torch.randn((5, 6), dtype=torch.float32)
+
+    out = pytorch_grouped_gemm_fallback(a, b, batch_sizes, trans_b=trans_b)
+    (out * grad_out).sum().backward()
+
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+    w0 = b_ref[0].T if trans_b else b_ref[0]
+    w2 = b_ref[2].T if trans_b else b_ref[2]
+    ref_out = torch.cat([a_ref[:3] @ w0, a_ref[3:] @ w2], dim=0)
+    (ref_out * grad_out).sum().backward()
+
+    torch.testing.assert_close(out, ref_out)
+    torch.testing.assert_close(a.grad, a_ref.grad)
+    torch.testing.assert_close(b.grad[0], b_ref.grad[0])
+    assert torch.count_nonzero(b.grad[1]) == 0
+    torch.testing.assert_close(b.grad[2], b_ref.grad[2])
+

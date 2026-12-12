@@ -171,6 +171,13 @@ class ModelArchConfig:
     num_activated_experts: int = 1
     expert_intermediate_size: int = 0
     shared_expert_intermediate_size: int = 0
+    routed_expert_params: float = 0.0
+    hc_mult: int = 1
+    kv_bytes_per_token: float = 0.0
+    swa_bytes_per_seq: float = 0.0
+    ep_by_tp: dict[int, int] | None = None
+    rollout_weight_dtype_bytes: float = 0.0
+    rollout_flops_multiplier: float = 1.0
 
     def __post_init__(self):
         if self.head_dim <= 0:
@@ -516,6 +523,9 @@ class GlobalResourcePlannerConfig:
     allowed_train_tp: list[int] = field(default_factory=list)
     allowed_train_ep: list[int] = field(default_factory=list)
     allowed_train_pp: list[int] = field(default_factory=list)
+    allowed_train_cp: list[int] = field(default_factory=list)
+    moe_ep_shares_tp_cp: bool = False
+    chunked_logprobs: bool = False
     train_comm_compute_ratio_threshold: float = float("inf")
     train_ep_comm_compute_ratio_threshold: float = float("inf")
     train_pipeline_bubble_ratio_threshold: float = 0.30
@@ -1046,7 +1056,11 @@ class AsyncRLConfig:
                     "megatron_optimizer_offload_fraction requires "
                     "megatron_optimizer_cpu_offload=true"
                 )
-            if self.train_pp_size != 1 and self.megatron_model_family != "deepseek_v4":
+            if (
+                self.train_pp_size != 1
+                and self.megatron_model_family != "deepseek_v4"
+                and not self.global_resource_planner.moe_ep_shares_tp_cp
+            ):
                 raise ValueError(
                     "MegatronCoreTrainEngine currently requires train_pp_size=1"
                 )
@@ -1065,9 +1079,20 @@ class AsyncRLConfig:
             # slots and keeps the same pipeline groups.
             expert_slots = self.train_dp_size
             expert_axis = "train_dp_size"
-            if self.megatron_model_family == "deepseek_v4":
-                expert_slots *= self.train_cp_size
-                expert_axis = "DP × CP"
+            if (
+                self.megatron_model_family == "deepseek_v4"
+                or self.global_resource_planner.moe_ep_shares_tp_cp
+            ):
+                expert_slots = (
+                    self.train_tp_size * self.train_dp_size * self.train_cp_size
+                    if self.expert_tensor_parallel_size == 1
+                    else self.train_dp_size * self.train_cp_size
+                )
+                expert_axis = (
+                    "TP × DP × CP"
+                    if self.expert_tensor_parallel_size == 1
+                    else "DP × CP"
+                )
             if expert_slots % self.train_ep_size != 0:
                 raise ValueError(
                     f"train_ep_size must divide {expert_axis}: "
