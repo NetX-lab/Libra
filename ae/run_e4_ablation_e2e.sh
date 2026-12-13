@@ -82,7 +82,7 @@ assert cfg.n_total_gpus == 16, f'Expected 16-GPU config, got {cfg.n_total_gpus}'
 esac
 
 echo "[E4] Generating Fig. 7 & Fig. 9 plots..."
-PLOT_ARGS=(--output-dir "$OUT_DIR" --reference-csv "$REPO_ROOT/examples/r2e_qwen3_14b_waterlevel/reference-updates.csv")
+PLOT_ARGS=(--output-dir "$OUT_DIR" --run-dir "$RUN_DIR" --reference-csv "$REPO_ROOT/examples/r2e_qwen3_14b_waterlevel/reference-updates.csv")
 if [[ -f "$OUT_DIR/grp_summary.json" ]]; then
   PLOT_ARGS+=(--grp-json "$OUT_DIR/grp_summary.json")
 fi

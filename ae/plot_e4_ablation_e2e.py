@@ -6,12 +6,45 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 from pathlib import Path
+
+
+def _load_live_heldout_evals(run_dir: Path | None) -> tuple[list[int], list[float]]:
+    """Load real held-out evaluation checkpoints from <run_dir>/logs/eval/heldout-step-*.json."""
+    if not run_dir:
+        return [], []
+    eval_dir = run_dir / "logs" / "eval"
+    if not eval_dir.is_dir():
+        return [], []
+
+    points: list[tuple[int, float]] = []
+    for path in eval_dir.glob("heldout-step-*.json"):
+        m = re.search(r"heldout-step-(\d+)\.json$", path.name)
+        if not m:
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        step = int(data.get("version", m.group(1)))
+        mean_val = None
+        for key in ("reward_mean", "mean_reward", "heldout_reward_mean", "mean"):
+            if key in data and data[key] is not None:
+                mean_val = float(data[key])
+                break
+        if mean_val is None and isinstance(data.get("rows"), list) and data["rows"]:
+            vals = [float(r["reward"]) for r in data["rows"] if "reward" in r]
+            if vals:
+                mean_val = sum(vals) / len(vals)
+        if mean_val is not None:
+            points.append((step, mean_val))
+
+    points.sort(key=lambda item: item[0])
+    return [p[0] for p in points], [p[1] for p in points]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Plot E4 ablation & 16-GPU convergence")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--grp-json", type=Path, default=None)
     parser.add_argument("--reference-csv", type=Path, default=None)
     parser.add_argument("--no-plot", action="store_true")
@@ -38,8 +71,11 @@ def main() -> int:
                 summary_lines.append(f"| `{name}` | {w:.2f} | {tp:.1f} | {spd:.3f}x |")
             summary_lines.append("")
 
-    ref_updates, ref_rewards = [], []
-    if args.reference_csv and args.reference_csv.exists():
+    updates, rewards = _load_live_heldout_evals(args.run_dir)
+    source_label = "Live Run (logs/eval/heldout-step-*.json)"
+
+    if not rewards and args.reference_csv and args.reference_csv.exists():
+        source_label = "Reference CSV (Pre-recorded 16xA800 Run)"
         with args.reference_csv.open("r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
@@ -47,15 +83,17 @@ def main() -> int:
                 rew = row.get("heldout_reward_mean") or row.get("reward_mean") or row.get("reward")
                 if upd is not None and rew not in (None, "", "nan"):
                     try:
-                        ref_updates.append(int(float(upd)))
-                        ref_rewards.append(float(rew))
+                        updates.append(int(float(upd)))
+                        rewards.append(float(rew))
                     except ValueError:
                         pass
-        if ref_rewards:
-            summary_lines.append(
-                f"- 16-GPU Qwen3-14B R2E-Gym Reference Convergence: {len(ref_rewards)} checkpoints, "
-                f"initial reward `{ref_rewards[0]:.4f}` -> final reward `{ref_rewards[-1]:.4f}`."
-            )
+
+    if rewards:
+        summary_lines.append(
+            f"- 16-GPU Qwen3-14B R2E-Gym Convergence [{source_label}]: "
+            f"{len(rewards)} checkpoints (steps {updates[0]}..{updates[-1]}), "
+            f"initial reward `{rewards[0]:.4f}` -> final reward `{rewards[-1]:.4f}`."
+        )
 
     (args.output_dir / "e4_summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
 
@@ -66,21 +104,26 @@ def main() -> int:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # Fig 7 / 16-GPU reference convergence curve
-    if ref_rewards:
-        fig, ax = plt.subplots(figsize=(6.0, 3.8))
-        ax.plot(ref_updates, ref_rewards, marker="o", color="#dc2626", linewidth=2.0, label="Libra (16x GPU Qwen3-14B)")
+    if rewards:
+        fig, ax = plt.subplots(figsize=(6.2, 3.8))
+        ax.plot(
+            updates,
+            rewards,
+            marker="o",
+            color="#dc2626",
+            linewidth=2.0,
+            label=f"Libra ({source_label})",
+        )
         ax.set_xlabel("Training Update Step")
         ax.set_ylabel("Held-out Task Reward")
         ax.set_title("E4: 16-GPU Qwen3-14B End-to-End Reward Convergence")
         ax.grid(True, linestyle="--", alpha=0.35)
-        ax.legend()
+        ax.legend(fontsize=8.5)
         fig.tight_layout()
         fig.savefig(args.output_dir / "fig7_e2e_convergence.png", dpi=180)
         fig.savefig(args.output_dir / "fig7_e2e_convergence.pdf")
         plt.close(fig)
 
-    # Fig 9 / GRP ablation bar chart
     if grp_exec:
         fig, ax = plt.subplots(figsize=(6.2, 3.8))
         names = list(grp_exec.keys())
