@@ -61,7 +61,7 @@ class InstanceConfig:
     assigned_requests: list[RequestInfo] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(unsafe_hash=True)
 class TrainParallelConfig:
     """Train parallel config implementation."""
     tp: int = 1
@@ -71,10 +71,24 @@ class TrainParallelConfig:
     b_micro: int = 4       # micro batch size
     zero_level: int = 2
     cp: int = 1
+    etp: int = 1
+    ep_shares_tp_cp: bool = False
 
     @property
     def n_gpus(self) -> int:
+        if self.ep_shares_tp_cp:
+            return self.tp * self.pp * self.cp * self.dp
         return self.tp * self.ep * self.pp * self.cp * self.dp
+
+    @property
+    def data_parallel_degree(self) -> int:
+        return self.dp if self.ep_shares_tp_cp else self.ep * self.dp
+
+    @property
+    def expert_dp_degree(self) -> int:
+        if self.ep_shares_tp_cp:
+            return max(1, (self.tp * self.cp * self.dp) // max(1, self.etp * self.ep))
+        return self.dp
 
 
 @dataclass
@@ -280,6 +294,12 @@ class RolloutCostModel:
         max_queue_limit: int = 256,
         effective_num_params: float | None = None,
         calibration: dict | None = None,
+        routed_expert_params: float = 0.0,
+        ep_by_tp: dict[int, int] | None = None,
+        kv_bytes_per_token: float = 0.0,
+        swa_bytes_per_seq: float = 0.0,
+        weight_dtype_bytes: float = 0.0,
+        flops_multiplier: float = 1.0,
         polynomial_profiles: dict[str | int, Any] | None = None,
     ):
         self.P = num_params
@@ -289,6 +309,12 @@ class RolloutCostModel:
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
         self.dtype_bytes = dtype_bytes
+        self.weight_dtype_bytes = (
+            float(weight_dtype_bytes)
+            if weight_dtype_bytes and weight_dtype_bytes > 0
+            else float(dtype_bytes)
+        )
+        self.flops_multiplier = max(float(flops_multiplier), 1e-6)
         self.flops_peak = flops_peak
         self.mem_bw = mem_bw
         self.mem_capacity = mem_capacity
@@ -300,6 +326,10 @@ class RolloutCostModel:
         self.act_workspace = act_workspace_bytes
         self.max_queue_limit = max_queue_limit
         self.calibration = dict(calibration or {})
+        self.routed_expert_params = max(0.0, float(routed_expert_params))
+        self.ep_by_tp = {int(k): max(1, int(v)) for k, v in (ep_by_tp or {}).items()}
+        self.kv_bytes_per_token = max(0.0, float(kv_bytes_per_token))
+        self.swa_bytes_per_seq = max(0.0, float(swa_bytes_per_seq))
         self.polynomial_profiles: dict[str, dict[str, Any] | RolloutOperatorPolynomialProfile] = {
             str(k): v for k, v in (polynomial_profiles or {}).items()
         }
@@ -309,20 +339,39 @@ class RolloutCostModel:
     # ========================================================================
 
     def compute_token_kv_bytes(self, tp: int) -> float:
-        """KV bytes per token on one TP worker, including replicated heads."""
+        """KV bytes per token on one TP worker, including compressed MLA."""
+        if self.kv_bytes_per_token > 0:
+            shard = 1 if self.n_kv_heads <= 1 else min(self.n_kv_heads, max(1, tp))
+            return self.kv_bytes_per_token / shard
         kv_heads_per_gpu = max(1, math.ceil(self.n_kv_heads / tp))
         return 2.0 * self.n_layers * kv_heads_per_gpu * self.head_dim * self.dtype_bytes
 
     def compute_kv_pool(self, tp: int) -> float:
-        """Aggregate KV bytes for the instance; workspace is instance-wide."""
+        """Aggregate KV bytes for the instance; supports MoE EP across DP ranks."""
         total_mem = tp * self.mem_capacity
-        weights_total = self.P * self.dtype_bytes
+        if self.routed_expert_params > 0 and self.ep_by_tp.get(int(tp), int(tp)) > 1:
+            ep = self.ep_by_tp.get(int(tp), int(tp))
+            p_routed = min(self.P, self.routed_expert_params)
+            p_dense = max(0.0, self.P - p_routed)
+            weights_per_gpu = (p_dense / max(tp, 1) + p_routed / max(ep, 1)) * self.weight_dtype_bytes
+            weights_total = tp * weights_per_gpu
+        else:
+            weights_total = self.P * self.weight_dtype_bytes
         kv_pool = total_mem - weights_total - self.act_workspace
         return max(kv_pool, 0.0)
 
     def compute_token_capacity(self, tp: int) -> int:
         """Compute token capacity."""
         kv_pool = self.compute_kv_pool(tp)
+        if self.kv_bytes_per_token > 0 or self.routed_expert_params > 0:
+            s_token_kv = self.compute_token_kv_bytes(tp)
+            if s_token_kv <= 0:
+                return 0
+            kv_pool_per_gpu = max(
+                0.0,
+                (kv_pool / max(tp, 1)) * (1.0 - self.kv_frag_rate) - self.swa_bytes_per_seq,
+            )
+            return int(kv_pool_per_gpu / s_token_kv)
         # Every logical token occupies a shard on each TP worker. Both
         # numerator and denominator must describe the whole instance.
         s_token_kv = tp * self.compute_token_kv_bytes(tp)
@@ -349,6 +398,7 @@ class RolloutCostModel:
         effective_flops = (
             tp_eff
             * float(self.flops_peak)
+            * float(self.flops_multiplier)
             * max(float(self.prefill_mfu), 1e-6)
         )
         eta_lin_pre = linear_flops_per_tok_layer / effective_flops
@@ -357,7 +407,7 @@ class RolloutCostModel:
 
         effective_bw = float(self.mem_bw) * max(float(self.decode_bw_util), 1e-6)
         weights_per_gpu_layer = (
-            float(self.P_active) * float(self.dtype_bytes) / tp_eff
+            float(self.P_active) * float(self.weight_dtype_bytes) / tp_eff
         ) / n_layers
         s_token_kv_layer = float(self.compute_token_kv_bytes(tp_eff)) / n_layers
 
@@ -727,6 +777,12 @@ class TrainingCostModel:
         is_moe: bool = False,
         num_experts: int = 1,
         num_activated_experts: int = 1,
+        routed_expert_params: float = 0.0,
+        hc_mult: int = 1,
+        optimizer_cpu_offload: bool = False,
+        main_grads_dtype_bytes: int = 2,
+        chunked_logprobs: bool = False,
+        full_recompute: bool = True,
     ):
         self.P = num_params
         self.P_active = effective_num_params or num_params
@@ -770,6 +826,12 @@ class TrainingCostModel:
         self.is_moe = bool(is_moe)
         self.num_experts = max(1, int(num_experts))
         self.num_activated_experts = max(1, int(num_activated_experts))
+        self.routed_expert_params = max(0.0, float(routed_expert_params))
+        self.hc_mult = max(1, int(hc_mult))
+        self.optimizer_cpu_offload = bool(optimizer_cpu_offload)
+        self.main_grads_dtype_bytes = max(2, int(main_grads_dtype_bytes))
+        self.chunked_logprobs = bool(chunked_logprobs)
+        self.full_recompute = bool(full_recompute)
 
 
 
@@ -778,42 +840,72 @@ class TrainingCostModel:
     ) -> float:
         """Estimate memory per gpu."""
         tp, ep, pp, dp = config.tp, config.ep, config.pp, config.dp
+        cp = max(1, config.cp)
+        etp = max(1, getattr(config, "etp", 1))
         P = self.P
 
-        if config.zero_level >= 2:
-            shard = max(tp * ep * pp * dp, 1)
-            tp_pp = max(tp * ep * pp, 1)
+        if self.is_moe and self.routed_expert_params > 0:
+            P_routed = min(P, self.routed_expert_params)
+            P_dense = max(0.0, P - P_routed)
+            P_local_dense = P_dense / max(tp * pp, 1)
+            P_local_routed = P_routed / max(etp * ep * pp, 1)
+            P_local = P_local_dense + P_local_routed
+            m_weight = 2.0 * P_local
+            m_grad = float(self.main_grads_dtype_bytes) * P_local
+            if self.optimizer_cpu_offload:
+                m_opt = 0.0
+            else:
+                dense_opt_shard = max(dp * cp, 1) if config.zero_level >= 1 else 1
+                expert_opt_shard = config.expert_dp_degree if config.zero_level >= 1 else 1
+                m_opt = 12.0 * (P_local_dense / dense_opt_shard + P_local_routed / expert_opt_shard)
+            m_fsdp_transient = 0.0
+        elif config.zero_level >= 2:
+            ep_factor = 1 if config.ep_shares_tp_cp else ep
+            shard = max(tp * ep_factor * pp * cp * dp, 1)
+            tp_pp = max(tp * ep_factor * pp, 1)
             m_weight = 2.0 * P / shard
             # Adam keeps FP32 master weights plus two FP32 moments. ZeRO/FSDP
             # shards those 12 bytes/parameter; counting only a BF16-sized state
             # materially underestimates the planner's feasibility boundary.
-            m_opt = 12.0 * P / shard
-            m_grad = 2.0 * P / shard
+            m_opt = 0.0 if self.optimizer_cpu_offload else 12.0 * P / shard
+            m_grad = float(self.main_grads_dtype_bytes) * P / shard
             # FSDP all-gathers full layer shards during compute and PyTorch
             # keeps allocator/cache headroom around optimizer.step().
             m_fsdp_transient = 0.3 * 2.0 * P / tp_pp
             if P >= 20.0e9:
                 m_fsdp_transient += 12.0e9
         else:
-            tp_pp = max(tp * ep * pp, 1)
+            ep_factor = 1 if config.ep_shares_tp_cp else ep
+            tp_pp = max(tp * ep_factor * pp, 1)
             m_weight = 2.0 * P / tp_pp
-            if config.zero_level >= 1:
-                m_opt = 12.0 * P / max(tp * ep * pp * dp, 1)
+            if self.optimizer_cpu_offload:
+                m_opt = 0.0
+            elif config.zero_level >= 1:
+                m_opt = 12.0 * P / max(tp * ep_factor * pp * cp * dp, 1)
             else:
                 m_opt = 12.0 * P / tp_pp
-            m_grad = 2.0 * P / tp_pp
+            m_grad = float(self.main_grads_dtype_bytes) * P / tp_pp
             m_fsdp_transient = 0.0
 
-
-        # M_act = b_micro * L * d / TP * (n_layers / PP) * bytes_per_element
+        L_eff = max(L, self.max_seq_length)
+        L_cp = max(1, math.ceil(L_eff / cp))
+        L_sp_cp = max(1, math.ceil(L_eff / max(tp * cp, 1)))
         layers_per_pp = self.n_layers / max(pp, 1)
-        m_act = b_micro * L * self.d_model * self.dtype_bytes * layers_per_pp / tp
+        if self.full_recompute and self.is_moe and self.routed_expert_params > 0:
+            m_boundary = b_micro * L_sp_cp * self.d_model * self.hc_mult * self.dtype_bytes * layers_per_pp
+            m_attn_recomp = b_micro * L_cp * self.d_model * (64.0 * self.dtype_bytes) / tp
+            m_moe_recomp = b_micro * L_cp * self.d_model * (4.5 * self.num_activated_experts * self.dtype_bytes) / etp
+            m_act = m_boundary + m_attn_recomp + m_moe_recomp
+        else:
+            # M_act = b_micro * L / CP * d / TP * (n_layers / PP) * bytes_per_element
+            m_act = b_micro * L_cp * self.d_model * self.dtype_bytes * layers_per_pp / tp
 
         total = m_weight + m_opt + m_grad + m_fsdp_transient + m_act + self.workspace
         if self.recompute_logprobs:
+            seq_for_logits = min(2048, L_cp) if self.chunked_logprobs else L_cp
             recompute = estimate_recompute_logprobs_memory(
                 batch_size=min(b_micro, self.recompute_micro_batch_size),
-                sequence_length=max(L, self.max_seq_length),
+                sequence_length=seq_for_logits,
                 vocab_size=self.vocab_size,
                 tensor_parallel_size=tp,
                 logits_dtype_bytes=self.recompute_logits_dtype_bytes,
@@ -851,60 +943,96 @@ class TrainingCostModel:
         """Compute pp comm."""
         if config.pp <= 1:
             return 0.0
-        s_activation = config.b_micro * L * self.d_model * self.dtype_bytes
+        L_sp_cp = max(1, L // max(1, config.tp * config.cp)) if config.cp > 1 else L
+        s_activation = config.b_micro * L_sp_cp * self.d_model * self.hc_mult * self.dtype_bytes
         return s_activation / self.bw_inter + self.latency_inter
 
     def compute_dp_comm(self, config: TrainParallelConfig) -> float:
-        """Compute dp comm."""
-        data_parallel_degree = config.ep * config.dp
-        if data_parallel_degree <= 1:
+        """Compute DP gradient collective communication time."""
+        data_parallel_degree = config.data_parallel_degree
+        expert_dp_degree = config.expert_dp_degree
+        has_routed_split = bool(self.is_moe and self.routed_expert_params > 0)
+        if data_parallel_degree <= 1 and (not has_routed_split or expert_dp_degree <= 1):
             return 0.0
 
-        grad_per_rank = 2.0 * self.P / (config.tp * config.ep * config.pp)
-        s_grad_chunk = grad_per_rank
-
-
-        tp_pp_per_node = config.tp * config.ep * config.pp
-        if tp_pp_per_node <= self.gpus_per_node:
-
-            bw = self.bw_inter
-        else:
+        ep = 1 if config.ep_shares_tp_cp else config.ep
+        replica_gpus = config.tp * ep * config.pp * max(1, config.cp)
+        total_train_gpus = max(config.n_gpus, replica_gpus * max(1, data_parallel_degree))
+        # DP collectives stay intra-node only when all participating training
+        # GPUs (across all DP replicas) fit within a single physical node;
+        # whenever a single replica exceeds one node or DP replicas span across
+        # multiple nodes, DP gradient synchronization traverses inter-node links.
+        if replica_gpus <= self.gpus_per_node and total_train_gpus <= self.gpus_per_node:
             bw = self.bw_intra
+        else:
+            bw = self.bw_inter
 
+        if has_routed_split:
+            etp = max(1, getattr(config, "etp", 1))
+            p_routed = min(self.P, self.routed_expert_params)
+            p_dense = max(0.0, self.P - p_routed)
+            dense_vol = (
+                ((data_parallel_degree - 1) / data_parallel_degree)
+                * (2.0 * p_dense / max(config.tp * config.pp, 1))
+                if data_parallel_degree > 1
+                else 0.0
+            )
+            routed_vol = (
+                ((expert_dp_degree - 1) / expert_dp_degree)
+                * (2.0 * p_routed / max(etp * config.ep * config.pp, 1))
+                if expert_dp_degree > 1
+                else 0.0
+            )
+            return (dense_vol + routed_vol) / bw
+
+        grad_per_rank = 2.0 * self.P / max(config.tp * ep * config.pp, 1)
         return (
             (data_parallel_degree - 1)
             / data_parallel_degree
-            * s_grad_chunk
+            * grad_per_rank
             / bw
         )
+
+    def compute_cp_comm(self, config: TrainParallelConfig, L: int) -> float:
+        """Approximate kvallgather_cp_algo AllGather/ReduceScatter per layer."""
+        cp = max(1, config.cp)
+        if cp <= 1:
+            return 0.0
+        kv_bytes = config.b_micro * max(1, L) * (self.head_dim + 128) * self.dtype_bytes
+        bw = self.bw_intra if (config.tp * cp) <= self.gpus_per_node else self.bw_inter
+        return ((cp - 1) / cp) * kv_bytes / bw + self.latency_inter
 
     def compute_ep_comm(self, config: TrainParallelConfig, L: int) -> float:
         """Approximate one MoE dispatch/combine All-to-All for a micro-batch."""
         if not self.is_moe or config.ep <= 1:
             return 0.0
-        token_bytes = config.b_micro * max(1, L) * self.d_model * self.dtype_bytes
+        L_cp = max(1, L // max(1, config.cp))
+        token_bytes = config.b_micro * L_cp * self.d_model * self.dtype_bytes
         active_fraction = min(1.0, self.num_activated_experts / self.num_experts)
         volume = 2.0 * (config.ep - 1) / config.ep * token_bytes
-        bandwidth = self.bw_intra if config.tp * config.ep <= self.gpus_per_node else self.bw_inter
+        ep_ranks = config.ep if config.ep_shares_tp_cp else config.tp * config.ep
+        bandwidth = self.bw_intra if ep_ranks <= self.gpus_per_node else self.bw_inter
         return volume * max(active_fraction, 1.0 / config.ep) / bandwidth
 
 
 
-    def compute_pure_mlp_time(self, L: int, b_micro: int, tp: int, is_bwd: bool = False) -> float:
+    def compute_pure_mlp_time(self, L: int, b_micro: int, tp: int, is_bwd: bool = False, cp: int = 1) -> float:
         """Compute pure mlp time."""
         if is_bwd:
             alpha, beta = self.alpha_mlp_bwd, self.beta_mlp_bwd
         else:
             alpha, beta = self.alpha_mlp_fwd, self.beta_mlp_fwd
-        return (alpha * L + beta) * b_micro / max(tp, 1)
+        L_cp = max(1, L // max(1, cp))
+        return (alpha * L_cp + beta) * b_micro / max(tp, 1)
 
-    def compute_pure_attn_time(self, L: int, b_micro: int, tp: int, is_bwd: bool = False) -> float:
+    def compute_pure_attn_time(self, L: int, b_micro: int, tp: int, is_bwd: bool = False, cp: int = 1) -> float:
         """Compute pure attn time."""
         if is_bwd:
             alpha, beta, gamma = self.alpha_attn_bwd, self.beta_attn_bwd, self.gamma_attn_bwd
         else:
             alpha, beta, gamma = self.alpha_attn_fwd, self.beta_attn_fwd, self.gamma_attn_fwd
-        return (alpha * L * L + beta * L + gamma) * b_micro / max(tp, 1)
+        L_cp = max(1, L // max(1, cp))
+        return (alpha * L_cp * L + beta * L_cp + gamma) * b_micro / max(tp, 1)
 
     def compute_actual_op_time(self, t_pure: float, is_compute_bound: bool, bg_bw_ratio: float) -> float:
         """Compute actual op time."""
@@ -924,29 +1052,30 @@ class TrainingCostModel:
 
     def compute_stage_fwd_time(self, L: int, config: TrainParallelConfig) -> float:
         """Compute stage fwd time."""
-        tp, pp = config.tp, config.pp
+        tp, pp, cp = config.tp, config.pp, max(1, config.cp)
         b_micro = config.b_micro
         layers_per_pp = self.n_layers // max(pp, 1)
         bg_ratio = self._determine_bg_bw_ratio(config)
 
 
-        t_attn = self.compute_pure_attn_time(L, b_micro, tp, is_bwd=False)
-        t_mlp = self.compute_pure_mlp_time(L, b_micro, tp, is_bwd=False)
+        t_attn = self.compute_pure_attn_time(L, b_micro, tp, is_bwd=False, cp=cp)
+        t_mlp = self.compute_pure_mlp_time(L, b_micro, tp, is_bwd=False, cp=cp)
 
 
         t_attn_actual = self.compute_actual_op_time(t_attn, is_compute_bound=True, bg_bw_ratio=bg_ratio)
         t_mlp_actual = self.compute_actual_op_time(t_mlp, is_compute_bound=True, bg_bw_ratio=bg_ratio)
 
 
-        t_tp_per_layer = self.compute_tp_comm(tp, b_micro, L)
-
+        L_cp = max(1, L // cp)
+        t_tp_per_layer = self.compute_tp_comm(tp, b_micro, L_cp)
+        t_cp_per_layer = self.compute_cp_comm(config, L)
         t_ep_per_layer = self.compute_ep_comm(config, L)
-        t_per_layer = t_attn_actual + t_mlp_actual + t_tp_per_layer + t_ep_per_layer
+        t_per_layer = t_attn_actual + t_mlp_actual + t_tp_per_layer + t_cp_per_layer + t_ep_per_layer
         return layers_per_pp * t_per_layer
 
     def compute_stage_bwd_time(self, L: int, config: TrainParallelConfig) -> float:
         """Compute stage bwd time."""
-        tp, pp = config.tp, config.pp
+        tp, pp, cp = config.tp, config.pp, max(1, config.cp)
         b_micro = config.b_micro
         layers_per_pp = self.n_layers // max(pp, 1)
         bg_ratio = self._determine_bg_bw_ratio(config)
@@ -954,14 +1083,14 @@ class TrainingCostModel:
         bg_ratio_bwd = min(bg_ratio * 1.5, 0.8)
 
 
-        t_attn_recomp = self.compute_pure_attn_time(L, b_micro, tp, is_bwd=False)
+        t_attn_recomp = self.compute_pure_attn_time(L, b_micro, tp, is_bwd=False, cp=cp)
         t_attn_recomp_actual = self.compute_actual_op_time(
             t_attn_recomp, is_compute_bound=True, bg_bw_ratio=bg_ratio_bwd
         )
 
 
-        t_attn_bwd = self.compute_pure_attn_time(L, b_micro, tp, is_bwd=True)
-        t_mlp_bwd = self.compute_pure_mlp_time(L, b_micro, tp, is_bwd=True)
+        t_attn_bwd = self.compute_pure_attn_time(L, b_micro, tp, is_bwd=True, cp=cp)
+        t_mlp_bwd = self.compute_pure_mlp_time(L, b_micro, tp, is_bwd=True, cp=cp)
 
         t_attn_bwd_actual = self.compute_actual_op_time(
             t_attn_bwd, is_compute_bound=True, bg_bw_ratio=bg_ratio_bwd
@@ -971,14 +1100,16 @@ class TrainingCostModel:
         )
 
 
-        t_tp_per_layer = self.compute_tp_comm(tp, b_micro, L)
-
+        L_cp = max(1, L // cp)
+        t_tp_per_layer = self.compute_tp_comm(tp, b_micro, L_cp)
+        t_cp_per_layer = 2.0 * self.compute_cp_comm(config, L)
         t_ep_per_layer = self.compute_ep_comm(config, L)
         t_per_layer = (
             t_attn_recomp_actual
             + t_attn_bwd_actual
             + t_mlp_bwd_actual
             + t_tp_per_layer
+            + t_cp_per_layer
             + t_ep_per_layer
         )
         return layers_per_pp * t_per_layer
@@ -1100,10 +1231,12 @@ class TrainingCostModel:
         config: TrainParallelConfig,
         B_global: int,
         L: int | list[int],
+        *,
+        single_replica: bool = False,
     ) -> tuple[float, dict]:
         """Compute iteration time."""
         tp, ep, pp, dp = config.tp, config.ep, config.pp, config.dp
-        data_parallel_degree = ep * dp
+        data_parallel_degree = 1 if single_replica else max(1, config.data_parallel_degree)
         b_micro = config.b_micro
 
         representative = self._representative_lengths(L, max(1, B_global))
@@ -1133,7 +1266,7 @@ class TrainingCostModel:
         )
 
 
-        t_dp = self.compute_dp_comm(config)
+        t_dp = 0.0 if single_replica else self.compute_dp_comm(config)
 
         overlap_factor = 0.5 if pp > 1 else 0.3
         t_dp_exposed = t_dp * (1.0 - overlap_factor)
@@ -1175,6 +1308,10 @@ class CostModel:
         recompute_logits_dtype_bytes: int = 4,
         recompute_workspace_factor: float = 1.5,
         memory_safety_margin_bytes: float = 0.0,
+        optimizer_cpu_offload: bool = False,
+        main_grads_dtype_bytes: int = 2,
+        chunked_logprobs: bool = False,
+        full_recompute: bool = True,
     ):
         from RL_Framework.config import HardwareConfig, ModelArchConfig, ProfilingConfig
 
@@ -1204,6 +1341,12 @@ class CostModel:
             kv_frag_rate=prof.kv_frag_rate,
             act_workspace_bytes=prof.act_workspace_bytes,
             effective_num_params=ma.effective_num_params,
+            routed_expert_params=getattr(ma, "routed_expert_params", 0.0),
+            ep_by_tp=getattr(ma, "ep_by_tp", None),
+            kv_bytes_per_token=getattr(ma, "kv_bytes_per_token", 0.0),
+            swa_bytes_per_seq=getattr(ma, "swa_bytes_per_seq", 0.0),
+            weight_dtype_bytes=getattr(ma, "rollout_weight_dtype_bytes", 0.0),
+            flops_multiplier=getattr(ma, "rollout_flops_multiplier", 1.0),
             polynomial_profiles=getattr(prof, "rollout_polynomials", None),
         )
 
@@ -1249,6 +1392,12 @@ class CostModel:
             is_moe=ma.is_moe,
             num_experts=ma.num_experts,
             num_activated_experts=ma.num_activated_experts,
+            routed_expert_params=getattr(ma, "routed_expert_params", 0.0),
+            hc_mult=getattr(ma, "hc_mult", 1),
+            optimizer_cpu_offload=optimizer_cpu_offload,
+            main_grads_dtype_bytes=main_grads_dtype_bytes,
+            chunked_logprobs=chunked_logprobs,
+            full_recompute=full_recompute,
         )
 
         self.hw = hw
@@ -1295,7 +1444,7 @@ class CostModel:
         """Full training sequence, anchor, optimizer and communication path."""
         seconds, details = self.training_model.compute_iteration_time(config, B_global, L)
         calibration = self.calibration.get("training", {})
-        data_parallel_degree = max(1, config.dp * config.ep)
+        data_parallel_degree = max(1, config.data_parallel_degree)
         compute_scale = float(calibration.get("compute_scale", 1.0))
         anchor_scale = float(calibration.get("anchor_scale", 1.0))
         optimizer = float(calibration.get("optimizer_s", 0.0))
@@ -1352,7 +1501,7 @@ class CostModel:
 
         # The trainer assigns whole groups to every existing Core DP rank
         # and then to the active Hybrid replicas.
-        core_replicas = core.dp * core.ep
+        core_replicas = max(1, core.data_parallel_degree)
         counts = complete_group_sample_counts(B_global, group_size, core_replicas + hybrids)
         representative = self.training_model._representative_lengths(lengths, B_global)
         calibration = self.calibration.get("training", {})
@@ -1369,7 +1518,12 @@ class CostModel:
             if not count:
                 participants.append({"samples": 0, "compute_s": 0.0, "anchor_s": 0.0})
                 continue
-            compute, _ = self.training_model.compute_iteration_time(shape, count, samples)
+            compute, _ = self.training_model.compute_iteration_time(
+                shape,
+                count,
+                samples,
+                single_replica=True,
+            )
             anchor = 0.0
             if self.recompute_logprobs:
                 anchor_shape = replace(shape, b_micro=self.recompute_micro_batch_size)

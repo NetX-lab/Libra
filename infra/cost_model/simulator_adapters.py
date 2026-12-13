@@ -449,6 +449,16 @@ class HybridSimulatorCostModel:
             memory_safety_margin_bytes=float(
                 self.planner_config.memory_budget_safety_margin_bytes
             ),
+            optimizer_cpu_offload=bool(
+                getattr(config, "megatron_optimizer_cpu_offload", False)
+            ),
+            main_grads_dtype_bytes=(
+                4 if bool(getattr(config, "megatron_grad_reduce_in_fp32", False)) else 2
+            ),
+            chunked_logprobs=(
+                bool(getattr(config, "megatron_model_family", "") == "deepseek_v4")
+                or bool(getattr(self.planner_config, "chunked_logprobs", False))
+            ),
         )
         self.train_backend = (self.planner_config.train_backend or "analytic").lower()
         self.rollout_backend = (

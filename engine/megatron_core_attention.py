@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import math
+import types
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
-from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.module import MegatronModule
+try:
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.module import MegatronModule
+except ImportError:  # pragma: no cover - CPU/CI environments without MCore
+    AttnMaskType = types.SimpleNamespace(causal="causal")
+    MegatronModule = torch.nn.Module
 
 
 class TorchSequenceParallelNorm:
@@ -51,8 +56,46 @@ class TorchSequenceParallelNorm:
         return norm
 
 
+def pytorch_grouped_gemm_fallback(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    batch_sizes: torch.Tensor,
+    trans_b: bool = False,
+) -> torch.Tensor:
+    """Differentiable PyTorch cuBLAS fallback for `grouped_gemm.ops.gmm`.
+
+    Matches Megatron-Core `GroupedMLP`'s `gg.ops.gmm(a, b, tokens_per_expert, trans_b=...)`
+    contract when the external `grouped_gemm` CUDA wheel is not installed, while
+    preserving gradients for all expert slices (including zero-token local experts)
+    so `Qwen3MoEBridge` `GroupedMLP` weights load and train seamlessly.
+    """
+    if a.ndim != 2 or b.ndim != 3:
+        raise ValueError(
+            f"Expected 2D activations and 3D expert weights, got {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+    sizes = [int(x) for x in batch_sizes.detach().cpu().tolist()]
+    if len(sizes) != b.shape[0]:
+        raise ValueError(
+            f"batch_sizes length {len(sizes)} does not match num_local_experts {b.shape[0]}"
+        )
+    if any(s < 0 for s in sizes) or sum(sizes) != a.shape[0]:
+        raise ValueError(
+            f"batch_sizes {sizes} must be non-negative and sum to {a.shape[0]}"
+        )
+    if b.shape[0] == 0:
+        out_cols = b.shape[1] if trans_b else b.shape[2]
+        return a.new_empty((0, out_cols))
+
+    chunks = torch.split(a, sizes, dim=0)
+    outputs = []
+    for expert_idx, x_expert in enumerate(chunks):
+        w_expert = b[expert_idx].transpose(0, 1) if trans_b else b[expert_idx]
+        outputs.append(torch.matmul(x_expert, w_expert))
+    return torch.cat(outputs, dim=0)
+
+
 def apply_megatron_core_014_compatibility() -> None:
-    """Patch MCore 0.14 compatibility gaps for the no-TE code path."""
+    """Patch MCore 0.14 compatibility gaps for the no-TE / no-grouped_gemm code path."""
     import os
 
     from packaging.version import Version as PkgVersion
@@ -60,6 +103,23 @@ def apply_megatron_core_014_compatibility() -> None:
     from megatron.core import utils as core_utils
     from megatron.core.optimizer import optimizer_config
     from megatron.core.transformer.moe import moe_utils
+
+    try:
+        from megatron.core.transformer.moe import grouped_gemm_util
+    except ImportError:
+        grouped_gemm_util = None
+
+    if (
+        grouped_gemm_util is not None
+        and not grouped_gemm_util.grouped_gemm_is_available()
+        and not getattr(grouped_gemm_util, "_rl_framework_pytorch_gmm_compat", False)
+    ):
+        grouped_gemm_util.ops = types.SimpleNamespace(
+            gmm=pytorch_grouped_gemm_fallback
+        )
+        grouped_gemm_util.grouped_gemm_is_available = lambda: True
+        grouped_gemm_util.assert_grouped_gemm_is_available = lambda: None
+        grouped_gemm_util._rl_framework_pytorch_gmm_compat = True
 
     original_is_te_min_version = optimizer_config.is_te_min_version
     if not getattr(

@@ -277,8 +277,10 @@ class CoreRuntimeCapabilities:
         for axis in ("cp", "ep"):
             if not self.rebuild_cp_ep and int(getattr(topology, axis, 1)) != getattr(self, axis):
                 return f"core_{axis}_rebuild_unsupported"
-        if not self.rebuild_tp_dp and (int(topology.tp) != self.tp
-                or int(topology.dp) * int(getattr(topology, "ep", 1)) != self.dp):
+        runtime_dp = int(
+            getattr(topology, "data_parallel_degree", int(topology.dp) * int(getattr(topology, "ep", 1)))
+        )
+        if not self.rebuild_tp_dp and (int(topology.tp) != self.tp or runtime_dp != self.dp):
             return "core_tp_dp_rebuild_unsupported"
         return ""
 
@@ -530,6 +532,9 @@ class GlobalResourcePlanner:
         allowed_train_tp: list[int] | None = None,
         allowed_train_ep: list[int] | None = None,
         allowed_train_pp: list[int] | None = None,
+        allowed_train_cp: list[int] | None = None,
+        moe_ep_shares_tp_cp: bool = False,
+        expert_tensor_parallel_size: int = 1,
         train_comm_compute_ratio_threshold: float = float("inf"),
         train_ep_comm_compute_ratio_threshold: float = float("inf"),
         train_pipeline_bubble_ratio_threshold: float = 0.30,
@@ -563,6 +568,9 @@ class GlobalResourcePlanner:
         self.allowed_train_tp = allowed_train_tp
         self.allowed_train_ep = allowed_train_ep
         self.allowed_train_pp = allowed_train_pp
+        self.allowed_train_cp = allowed_train_cp
+        self.moe_ep_shares_tp_cp = bool(moe_ep_shares_tp_cp)
+        self.expert_tensor_parallel_size = max(1, int(expert_tensor_parallel_size or 1))
         self.fixed_train_gpus = int(fixed_train_gpus or 0)
         self.initial_allocation_strategy = str(initial_allocation_strategy or "grp")
         if self.initial_allocation_strategy not in {"grp", "configured"}:
@@ -631,6 +639,12 @@ class GlobalResourcePlanner:
             allowed_train_tp=planner_cfg.allowed_train_tp or None,
             allowed_train_ep=planner_cfg.allowed_train_ep or None,
             allowed_train_pp=planner_cfg.allowed_train_pp or None,
+            allowed_train_cp=getattr(planner_cfg, "allowed_train_cp", None) or None,
+            moe_ep_shares_tp_cp=(
+                bool(getattr(planner_cfg, "moe_ep_shares_tp_cp", False))
+                or (getattr(config, "megatron_model_family", "") == "deepseek_v4")
+            ),
+            expert_tensor_parallel_size=int(getattr(config, "expert_tensor_parallel_size", 1) or 1),
             train_comm_compute_ratio_threshold=planner_cfg.train_comm_compute_ratio_threshold,
             train_ep_comm_compute_ratio_threshold=planner_cfg.train_ep_comm_compute_ratio_threshold,
             train_pipeline_bubble_ratio_threshold=planner_cfg.train_pipeline_bubble_ratio_threshold,
@@ -951,6 +965,7 @@ class GlobalResourcePlanner:
             allowed_train_tp=[live_core.tp] if live_core else self.allowed_train_tp,
             allowed_train_ep=[live_core.ep] if live_core else self.allowed_train_ep,
             allowed_train_pp=[live_core.pp] if live_core else self.allowed_train_pp,
+            allowed_train_cp=[int(getattr(live_core, "cp", 1) or 1)] if live_core else self.allowed_train_cp,
             micro_batch_sizes=[config.micro_batch_size] if live_core else self.micro_batch_sizes,
             fixed_train_gpus=live_core.world_size if live_core else (
                 0
@@ -964,6 +979,8 @@ class GlobalResourcePlanner:
                 config.global_resource_planner.rollout_node_tp_pattern or []
             ),
             train_cp_size=max(1, int(config.train_cp_size or 1)),
+            moe_ep_shares_tp_cp=self.moe_ep_shares_tp_cp,
+            expert_tensor_parallel_size=self.expert_tensor_parallel_size,
             dp_batch_group_size=1 if waterlevel else max(1, int(config.n_samples or 1)),
             training_sequence_lengths=self._training_workload_lengths(workload, config.batch_size),
             rollout_calls_per_trace=self._rollout_calls_per_trace(config),
@@ -1066,6 +1083,9 @@ class GlobalResourcePlanner:
                     min_train_gpus=self.min_train_gpus, min_rollout_gpus=self.min_rollout_gpus,
                     rollout_node_tp_pattern=list(config.global_resource_planner.rollout_node_tp_pattern or []),
                     train_cp_size=capabilities.cp,
+                    allowed_train_cp=(self.allowed_train_cp if capabilities.rebuild_cp_ep else [capabilities.cp]),
+                    moe_ep_shares_tp_cp=self.moe_ep_shares_tp_cp,
+                    expert_tensor_parallel_size=self.expert_tensor_parallel_size,
                     dp_batch_group_size=max(1, int(config.n_samples or 1)),
                     training_sequence_lengths=self._training_workload_lengths(workload, config.batch_size),
                     rollout_calls_per_trace=self._rollout_calls_per_trace(config))
@@ -1235,7 +1255,8 @@ class GlobalResourcePlanner:
         if not self.elastic_hybrid_planning_enabled:
             return None
         cfg = config.global_resource_planner
-        width = (max(1, int(config.train_tp_size)) * max(1, int(config.train_ep_size))
+        ep_width = 1 if self.moe_ep_shares_tp_cp else max(1, int(config.train_ep_size))
+        width = (max(1, int(config.train_tp_size)) * ep_width
                  * max(1, int(config.train_pp_size)) * max(1, int(config.train_cp_size)))
         configured_width = int(getattr(cfg, "elastic_hybrid_replica_size_gpus", 0) or width)
         if configured_width != width:
@@ -1484,10 +1505,11 @@ class GlobalResourcePlanner:
         ep = int(current.train_config.ep)
         pp = int(current.train_config.pp)
         cp = max(1, int(config.train_cp_size or 1))
-        model_parallel = max(1, tp * ep * pp * cp)
+        ep_factor = 1 if self.moe_ep_shares_tp_cp else ep
+        model_parallel = max(1, tp * ep_factor * pp * cp)
         if train_gpus % model_parallel != 0:
             raise ValueError(
-                "GRP_FORCE_TRAIN_GPUS must be divisible by train TP*EP*PP*CP="
+                "GRP_FORCE_TRAIN_GPUS must be divisible by train topology unit="
                 f"{model_parallel}, got {train_gpus}"
             )
         return TrainParallelConfig(
@@ -1498,6 +1520,8 @@ class GlobalResourcePlanner:
             dp=train_gpus // model_parallel,
             b_micro=int(current.train_config.b_micro),
             zero_level=int(current.train_config.zero_level),
+            etp=self.expert_tensor_parallel_size,
+            ep_shares_tp_cp=self.moe_ep_shares_tp_cp,
         )
 
     def _planning_trigger(
@@ -1557,9 +1581,7 @@ class GlobalResourcePlanner:
         config.train_ep_size = plan.train_config.ep
         config.train_pp_size = plan.train_config.pp
         config.train_cp_size = plan.train_config.cp
-        # Megatron expresses EP as a subgroup of its runtime DP dimension,
-        # whereas the paper's planner factors N as TP*EP*PP*DP.
-        config.train_dp_size = plan.train_config.ep * plan.train_config.dp
+        config.train_dp_size = plan.train_config.data_parallel_degree
         config.micro_batch_size = plan.train_config.b_micro
         config.max_concurrent_rollouts = plan.max_concurrent_rollouts
 
@@ -1753,13 +1775,16 @@ class GlobalResourcePlanner:
     ) -> GlobalResourcePlan:
         requests = representative_global_batch(requests, int(config.batch_size))
         ep = max(1, int(config.train_ep_size or 1))
+        dp = int(config.train_dp_size) if self.moe_ep_shares_tp_cp else max(1, int(config.train_dp_size) // ep)
         train = TrainParallelConfig(
             tp=config.train_tp_size,
             ep=ep,
             pp=config.train_pp_size,
-            dp=max(1, int(config.train_dp_size) // ep),
+            dp=dp,
             cp=config.train_cp_size,
             b_micro=config.micro_batch_size,
+            etp=self.expert_tensor_parallel_size,
+            ep_shares_tp_cp=self.moe_ep_shares_tp_cp,
         )
         rollout_tp = list(config.heterogeneous_rollout.tp_list)
         if not rollout_tp:

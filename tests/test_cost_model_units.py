@@ -216,3 +216,85 @@ def test_evaluate_training_handles_indivisible_batch_and_disabled_recompute():
     total_off, details_off = costs_off.evaluate_training(cfg, 10, [512] * 10)
     assert details_off["anchor_s"] == 0.0
     assert total_off == pytest.approx(raw_seconds * 2.0 + 1.5)
+
+
+def test_compute_dp_comm_selects_intra_vs_inter_node_bandwidth_correctly():
+    from RL_Framework.config import HardwareConfig, ModelArchConfig
+    from RL_Framework.infra.cost_model.model import CostModel, TrainParallelConfig
+
+    hw = HardwareConfig(
+        gpus_per_node=8,
+        bw_intra_node=400.0e9,
+        bw_inter_node=50.0e9,
+    )
+    ma = ModelArchConfig(num_params=8.0e9, n_layers=16)
+    tm = CostModel(hardware=hw, model_arch=ma).training_model
+
+    # 1. Single-node DP: TP=2, PP=1, DP=4 -> n_gpus=8 <= 8 -> purely intra-node NVLink (bw_intra)
+    cfg_intra = TrainParallelConfig(tp=2, pp=1, dp=4, b_micro=1)
+    grad_tp2 = 2.0 * 8.0e9 / 2.0
+    assert tm.compute_dp_comm(cfg_intra) == pytest.approx((3.0 / 4.0) * grad_tp2 / 400.0e9)
+
+    # 2. Multi-node DP with single-node replica: TP=8, PP=1, DP=2 -> n_gpus=16 > 8 -> inter-node (bw_inter)
+    cfg_two_node = TrainParallelConfig(tp=8, pp=1, dp=2, b_micro=1)
+    grad_tp8 = 2.0 * 8.0e9 / 8.0
+    assert tm.compute_dp_comm(cfg_two_node) == pytest.approx((1.0 / 2.0) * grad_tp8 / 50.0e9)
+
+    # 3. Multi-node DP where single replica exceeds one node: TP=8, PP=2, DP=2 -> replica=16 > 8 -> inter-node (bw_inter)
+    cfg_large_replica = TrainParallelConfig(tp=8, pp=2, dp=2, b_micro=1)
+    grad_tp8_pp2 = 2.0 * 8.0e9 / 16.0
+    assert tm.compute_dp_comm(cfg_large_replica) == pytest.approx(
+        (1.0 / 2.0) * grad_tp8_pp2 / 50.0e9
+    )
+
+    # 4. Multi-node DP ring spanning 2 nodes: TP=2, PP=1, DP=8 -> n_gpus=16 > 8 -> inter-node bottleneck (bw_inter)
+    cfg_multi_dp = TrainParallelConfig(tp=2, pp=1, dp=8, b_micro=1)
+    assert tm.compute_dp_comm(cfg_multi_dp) == pytest.approx((7.0 / 8.0) * grad_tp2 / 50.0e9)
+
+
+def test_ep_shares_tp_cp_preserves_replica_pipeline_and_anchor_times():
+    from RL_Framework.config import ModelArchConfig, ProfilingConfig
+    from RL_Framework.infra.cost_model.model import CostModel, TrainParallelConfig
+
+    profile = ProfilingConfig(
+        alpha_mlp_fwd=0.0,
+        beta_mlp_fwd=0.0,
+        alpha_mlp_bwd=50.0,
+        beta_mlp_bwd=0.0,
+        alpha_attn_fwd=1.0,
+        beta_attn_fwd=0.0,
+        gamma_attn_fwd=0.0,
+        alpha_attn_bwd=0.0,
+        beta_attn_bwd=0.0,
+        gamma_attn_bwd=0.0,
+        calibration={"training": {"compute_scale": 1.5, "anchor_scale": 2.0, "optimizer_s": 1.0}},
+    )
+    ma = ModelArchConfig(
+        num_params=30.0e9,
+        routed_expert_params=24.0e9,
+        n_layers=1,
+        is_moe=True,
+        num_experts=16,
+        num_activated_experts=2,
+    )
+    costs = CostModel(model_arch=ma, profiling=profile, recompute_logprobs=True)
+
+    # ep_shares_tp_cp=True: tp=4, cp=2, ep=8, dp=2 -> n_gpus=16, data_parallel_degree=2 (NOT dp*ep=16!)
+    cfg = TrainParallelConfig(
+        tp=4, pp=1, cp=2, dp=2, ep=8, etp=1, ep_shares_tp_cp=True, b_micro=1, zero_level=0
+    )
+    assert cfg.data_parallel_degree == 2
+    # Skewed lengths across the 2 true DP replicas: Replica 0 gets short (100), Replica 1 gets long (400)
+    lengths = [100] * 4 + [400] * 4
+    total_train, details = costs.evaluate_training(cfg, 8, lengths)
+    total_elastic, elastic_details = costs.evaluate_elastic_training(cfg, 8, 4, 0, lengths)
+
+    # Replica count MUST be 2 (matching compute_iteration_time), with distinct skewed pipeline & anchor times
+    assert len(details["replica_pipeline_times"]) == 2
+    assert details["replica_pipeline_times"][1] > details["replica_pipeline_times"][0]
+    assert len(details["replica_anchor_times"]) == 2
+    assert details["replica_anchor_times"][1] > details["replica_anchor_times"][0]
+    assert details["anchor_s"] == pytest.approx(details["replica_anchor_times"][1])
+    assert elastic_details["sample_counts"] == [4, 4]
+    assert total_train == pytest.approx(total_elastic + details["t_dp_exposed"] * 1.5)
+
