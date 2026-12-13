@@ -49,7 +49,7 @@ from infra.cost_model.optimizer import (
     TrainParallelConfig,
 )
 from infra.cost_model.preflight_planner import PreflightPlanner
-from repro.tier2_single_node_e2e import launch_e2e
+from repro.tier2_single_node_e2e import launch_single_node
 
 DEFAULT_MODEL = "/mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B"
 DEFAULT_CONFIG = (
@@ -208,10 +208,10 @@ def build_grp_allocation_plan(
     max_new_tokens: int | None,
     python_bin: str,
 ) -> dict[str, Any]:
-    """Build a launch_e2e-compatible run plan for one 8-GPU GRP allocation."""
-    # Start from launch_e2e's verified 8-GPU base plan, then rewire topology & directory.
+    """Build a launch_single_node-compatible run plan for one 8-GPU GRP allocation."""
+    # Start from launch_single_node's verified 8-GPU base plan, then rewire topology & directory.
     plan = deepcopy(
-        launch_e2e.build_run_plan(
+        launch_single_node.build_run_plan(
             mode="8gpu",
             policy=spec.policy,
             gpus=list(range(8)),
@@ -278,7 +278,7 @@ def build_grp_allocation_plan(
 
     hetero = cfg["heterogeneous_rollout"]
     hetero["total_gpus"] = spec.rollout_gpus
-    hetero["scheduling"] = launch_e2e._scheduling_block(
+    hetero["scheduling"] = launch_single_node._scheduling_block(
         spec.policy,
         run_dir,
         "recompute",
@@ -318,7 +318,7 @@ def build_grp_allocation_plan(
                 "port": port,
                 "health_url": health_url,
                 "log_path": str(log_path),
-                "command": launch_e2e._vllm_supervisor_command(
+                "command": launch_single_node._vllm_supervisor_command(
                     python_bin,
                     instance_id=inst_id,
                     control_dir=control_dir,
@@ -483,7 +483,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             and _is_completed_run(run_dir, expected_steps)
         )
         if not reused:
-            launch_e2e.materialize_run_plan(plan)
+            launch_single_node.materialize_run_plan(plan)
 
         # Validate config with AsyncRLConfig.from_yaml (when newly materialized or present).
         cfg_file = Path(plan["config_path"])
@@ -519,7 +519,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             continue
 
         t0 = time.perf_counter()
-        launch_e2e.execute_run_plan(plan, timeout_s=args.timeout_s)
+        launch_single_node.execute_run_plan(plan, timeout_s=args.timeout_s)
         exec_wall_s = time.perf_counter() - t0
         parsed = _parse_run_metrics(run_dir, spec)
         parsed["exec_wall_s"] = round(exec_wall_s, 3)
@@ -552,7 +552,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="GRP 8-GPU Benchmark")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--dataset", default=str(launch_e2e.DEFAULT_DATASET))
+    parser.add_argument("--dataset", default=str(launch_single_node.DEFAULT_DATASET))
     parser.add_argument(
         "--output-dir",
         default="/workspace/libra-tier2-eval/runs/h20_8gpu_grp",

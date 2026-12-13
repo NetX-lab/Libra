@@ -68,10 +68,16 @@ from RL_Framework.infra.scheduling.cmlfq_tool_state import (  # noqa: E402
     PayloadSizeClass,
     ToolReturnState,
 )
-from repro.tier2_single_node_e2e.qwen3_32b_longtail import (  # noqa: E402
-    seed_qwen3_32b_tree,
-    write_qwen3_32b_dataset,
-)
+try:
+    from repro.tier2_single_node_e2e.qwen3_32b_longtail import (  # noqa: E402
+        seed_qwen3_32b_tree,
+        write_qwen3_32b_dataset,
+    )
+except ImportError:
+    from RL_Framework.repro.tier2_single_node_e2e.qwen3_32b_longtail import (  # noqa: E402
+        seed_qwen3_32b_tree,
+        write_qwen3_32b_dataset,
+    )
 from RL_Framework.scripts.summarize_scheduler_rl import summarize  # noqa: E402
 
 

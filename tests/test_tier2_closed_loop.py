@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from repro.tier2_single_node_e2e.launch_e2e import (
+from repro.tier2_single_node_e2e.launch_single_node import (
     COLAB_TIER_PRESETS,
     REPO_ROOT,
     build_run_plan,
@@ -38,7 +38,7 @@ CONFIG_COLAB = REPO_ROOT / "repro/tier2_single_node_e2e/config_colab_1gpu.yaml"
 COLAB_NOTEBOOK = (
     REPO_ROOT / "repro/tier2_single_node_e2e/colab_quickstart.ipynb"
 )
-LAUNCH_SCRIPT = REPO_ROOT / "repro/tier2_single_node_e2e/launch_e2e.py"
+LAUNCH_SCRIPT = REPO_ROOT / "repro/tier2_single_node_e2e/launch_single_node.py"
 RUN_8GPU_SH = REPO_ROOT / "repro/tier2_single_node_e2e/run_8gpu.sh"
 
 
@@ -101,7 +101,7 @@ def test_static_tier2_and_colab_yaml_configs():
     assert isinstance(sched_colab, LoadBalanceScheduler)
 
 
-def test_launch_e2e_dry_run_slurm_free(tmp_path: Path):
+def test_launch_single_node_dry_run_slurm_free(tmp_path: Path):
     env = dict(os.environ)
     env.pop("SLURM_JOB_ID", None)
 
@@ -226,7 +226,7 @@ def test_colab_notebook_structure():
 
     all_text = "\n".join("".join(c["source"]) for c in nb["cells"])
     assert "colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_single_node_e2e/colab_quickstart.ipynb" in all_text
-    assert "repro/tier2_single_node_e2e/launch_e2e.py" in all_text
+    assert "repro/tier2_single_node_e2e/launch_single_node.py" in all_text
     assert "--mode colab-1gpu" in all_text
     assert "repro/tier1_zero_gpu_replay/run_replay.py" in all_text
     assert "latex2sympy2" in all_text
@@ -569,11 +569,11 @@ def test_benchmark_grp_dry_run_and_preflight_selection(tmp_path: Path) -> None:
     """GRP benchmark Phase 1 + Phase 2 dry-run selects 1 train + TP=[4,2,1] on 8 GPUs."""
     from types import SimpleNamespace
 
-    from repro.tier2_single_node_e2e import benchmark_grp, launch_e2e
+    from repro.tier2_single_node_e2e import benchmark_grp, launch_single_node
 
     args = SimpleNamespace(
         model=benchmark_grp.DEFAULT_MODEL,
-        dataset=str(launch_e2e.DEFAULT_DATASET),
+        dataset=str(launch_single_node.DEFAULT_DATASET),
         output_dir=str(tmp_path / "grp_dry"),
         steps=None,
         batch_size=None,
@@ -730,13 +730,13 @@ def test_benchmark_grp_enables_cuda_graphs_and_prefix_caching_on_recompute(
     tmp_path: Path,
 ) -> None:
     """GRP Phase 2 recompute plans must enable CUDA graphs & prefix caching without CPU-offload flags."""
-    from repro.tier2_single_node_e2e import benchmark_grp, launch_e2e
+    from repro.tier2_single_node_e2e import benchmark_grp, launch_single_node
 
     for spec in benchmark_grp.GRP_ALLOCATIONS:
         plan = benchmark_grp.build_grp_allocation_plan(
             spec,
             output_dir=tmp_path / "grp_cmd_check",
-            dataset_path=launch_e2e.DEFAULT_DATASET,
+            dataset_path=launch_single_node.DEFAULT_DATASET,
             model_path=None,
             steps=4,
             batch_size=16,

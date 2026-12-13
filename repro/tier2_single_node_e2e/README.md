@@ -20,7 +20,7 @@ Runs `1 × FSDPTrainEngine` on GPU `0` + `TP=1` on GPU `1` + `TP=2` on GPUs `2,3
 
 ```bash
 # Dry-run: validate topology, CostModel profile, seeded trees, and commands without GPUs
-python3 repro/tier2_single_node_e2e/launch_e2e.py \
+python3 repro/tier2_single_node_e2e/launch_single_node.py \
   --mode 8gpu \
   --policy all \
   --gpus 0,1,2,3,4,5,6,7 \
@@ -45,7 +45,7 @@ Evaluates native **`Qwen3-32B`** (`61.03 GiB` BF16 weights, 64 layers, GQA `64/8
 
 ```bash
 # CPU dry-run: materialize 5-policy configs, long-tail JSONL dataset, and seeded causal trees
-python3 repro/tier2_single_node_e2e/launch_e2e.py \
+python3 repro/tier2_single_node_e2e/launch_single_node.py \
   --mode 8gpu \
   --preset qwen3-32b-longtail \
   --policy all \
@@ -115,7 +115,7 @@ bash repro/tier2_single_node_e2e/run_4gpu.sh \
 Validate configs and inspect exact commands without starting GPUs:
 
 ```bash
-python3 repro/tier2_single_node_e2e/launch_e2e.py --dry-run
+python3 repro/tier2_single_node_e2e/launch_single_node.py --dry-run
 ```
 
 ---
@@ -129,7 +129,7 @@ Open [colab_quickstart.ipynb](colab_quickstart.ipynb) directly in Google Colab:
 Or launch locally on any single GPU (`T4` / `L4` / `A100` / `RTX`):
 
 ```bash
-python3 repro/tier2_single_node_e2e/launch_e2e.py \
+python3 repro/tier2_single_node_e2e/launch_single_node.py \
   --mode colab-1gpu \
   --colab-tier auto \
   --steps 4
@@ -197,7 +197,7 @@ bash repro/tier2_single_node_e2e/run_ehp.sh
 
 ## Bundled Sample Data, Scripts & Templates
 
-- [launch_e2e.py](launch_e2e.py), [qwen3_32b_longtail.py](qwen3_32b_longtail.py), [run_8gpu.sh](run_8gpu.sh), & [run_4gpu.sh](run_4gpu.sh): Slurm-free 3-tier (`--mode 8gpu`) and 2-tier (`--mode 4gpu`) closed-loop RL launcher (`--preset qwen3-4b` & `--preset qwen3-32b-longtail`) and 1-GPU Colab (`--mode colab-1gpu`) launcher.
+- [launch_single_node.py](launch_single_node.py), [qwen3_32b_longtail.py](qwen3_32b_longtail.py), [run_8gpu.sh](run_8gpu.sh), & [run_4gpu.sh](run_4gpu.sh): Slurm-free 3-tier (`--mode 8gpu`) and 2-tier (`--mode 4gpu`) closed-loop RL launcher (`--preset qwen3-4b` & `--preset qwen3-32b-longtail`) and 1-GPU Colab (`--mode colab-1gpu`) launcher.
 - [benchmark_grp.py](benchmark_grp.py) & [run_grp.sh](run_grp.sh): GRP `PreflightPlanner` cost-model verification and 3-way `8 × H20` closed-loop allocation benchmark.
 - [benchmark_ehp.py](benchmark_ehp.py) & [run_ehp.sh](run_ehp.sh): EHP 3-phase rollout lending, `ElasticHybridPool` / `ZERO_SYNC` / IPC safety, and real `Qwen3-4B` multi-GPU elastic training benchmark.
 - [colab_quickstart.ipynb](colab_quickstart.ipynb): End-to-end Google Colab notebook (Tier 1 replay + Tier 2 closed-loop RL).
