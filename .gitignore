@@ -89,6 +89,7 @@ my_offline_packages
 configs/.*.yaml
 
 # Large local artifacts
+build/
 model/
 data/DAPO-Math-17K
 data

@@ -1,0 +1,54 @@
+Bootstrap: docker
+From: nvidia/cuda:12.6.3-cudnn-devel-ubuntu22.04
+
+%labels
+    Author Libra Authors (NSDI '27 Artifact Evaluation)
+    Version 1.0
+    Description Reproducible container for Libra (16-GPU Qwen3-14B & Tier-1/2 AE)
+
+%environment
+    export PYTHONUNBUFFERED=1
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export NCCL_CUMEM_ENABLE=0
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    export VLLM_USE_V1=1
+    export TOKENIZERS_PARALLELISM=false
+    export PYTHONPATH=/workspace/Libra:/workspace
+
+%files
+    . /workspace/Libra
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y --no-install-recommends \
+        python3.11 python3.11-dev python3.11-venv python3-pip \
+        git curl wget patch build-essential cmake ninja-build pkg-config \
+        libibverbs-dev librdmacm-dev rdma-core infiniband-diags ibverbs-utils \
+        openssh-client && \
+        rm -rf /var/lib/apt/lists/*
+
+    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+    update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1
+    python -m pip install --upgrade pip setuptools wheel
+
+    cd /workspace/Libra
+    pip install --no-cache-dir \
+        "torch==2.7.0" "torchaudio==2.7.0" "torchvision==0.22.0" \
+        --index-url https://download.pytorch.org/whl/cu126
+    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir --no-deps -e .
+
+    mkdir -p /workspace/Libra/build
+    gcc -O3 -fPIC -shared -o /workspace/Libra/build/libra_ibverbs.so \
+        /workspace/Libra/infra/elastic/csrc/libra_ibverbs.c -libverbs -lpthread
+    g++ -O3 -std=c++17 -fPIC -shared -o /workspace/Libra/build/decoupled_ring_host.so \
+        /workspace/Libra/infra/elastic/csrc/decoupled_ring_host.cpp -lpthread
+    nvcc -O3 -std=c++17 -Xcompiler -fPIC -shared \
+        -gencode arch=compute_80,code=sm_80 \
+        -gencode arch=compute_90,code=sm_90 \
+        -o /workspace/Libra/build/decoupled_ring_kernel.so \
+        /workspace/Libra/infra/elastic/csrc/decoupled_ring_kernel.cu -lcudart
+
+%runscript
+    cd /workspace/Libra
+    exec /bin/bash "$@"

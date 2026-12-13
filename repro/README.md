@@ -6,8 +6,8 @@ This directory organizes Libra into **three progressive reproduction tiers** so 
 | :--- | :--- | :--- | :--- | :--- |
 | **Tier 1 (Pathway 1)** | 0-GPU Analytic Scheduling Replay & GRP Offline Benchmark (`round_robin`, `least_connections`, `length_aware`, `la_mlfq`, `cmlfq`, `cmlfq_cost`, plus `GlobalResourcePlanner`) | **0 GPUs** (CPU only) | ~1–3 seconds | Ready ([tier1_zero_gpu_replay/](tier1_zero_gpu_replay/)) |
 | **Tier 1 (Pathway 2)** | Real-GPU Live vLLM Judge Replay (eliminates `RolloutCostModel` simulator by dispatching trace turns directly to live heterogeneous `vLLM` servers) | **8 GPUs** (`TP=[1, 1, 2, 4]`) | ~15–20 minutes | Ready ([tier1_zero_gpu_replay/](tier1_zero_gpu_replay/)) |
-| **Tier 2** | 4-GPU Real Small-Scale Closed Loop (`DAPO-Math` + `Qwen3-4B`, 1 Train + 3 Heterogeneous Rollout GPUs, plus Google Colab launcher) | **4 GPUs** (or single-node Colab / local server) | ~15–30 minutes | Upcoming (Step 4) |
-| **Tier 3** | Paper-Scale Reproduction (`32 GPUs`: 4×8 H20 cluster, `R2E-Gym` + `Qwen3-14B`, `Search-R1` / `DAPO-Math` presets, SSH/`torchrun` + minimal Slurm template) | **32 GPUs** (4×8 H20 / H100 / A800) | Paper scale | Upcoming (Step 5) |
+| **Tier 2** | 8-GPU & 4-GPU Real Closed-Loop RL (`DAPO-Math` + `Qwen3-4B`, GRP & EHP benchmarks, plus Google Colab launcher) | **4–8 GPUs** (or 1-GPU Colab) | ~15–30 minutes | Ready ([tier2_four_gpu_closed_loop/](tier2_four_gpu_closed_loop/)) |
+| **Tier 3** | 16-GPU & Paper-Scale Reproduction (`16 GPUs`: `R2E-Gym` + `Qwen3-14B`, `4` Train + `12` Rollout + `2` Elastic Hybrid replicas, Slurm launcher) | **16–32 GPUs** | ~2.5 hours | Ready ([ae/](../ae/README.md), [r2e_qwen3_14b_16gpu.yaml](../configs/r2e_qwen3_14b_16gpu.yaml)) |
 
 ---
 
@@ -93,7 +93,7 @@ Both experiments evaluate Libra's production schedulers (`SchedulerFactory`, `Ca
 ### Experiment 2: Pathway 2 — Real-GPU Live vLLM Judge (`--eval-mode vllm`)
 
 - **Experimental Setup**:
-  - **Cluster Hardware**: Single-node `8 × NVIDIA H20-3e (141GB HBM3e)` (`qs-417146-2445617-ai-2084480-master-0`).
+  - **Cluster Hardware**: Single-node `8 × NVIDIA H20-3e (141GB HBM3e)`.
   - **Live Serving Pool**: 4 independent `vLLM 0.9.2` OpenAI API servers across `TP=[1, 1, 2, 4]`, serving `Qwen/Qwen3-14B` (`bfloat16`, `--enable-prefix-caching`, `--max-model-len 32768`, `--gpu-memory-utilization 0.85`, `--no-enable-chunked-prefill`).
   - **Judgement Protocol**: Each rollout uses session-isolated prompt tokens (`ignore_eos=True`, exact per-turn `max_tokens`); `recompute` migrations re-send accumulated context to the target TP engine. End-to-end batch makespan (`wall_makespan_s`), token throughput (`95,890` eval generated tokens / `wall_makespan_s`), migration wall time, and controller Avg/P99 latency are measured directly via wall-clock timing with **zero `RolloutCostModel` simulator in evaluation**.
 
