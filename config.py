@@ -1079,20 +1079,18 @@ class AsyncRLConfig:
             # slots and keeps the same pipeline groups.
             expert_slots = self.train_dp_size
             expert_axis = "train_dp_size"
-            if (
-                self.megatron_model_family == "deepseek_v4"
-                or self.global_resource_planner.moe_ep_shares_tp_cp
-            ):
-                expert_slots = (
-                    self.train_tp_size * self.train_dp_size * self.train_cp_size
-                    if self.expert_tensor_parallel_size == 1
-                    else self.train_dp_size * self.train_cp_size
-                )
-                expert_axis = (
-                    "TP × DP × CP"
-                    if self.expert_tensor_parallel_size == 1
-                    else "DP × CP"
-                )
+            if self.global_resource_planner.moe_ep_shares_tp_cp:
+                if self.expert_tensor_parallel_size == 1:
+                    expert_slots = (
+                        self.train_tp_size * self.train_dp_size * self.train_cp_size
+                    )
+                    expert_axis = "DP × CP × TP"
+                else:
+                    expert_slots = self.train_dp_size * self.train_cp_size
+                    expert_axis = "DP × CP"
+            elif self.megatron_model_family == "deepseek_v4":
+                expert_slots = self.train_dp_size * self.train_cp_size
+                expert_axis = "DP × CP"
             if expert_slots % self.train_ep_size != 0:
                 raise ValueError(
                     f"train_ep_size must divide {expert_axis}: "
