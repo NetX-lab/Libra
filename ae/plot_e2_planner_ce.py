@@ -57,7 +57,9 @@ def main() -> int:
     ax1.set_xscale("log", base=2)
     ax1.set_xlabel("Sequence Length (tokens)")
     ax1.set_ylabel("MAPE (%)")
-    ax1.set_title(f"(a) Rollout CE MAPE (Mean={ce['rollout_mape_mean_pct']:.2f}%)")
+    r_src = "Measured GPU" if ce.get("rollout_data_source") == "real_gpu_calibration" else "Analytical Check"
+    t_src = "Measured GPU" if ce.get("train_data_source") == "real_gpu_calibration" else "Analytical Check"
+    ax1.set_title(f"(a) Rollout CE MAPE ({r_src}, Mean={ce['rollout_mape_mean_pct']:.2f}%)")
     ax1.legend(fontsize=8)
     ax1.grid(True, linestyle="--", alpha=0.35)
 
@@ -69,7 +71,7 @@ def main() -> int:
     ax2.scatter(preds, meas, color="#dc2626", alpha=0.8, label="CE Prediction")
     ax2.set_xlabel("CE Predicted Iter Time (s)")
     ax2.set_ylabel("Measured Iter Time (s)")
-    ax2.set_title(f"(b) Training CE Fidelity (Mean MAPE={ce['train_mape_mean_pct']:.2f}%)")
+    ax2.set_title(f"(b) Training CE Fidelity ({t_src}, Mean MAPE={ce['train_mape_mean_pct']:.2f}%)")
     ax2.legend(fontsize=8)
     ax2.grid(True, linestyle="--", alpha=0.35)
 

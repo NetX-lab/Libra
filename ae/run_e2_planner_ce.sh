@@ -9,6 +9,8 @@ PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
 HARDWARE="${HARDWARE:-configs/hardware_config/h20_3e_141g.yaml}"
 MODEL_ARCH="${MODEL_ARCH:-configs/model_arch_config/qwen3-14b.yaml}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/ae/outputs/e2}"
+ROLLOUT_CALIBS=()
+TRAIN_CALIBS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,6 +18,8 @@ while [[ $# -gt 0 ]]; do
     --plot-python) PLOT_PYTHON_BIN="$2"; shift 2 ;;
     --hardware) HARDWARE="$2"; shift 2 ;;
     --model-arch) MODEL_ARCH="$2"; shift 2 ;;
+    --rollout-calib-json) ROLLOUT_CALIBS+=("$2"); shift 2 ;;
+    --train-calib-json) TRAIN_CALIBS+=("$2"); shift 2 ;;
     --output-dir) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -24,11 +28,21 @@ done
 mkdir -p "$OUT_DIR"
 OUT_JSON="$OUT_DIR/e2_metrics.json"
 
-echo "[E2] Running Planner memoization scaling & Cost Evaluator fidelity benchmark..."
-"$PYTHON_BIN" "$REPO_ROOT/ae/bench_e2_planner_ce.py" \
-  --hardware "$HARDWARE" \
-  --model-arch "$MODEL_ARCH" \
+CMD=(
+  "$PYTHON_BIN" "$REPO_ROOT/ae/bench_e2_planner_ce.py"
+  --hardware "$HARDWARE"
+  --model-arch "$MODEL_ARCH"
   --output "$OUT_JSON"
+)
+if [[ "${#ROLLOUT_CALIBS[@]}" -gt 0 ]]; then
+  CMD+=(--rollout-calib-json "${ROLLOUT_CALIBS[@]}")
+fi
+if [[ "${#TRAIN_CALIBS[@]}" -gt 0 ]]; then
+  CMD+=(--train-calib-json "${TRAIN_CALIBS[@]}")
+fi
+
+echo "[E2] Running Planner memoization scaling & Cost Evaluator fidelity benchmark..."
+"${CMD[@]}"
 
 if "$PLOT_PYTHON_BIN" -c "import matplotlib" >/dev/null 2>&1; then
   "$PLOT_PYTHON_BIN" "$REPO_ROOT/ae/plot_e2_planner_ce.py" --input "$OUT_JSON" --output-dir "$OUT_DIR"

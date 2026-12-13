@@ -119,12 +119,20 @@ bash ae/run_e1_routing.sh \
   * `ae/outputs/e1/table2_routing.md` & `table2_routing.csv`
   * `ae/outputs/e1/fig8_routing_comparison.png` / `.pdf`
 
-### E2: Global Resource Planner & Cost Evaluator Fidelity (Fig. 10b & Fig. 11) — ~2 mins, CPU
+### E2: Global Resource Planner & Cost Evaluator Fidelity (Fig. 10b & Fig. 11) — ~2–15 mins
 
-Benchmarks `TwoLevelNestedOptimizer` search latency with vs. without rollout DP memoization across 16, 32, 64, and 128 GPUs, and validates polynomial Cost Evaluator prediction MAPE:
+Benchmarks `TwoLevelNestedOptimizer` search latency with vs. without rollout DP memoization across 16, 32, 64, and 128 GPUs, and validates Cost Evaluator prediction MAPE.
 
 ```bash
+# Option A: Fast 0-GPU Planner scaling + analytical CE self-check (~1 min)
 bash ae/run_e2_planner_ce.sh
+
+# Option B: Validate Cost Evaluator against real GPU calibration measurements
+python scripts/calibrate_cost_model.py measure-rollout --model /path/to/Qwen3-14B --tp 1 --output ae/outputs/e2/rollout_tp1.json
+python scripts/calibrate_cost_model.py measure-training --model /path/to/Qwen3-14B --tp 4 --dp 1 --output ae/outputs/e2/train_tp4.json
+bash ae/run_e2_planner_ce.sh \
+  --rollout-calib-json ae/outputs/e2/rollout_tp1.json \
+  --train-calib-json ae/outputs/e2/train_tp4.json
 ```
 
 * **Outputs**:
@@ -165,7 +173,21 @@ bash ae/run_e4_ablation_e2e.sh --mode 16gpu-slurm \
   --model /path/to/Qwen3-14B \
   --tasks /path/to/r2e-tasks.jsonl \
   --run-dir /shared/runs/ae_e4_16gpu
+
+# Re-plot Fig. 7 directly from a live run directory (reads logs/eval/heldout-step-*.json, steps 0..100)
+python3 ae/plot_e4_ablation_e2e.py \
+  --run-dir /shared/runs/ae_e4_16gpu \
+  --output-dir ae/outputs/e4
 ```
+
+* **Note on Data Sources**: `plot_e4_ablation_e2e.py` prioritizes live `<run-dir>/logs/eval/heldout-step-*.json` checkpoints (including Step 0); only when `--run-dir` has no live eval logs (e.g., `--dry-run`) does it fall back to `examples/r2e_qwen3_14b_waterlevel/reference-updates.csv`.
+
+---
+
+## Verified Reference Results (8× NVIDIA H20-3e)
+
+- **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`)**: `Bucket Scheduler (cmlfq_cost)` achieves **103.46 s** makespan (**926.8 tok/s**, **1.97×** speedup vs. `round_robin` at 203.82 s / 470.5 tok/s, **100%** long-tail high-TP rate).
+- **E3 (`Qwen3-4B`, Elastic Hybrid Pool CUDA)**: `ehp_borrow_3gpus` reduces steady step time from **8.3474 s** to **2.4973 s** (**3.343×** speedup, 0.6739 s activation) with `ZERO_SYNC` safety guard verified and bit-identical gradient norms across 1/2/4 GPUs.
 
 * **Outputs**:
   * `ae/outputs/e4/fig7_e2e_convergence.png` / `.pdf`
