@@ -2,22 +2,27 @@
 
 Tier 2 provides **Slurm-free** real-GPU **end-to-end closed-loop RL** entry points (`AsyncRLTrainer` + `FSDPTrainEngine` + `DAPOMathWorkflow` + supervised `vllm_hot_reload_api_server.py` with confirmed in-place weight reloads):
 
-1. **8-GPU Heterogeneous Closed Loop (`1 Train + 7 Rollout [TP=1, TP=2, TP=4]`)**: Real end-to-end GRPO closed-loop training across three heterogeneous serving tiers (`TP=1` on GPU 1, `TP=2` on GPUs 2–3, `TP=4` on GPUs 4–7) with confirmed in-place vLLM weight reloads.
-2. **4-GPU Heterogeneous Closed Loop (`1 Train + 3 Rollout [TP=1, TP=2]`)**: Smaller 4-GPU heterogeneous closed-loop setup (`TP=1` on GPU 1, `TP=2` on GPUs 2–3).
-3. **Google Colab 1-GPU Co-Located Startup**: Single-GPU closed-loop verification with automatic VRAM/SM tier detection (`T4 16GB`, `L4 24GB`, `A100 40GB`, `A100 80GB`).
+1. **Mode 1 — 3-Tier Heterogeneous Closed Loop (`TP=[1, 2, 4]`)**: Real end-to-end GRPO closed-loop training across three heterogeneous serving tiers (`TP=1`, `TP=2`, `TP=4`) with confirmed in-place vLLM weight reloads — supporting both a **single-node 8-GPU `Qwen3-4B` quickstart (`1 Train + 7 Rollout`)** and the **long-tail `Qwen3-32B` 5-policy benchmark (`4 FSDP Train + 7 Rollout`, `gpu_memory_utilization=0.80`, `max_model_len=40,960`, `max_num_seqs=48`)**.
+2. **Mode 2 — 2-Tier Heterogeneous Closed Loop (`TP=[1, 2]`)**: Smaller 2-tier heterogeneous closed-loop setup (`1 Train + 3 Rollout` on 4 GPUs for `Qwen3-4B`, or `4 FSDP Train + 3 Rollout` on a single 8-GPU node for `Qwen3-32B`).
+3. **Mode 3 — Google Colab 1-GPU Co-Located Startup**: Single-GPU closed-loop verification with automatic VRAM/SM tier detection (`T4 16GB`, `L4 24GB`, `A100 40GB`, `A100 80GB`).
 
-> Looking for pure rollout scheduling policy comparison (`round_robin`, `least_connections`, `cmlfq`, `cmlfq_cost`)? See Tier 1 (`repro/tier1_zero_gpu_replay/`) in [../tier1_zero_gpu_replay/README.md](../tier1_zero_gpu_replay/README.md). Below, Tier 2 focuses on end-to-end closed-loop RL bring-up and the 8-GPU **GRP** and **EHP** system benchmarks.
+> Looking for zero-GPU analytic or pure rollout replay (`repro/tier1_zero_gpu_replay/`)? See [../tier1_zero_gpu_replay/README.md](../tier1_zero_gpu_replay/README.md). Below, Tier 2 covers real-GPU end-to-end closed-loop RL (including the `Qwen3-32B` 5-policy long-tail suite) plus the 8-GPU **GRP** and **EHP** system benchmarks.
 
 ---
 
-## Mode 1: 8-GPU Heterogeneous Closed Loop (`1 Train + TP=1, 2, 4`)
+## Mode 1: 3-Tier Heterogeneous Closed Loop (`TP=[1, 2, 4]`)
 
-Launch an 8-GPU end-to-end closed-loop RL run without Slurm (`1 × FSDPTrainEngine` on GPU `0` + `TP=1` on GPU `1` + `TP=2` on GPUs `2,3` + `TP=4` on GPUs `4..7`, `bfloat16`, `batch_size=16`, `micro_batch_size=1`, `max_model_len=6144`, `rollout_weight_reload_method=inplace`):
+Mode 1 runs end-to-end closed-loop RL across three heterogeneous serving tiers (`TP=1` + `TP=2` + `TP=4` = `7` Rollout GPUs) with supervised in-place weight reloads (`rollout_weight_reload_method=inplace`), supporting all 5 rollout scheduling policies (`round_robin`, `least_connections`, `la_mlfq`, `cmlfq`, `cmlfq_cost`).
+
+### 1A. Single-Node 8-GPU Quickstart (`--preset qwen3-4b`, default)
+
+Runs `1 × FSDPTrainEngine` on GPU `0` + `TP=1` on GPU `1` + `TP=2` on GPUs `2,3` + `TP=4` on GPUs `4..7` (`bfloat16`, `batch_size=16`, `micro_batch_size=1`, `max_model_len=6144`):
 
 ```bash
 # Dry-run: validate topology, CostModel profile, seeded trees, and commands without GPUs
 python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py \
   --mode 8gpu \
+  --policy all \
   --gpus 0,1,2,3,4,5,6,7 \
   --dry-run
 
@@ -27,6 +32,57 @@ bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
   --model Qwen/Qwen3-4B \
   --output-dir ./logs/tier2_8gpu
 ```
+
+### 1B. Native `Qwen3-32B` Long-Tail 5-Policy Closed Loop (`--preset qwen3-32b-longtail`)
+
+Evaluates native **`Qwen3-32B`** (`61.03 GiB` BF16 weights, 64 layers, GQA `64/8`) with **4-GPU full-parameter FSDP training** (centralized rank-0 rollout scheduling) + **7-GPU 3-tier vLLM V1 serving (`TP=1`, `TP=2`, `TP=4`)** at standard **`gpu_memory_utilization = 0.80`**, **`max_model_len = 40,960`**, and uniform **`max_num_seqs = 48`** (CUDA Graphs + Prefix Caching enabled):
+
+- **Natural vLLM V1 KV Capacities at `gpu_memory_utilization = 0.80` (`max_model_len = 40,960`)**:
+  - `TP=1` (1 × H20-3e): **`~201,000` KV tokens** (`4.91x` full-length concurrency — natural head-of-line blocking tier)
+  - `TP=2` (2 × H20-3e): **`~646,000` KV tokens** (`15.78x` concurrency)
+  - `TP=4` (4 × H20-3e): **`~1,538,000` KV tokens** (`37.57x` concurrency)
+- **Long-Tail Multi-Turn Workload**: `6 steps × 16 = 96` trajectories (`31.25%` 4-turn `>15k–22k` token `<think>` reasoning rollouts [`18.75%` `long_unambig` + `12.5%` bimodal `long_cascading`], `18.75%` `~5.1k` `medium`, `50%` short; `~761k–764k` generated reasoning tokens per policy run; `sync_interval = 2`, `3` confirmed in-place weight reloads).
+
+```bash
+# CPU dry-run: materialize 5-policy configs, long-tail JSONL dataset, and seeded causal trees
+python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py \
+  --mode 8gpu \
+  --preset qwen3-32b-longtail \
+  --policy all \
+  --dry-run \
+  --output-dir /tmp/tier2_qwen3_32b_dry
+
+# 2-Node execution (4 FSDP Train GPUs on Node 0 + 7 Rollout GPUs [TP=1, 2, 4] on Node 1, shared output-dir):
+# On Rollout Node (Node 1):
+bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
+  --preset qwen3-32b-longtail \
+  --launch-role rollout-only \
+  --rollout-bind-host 0.0.0.0 \
+  --gpus 0,1,2,3,4,5,6 \
+  --policy all \
+  --model /path/to/Qwen3-32B \
+  --output-dir /shared/logs/tier2_qwen3_32b
+
+# On Train Node (Node 0):
+bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
+  --preset qwen3-32b-longtail \
+  --launch-role train-only \
+  --rollout-host <NODE1_IP> \
+  --train-gpus 0,1,2,3 \
+  --policy all \
+  --model /path/to/Qwen3-32B \
+  --output-dir /shared/logs/tier2_qwen3_32b
+```
+
+#### Verified `Qwen3-32B` Mode 1 Results on `NVIDIA H20-3e` (`4 FSDP Train + 7 Rollout [TP=1, 2, 4]`)
+
+| Rank | Policy | Closed-Loop `loop_s` | Pure Rollout `rollout_s` | 4-GPU FSDP `train_s` | Weight Sync `sync_s` | Throughput (`tok/s`) | Generated Tokens | Max Episode (tok) | TP Migrations | Route Counts (`TP=1 / 2 / 4`) |
+| :-: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| **1** | **`cmlfq_cost`** | **`3283.61 s`** | **`1686.11 s`** (`1.56x`) | `1405.25 s` | `192.16 s` | **`231.8`** | `761,100` | `22,042` | **`89`** | `97 / 22 / 127` |
+| **2** | **`cmlfq`** | **`3415.84 s`** | **`1772.30 s`** (`1.48x`) | `1407.48 s` | `233.07 s` | **`222.9`** | `761,558` | `22,052` | **`68`** | `128 / 18 / 100` |
+| **3** | `la_mlfq` | `3675.58 s` | `2069.39 s` (`1.27x`) | `1402.50 s` | `203.59 s` | `207.8` | `763,804` | `22,044` | `0` | `186 / 0 / 60` |
+| **4** | `least_connections` | `4055.96 s` | `2476.72 s` (`1.06x`) | `1406.29 s` | `172.86 s` | `188.2` | `763,209` | `22,056` | `0` | `72 / 82 / 92` |
+| **5** | `round_robin` | `4226.37 s` | `2623.01 s` (`1.00x`) | `1400.63 s` | `202.67 s` | `180.4` | `762,518` | `22,032` | `0` | `82 / 82 / 82` |
 
 ---
 
@@ -47,11 +103,13 @@ bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
   --gpus 0,1,2,3 \
   --output-dir ./logs/tier2_ab
 
-# Example: run on a 4-GPU slice of a multi-GPU H20/A800 server
-CUDA_VISIBLE_DEVICES=0,1,2,3 bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
-  --model /path/to/Qwen3-4B \
-  --steps 8 \
-  --output-dir ./logs/tier2_h20_4gpu
+# Example: single-node 8x H20 Qwen3-32B 2-tier long-tail run (4 FSDP Train GPUs 0..3 + TP=[1,2] on GPUs 4..6)
+bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
+  --preset qwen3-32b-longtail \
+  --gpus 0,1,2,3,4,5,6 \
+  --policy all \
+  --model /path/to/Qwen3-32B \
+  --output-dir ./logs/tier2_h20_qwen3_32b_2tier
 ```
 
 Validate configs and inspect exact commands without starting GPUs:
@@ -139,12 +197,13 @@ bash repro/tier2_four_gpu_closed_loop/run_ehp.sh
 
 ## Bundled Sample Data, Scripts & Templates
 
-- [launch_4gpu.py](launch_4gpu.py), [run_8gpu.sh](run_8gpu.sh), & [run_4gpu.sh](run_4gpu.sh): Slurm-free 8-GPU (`--mode 8gpu`) and 4-GPU (`--mode 4gpu`) closed-loop RL and 1-GPU Colab (`--mode colab-1gpu`) launcher.
+- [launch_4gpu.py](launch_4gpu.py), [qwen3_32b_longtail.py](qwen3_32b_longtail.py), [run_8gpu.sh](run_8gpu.sh), & [run_4gpu.sh](run_4gpu.sh): Slurm-free 3-tier (`--mode 8gpu`) and 2-tier (`--mode 4gpu`) closed-loop RL launcher (`--preset qwen3-4b` & `--preset qwen3-32b-longtail`) and 1-GPU Colab (`--mode colab-1gpu`) launcher.
 - [benchmark_grp.py](benchmark_grp.py) & [run_grp.sh](run_grp.sh): GRP `PreflightPlanner` cost-model verification and 3-way `8 × H20` closed-loop allocation benchmark.
 - [benchmark_ehp.py](benchmark_ehp.py) & [run_ehp.sh](run_ehp.sh): EHP 3-phase rollout lending, `ElasticHybridPool` / `ZERO_SYNC` / IPC safety, and real `Qwen3-4B` multi-GPU elastic training benchmark.
 - [colab_quickstart.ipynb](colab_quickstart.ipynb): End-to-end Google Colab notebook (Tier 1 replay + Tier 2 closed-loop RL).
-- [sample_data/dapo_math_mini.jsonl](sample_data/dapo_math_mini.jsonl): 64 deterministic math verification problems with multi-turn rollout profiles (works offline out of the box; pass `--dataset /path/to/dapo-math-17k.parquet` for full DAPO-Math-17K).
-- [sample_data/dapo_cost_profile.json](sample_data/dapo_cost_profile.json): Empirical H20-3e tier latency profile for `cmlfq_cost` in 8-GPU closed-loop evaluation.
+- [sample_data/dapo_math_mini.jsonl](sample_data/dapo_math_mini.jsonl): 64 deterministic math verification problems with multi-turn rollout profiles (works offline out of the box; `--preset qwen3-32b-longtail` auto-generates 22k-token long-tail multi-turn traces).
+- [sample_data/dapo_cost_profile.json](sample_data/dapo_cost_profile.json), [sample_data/dapo_qwen3_32b_cost_profile_3tier.json](sample_data/dapo_qwen3_32b_cost_profile_3tier.json), & [sample_data/dapo_qwen3_32b_cost_profile_2tier.json](sample_data/dapo_qwen3_32b_cost_profile_2tier.json): Empirical H20-3e tier latency profiles for `cmlfq_cost` across `Qwen3-4B` and `Qwen3-32B` 3-tier / 2-tier evaluations.
+- [config_qwen3_32b_longtail.yaml](config_qwen3_32b_longtail.yaml): Static Mode 1 `Qwen3-32B` long-tail configuration template (`4 FSDP Train + TP=1 + TP=2 + TP=4`, `gpu_memory_utilization=0.80`, `max_model_len=40960`).
 - [config_8gpu_qwen3_4b.yaml](config_8gpu_qwen3_4b.yaml): Static 8-GPU configuration template (`1 Train + TP=1 + TP=2 + TP=4`).
 - [config_4gpu_qwen3_4b.yaml](config_4gpu_qwen3_4b.yaml): Static 4-GPU configuration template (`1 Train + TP=1 + TP=2`).
 - [config_colab_1gpu.yaml](config_colab_1gpu.yaml): Static 1-GPU Colab co-located configuration template.

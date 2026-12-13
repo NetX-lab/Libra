@@ -666,3 +666,262 @@ def test_benchmark_ehp_dry_run_and_elastic_lifecycle(tmp_path: Path) -> None:
     assert p3["runs"]["ehp_borrow_1gpu"]["ipc_acks"] == 2
     assert p3["runs"]["ehp_borrow_3gpus"]["ipc_acks"] == 6
 
+
+
+def test_la_mlfq_multiturn_reactive_length_promotion_and_inter_epoch_history():
+    """LA-MLFQ promotes multi-turn trajectories once input_tokens exceeds short_th."""
+    from RL_Framework.infra.scheduling.la_mlfq import LAMLFQScheduler
+
+    sched = LAMLFQScheduler(
+        buckets={
+            "short": {"tp_degrees": [1], "max_tokens": 4200},
+            "long": {"tp_degrees": [4], "max_tokens": 40960},
+        },
+        length_thresholds={"short": 4200, "long": 40960},
+        migration_threshold=4200,
+        history_ttl=5,
+    )
+    sched.register_instance(0, "tp1", 1)
+    sched.register_instance(1, "tp4", 4)
+
+    # Turn 0 (short context) -> routes to short (TP=1) and records "short" in history_table.
+    r0 = sched.schedule(input_tokens=256, prompt_id="dapo_mt_001", n_samples=1, epoch=0)
+    assert r0.tp_degree == 1
+    assert r0.category == "short"
+    sched.on_request_done(
+        instance_index=r0.instance_index,
+        prompt_id="dapo_mt_001",
+        final_bucket=r0.category,
+        output_tokens=256,
+        reserved_tokens=r0.reserved_tokens,
+    )
+    assert sched.history_table.lookup("dapo_mt_001", current_epoch=0) == "short"
+
+    # Turn 2 after generating 4,200 tokens (context = 4,712 > 4,200) -> promotes to long (TP=4).
+    r2 = sched.schedule(input_tokens=4712, prompt_id="dapo_mt_001", n_samples=1, epoch=0)
+    assert r2.tp_degree == 4
+    assert r2.category == "long"
+    assert r2.reason == "length_promotion"
+    sched.on_request_done(
+        instance_index=r2.instance_index,
+        prompt_id="dapo_mt_001",
+        final_bucket=r2.category,
+        output_tokens=8800,
+        reserved_tokens=r2.reserved_tokens,
+    )
+    assert sched.history_table.lookup("dapo_mt_001", current_epoch=0) == "long"
+
+    # An early-finishing sibling rollout in "short" must not downgrade "long" back to "short".
+    r_sib = sched.schedule(input_tokens=256, prompt_id="dapo_mt_001", n_samples=1, epoch=1)
+    assert r_sib.tp_degree == 4
+    assert r_sib.category == "long"
+    assert r_sib.reason == "history_hit"
+    sched.on_request_done(
+        instance_index=r_sib.instance_index,
+        prompt_id="dapo_mt_001",
+        final_bucket="short",
+        output_tokens=200,
+        reserved_tokens=r_sib.reserved_tokens,
+    )
+    assert sched.history_table.lookup("dapo_mt_001", current_epoch=1) == "long"
+
+
+def test_benchmark_grp_enables_cuda_graphs_and_prefix_caching_on_recompute(
+    tmp_path: Path,
+) -> None:
+    """GRP Phase 2 recompute plans must enable CUDA graphs & prefix caching without CPU-offload flags."""
+    from repro.tier2_four_gpu_closed_loop import benchmark_grp, launch_4gpu
+
+    for spec in benchmark_grp.GRP_ALLOCATIONS:
+        plan = benchmark_grp.build_grp_allocation_plan(
+            spec,
+            output_dir=tmp_path / "grp_cmd_check",
+            dataset_path=launch_4gpu.DEFAULT_DATASET,
+            model_path=None,
+            steps=4,
+            batch_size=16,
+            n_samples=2,
+            sync_interval=4,
+            seed=42,
+            base_port=18920,
+            gpu_memory_utilization=None,
+            max_model_len=None,
+            max_new_tokens=None,
+            python_bin=sys.executable,
+        )
+        assert plan["kv_storage_dir"] is None
+        for rspec in plan["rollout_specs"]:
+            cmd = rspec["command"]
+            assert "--enable-prefix-caching" in cmd
+            assert "--enforce-eager" not in cmd
+            assert "--kv-transfer-config" not in cmd
+
+
+def test_mode1_qwen3_32b_longtail_preset_and_static_yaml(tmp_path: Path) -> None:
+    """Verify Mode 1 & Mode 2 Qwen3-32B long-tail 5-policy dry-run, trees, dataset, and arch YAML."""
+    from RL_Framework.infra.scheduling.cmlfq_prefix_tree import CausalPrefixTree
+    from RL_Framework.infra.scheduling.cmlfq_tool_state import (
+        ExecutionStatus,
+        PayloadSizeClass,
+        ToolReturnState,
+    )
+    from RL_Framework.infra.scheduling.la_mlfq import LAMLFQScheduler
+    from RL_Framework.scripts.summarize_scheduler_rl import summarize
+
+    static_32b_yaml = (
+        REPO_ROOT / "repro/tier2_four_gpu_closed_loop/config_qwen3_32b_longtail.yaml"
+    )
+    assert static_32b_yaml.is_file()
+    cfg_static = AsyncRLConfig.from_yaml(str(static_32b_yaml))
+    assert cfg_static.train_gpus == 4
+    assert cfg_static.train_dp_size == 4
+    assert cfg_static.rollout_gpus == 7
+    assert cfg_static.max_seq_length == 40960
+    assert cfg_static.heterogeneous_rollout.gpu_memory_utilization == 0.80
+    assert cfg_static.model_arch.n_layers == 64
+    assert cfg_static.model_arch.d_model == 5120
+    assert cfg_static.model_arch.intermediate_size == 25600
+
+    out_3tier = tmp_path / "q3_32b_3tier"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(LAUNCH_SCRIPT),
+            "--mode",
+            "8gpu",
+            "--preset",
+            "qwen3-32b-longtail",
+            "--policy",
+            "all",
+            "--rollout-host",
+            "10.0.0.2",
+            "--train-gpus",
+            "0,1,2,3",
+            "--gpus",
+            "0,1,2,3,4,5,6",
+            "--output-dir",
+            str(out_3tier),
+            "--dry-run",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Preset: `qwen3-32b-longtail`" in proc.stdout
+
+    expected_policies = (
+        "round_robin",
+        "least_connections",
+        "la_mlfq",
+        "cmlfq",
+        "cmlfq_cost",
+    )
+    for pol in expected_policies:
+        run_dir = out_3tier / f"{pol}_42"
+        loaded = AsyncRLConfig.from_yaml(str(run_dir / "config.yaml"))
+        assert loaded.train_gpus == 4
+        assert loaded.train_dp_size == 4
+        assert loaded.rollout_gpus == 7
+        assert loaded.max_seq_length == 40960
+        assert loaded.heterogeneous_rollout.gpu_memory_utilization == 0.80
+        assert [i.host for i in loaded.heterogeneous_rollout.instances] == [
+            "10.0.0.2"
+        ] * 3
+        sched = SchedulerFactory.create(
+            loaded.heterogeneous_rollout.scheduling.scheduler_type,
+            loaded.heterogeneous_rollout,
+        )
+        if pol == "la_mlfq":
+            assert isinstance(sched, LAMLFQScheduler)
+
+        plan = json.loads((run_dir / "launch_plan.json").read_text(encoding="utf-8"))
+        assert plan["train_spec"]["cuda_visible_devices"] == "0,1,2,3"
+        assert "--nproc_per_node=4" in plan["train_spec"]["command"]
+        for rspec in plan["rollout_specs"]:
+            cmd = rspec["command"]
+            assert "--max-num-seqs" in cmd
+            assert cmd[cmd.index("--max-num-seqs") + 1] == "48"
+            assert "--enable-prefix-caching" in cmd
+
+        ds_file = run_dir / "dapo_qwen3_32b_3tier.jsonl"
+        assert ds_file.is_file()
+        rows = [json.loads(line) for line in ds_file.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 48
+        assert all(isinstance(r["payload_size_class"], list) for r in rows)
+        assert max(sum(r["turn_max_tokens"]) for r in rows) == 22056
+
+    # Verify bimodal [small:failure] disagreement & Turn-3 long retention in seeded 3-tier tree.
+    sf = ToolReturnState(
+        "dapo_math_validator", PayloadSizeClass.SizeSmall, ExecutionStatus.ToolFailure
+    )
+    lf = ToolReturnState(
+        "dapo_math_validator", PayloadSizeClass.SizeLarge, ExecutionStatus.ToolFailure
+    )
+    tree = CausalPrefixTree()
+    tree.load(str(out_3tier / "cmlfq_cost_42" / "tree.json"))
+    th_3tier = {"short": 1200, "medium": 5800, "long": 40960}
+    node_sf = tree.lookup_with_fallback("__unseen__", [sf])
+    node_lf3 = tree.lookup_with_fallback("__unseen__", [lf, lf, lf])
+    assert tree.get_bucket_for_node(node_sf, th_3tier) is None
+    assert tree.get_bucket_for_node(node_lf3, th_3tier) == "long"
+
+    # Also check single-node 8-GPU 2-tier 32B plan (4 train + 3 rollout = 7 GPUs) & 1-step summarize.
+    plan_2tier = build_run_plan(
+        mode="4gpu",
+        preset="qwen3-32b-longtail",
+        policy="cmlfq_cost",
+        gpus=[0, 1, 2, 3, 4, 5, 6],
+        output_dir=tmp_path / "q3_32b_2tier",
+        dataset_path=SAMPLE_DATASET,
+    )
+    materialize_run_plan(plan_2tier)
+    assert plan_2tier["train_spec"]["cuda_visible_devices"] == "0,1,2,3"
+    assert [s["cuda_visible_devices"] for s in plan_2tier["rollout_specs"]] == [
+        "4",
+        "5,6",
+    ]
+
+    # Verify summarize() handles 1-step trials cleanly and counts observed_tp_migrations.
+    synth_root = tmp_path / "sum_1step"
+    rdir = synth_root / "cmlfq_cost_42"
+    (rdir / "control").mkdir(parents=True)
+    (rdir / "control" / "ack_0.json").write_text("{}", encoding="utf-8")
+    (rdir / "control" / "ack_1.json").write_text("{}", encoding="utf-8")
+    (rdir / "completed.json").write_text(
+        json.dumps({"start": 0.0, "end": 10.0, "total_steps": 1, "seed": 42}),
+        encoding="utf-8",
+    )
+    (rdir / "steps.jsonl").write_text(
+        json.dumps(
+            {
+                "step": 0,
+                "generated_tokens": 1000,
+                "stats": {
+                    "step_time": 10.0,
+                    "n_trajectories": 16,
+                    "n_updates": 1,
+                    "rollout_time": 6.0,
+                    "train_time": 3.0,
+                    "recompute_logprob_time": 0.0,
+                    "weight_sync_time": 1.0,
+                    "reward_mean": 0.5,
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (rdir / "generations.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"route": {"request_id": "req1", "tp_degree": 1}}),
+                json.dumps({"route": {"request_id": "req1", "tp_degree": 4}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sum_out = summarize(synth_root)
+    assert sum_out["runs"][0]["observed_tp_migrations"] == 1
+    assert sum_out["runs"][0]["after_first_step_samples_per_second"] == pytest.approx(1.6)

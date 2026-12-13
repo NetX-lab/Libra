@@ -6,7 +6,7 @@ This directory organizes Libra into **three progressive reproduction tiers** so 
 | :--- | :--- | :--- | :--- | :--- |
 | **Tier 1 (Pathway 1)** | 0-GPU Analytic Scheduling Replay & GRP Offline Benchmark (`round_robin`, `least_connections`, `length_aware`, `la_mlfq`, `cmlfq`, `cmlfq_cost`, plus `GlobalResourcePlanner`) | **0 GPUs** (CPU only) | ~1–3 seconds | Ready ([tier1_zero_gpu_replay/](tier1_zero_gpu_replay/)) |
 | **Tier 1 (Pathway 2)** | Real-GPU Live vLLM Judge Replay (eliminates `RolloutCostModel` simulator by dispatching trace turns directly to live heterogeneous `vLLM` servers) | **8 GPUs** (`TP=[1, 1, 2, 4]`) | ~15–20 minutes | Ready ([tier1_zero_gpu_replay/](tier1_zero_gpu_replay/)) |
-| **Tier 2** | 4-GPU Real Small-Scale Closed Loop (`DAPO-Math` + `Qwen3-4B`, 1 Train + 3 Heterogeneous Rollout GPUs, plus Google Colab launcher) | **4 GPUs** (or single-node Colab / local server) | ~15–30 minutes | Upcoming (Step 4) |
+| **Tier 2** | Real-GPU Heterogeneous Closed-Loop RL (`DAPO-Math` + `Qwen3-4B` 4/8-GPU quickstart & native `Qwen3-32B` 5-policy long-tail suite, GRP/EHP 8-GPU benchmarks, plus 1-GPU Google Colab launcher) | **1–8 GPUs** (single node / Colab; **11 GPUs** across 2 nodes for `Qwen3-32B` 3-tier Mode 1) | ~15–60 minutes | Ready ([tier2_four_gpu_closed_loop/](tier2_four_gpu_closed_loop/)) |
 | **Tier 3** | Paper-Scale Reproduction (`32 GPUs`: 4×8 H20 cluster, `R2E-Gym` + `Qwen3-14B`, `Search-R1` / `DAPO-Math` presets, SSH/`torchrun` + minimal Slurm template) | **32 GPUs** (4×8 H20 / H100 / A800) | Paper scale | Upcoming (Step 5) |
 
 ---

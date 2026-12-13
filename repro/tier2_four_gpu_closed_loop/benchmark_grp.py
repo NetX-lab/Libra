@@ -235,12 +235,12 @@ def build_grp_allocation_plan(
     config_path = run_dir / "config.yaml"
     control_dir = run_dir / "control"
     tree_path = run_dir / "tree.json"
-    kv_storage_dir = run_dir / "kv_cache"
+    kv_storage_dir: Path | None = None
 
     plan["run_dir"] = str(run_dir)
     plan["config_path"] = str(config_path)
     plan["policy"] = spec.policy
-    plan["kv_storage_dir"] = str(kv_storage_dir)
+    plan["kv_storage_dir"] = None
     plan["grp_allocation"] = {
         "name": spec.name,
         "description": spec.description,
@@ -332,6 +332,7 @@ def build_grp_allocation_plan(
                     max_num_seqs=_max_num_seqs_for_tp(tp),
                     seed=seed,
                     kv_storage_dir=kv_storage_dir,
+                    enable_cuda_graphs=True,
                 ),
             }
         )

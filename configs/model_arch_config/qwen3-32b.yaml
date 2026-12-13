@@ -1,0 +1,13 @@
+# ============================================================
+# Qwen3-32B dense architecture config
+#   model_arch_config: model_arch_config/qwen3-32b.yaml
+# ============================================================
+
+num_params: 32.8e+9
+d_model: 5120
+n_layers: 64
+n_heads: 64
+n_kv_heads: 8               # GQA (8:1)
+vocab_size: 151936
+intermediate_size: 25600
+dtype_bytes: 2              # BF16
