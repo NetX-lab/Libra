@@ -1,4 +1,4 @@
-# Tier 2 — 8-GPU & 4-GPU Heterogeneous Closed-Loop RL & Google Colab Quickstart
+# Tier 2 — Single-Node End-to-End Closed-Loop RL & System Benchmarks
 
 Tier 2 provides **Slurm-free** real-GPU **end-to-end closed-loop RL** entry points (`AsyncRLTrainer` + `FSDPTrainEngine` + `DAPOMathWorkflow` + supervised `vllm_hot_reload_api_server.py` with confirmed in-place weight reloads):
 
@@ -20,14 +20,14 @@ Runs `1 × FSDPTrainEngine` on GPU `0` + `TP=1` on GPU `1` + `TP=2` on GPUs `2,3
 
 ```bash
 # Dry-run: validate topology, CostModel profile, seeded trees, and commands without GPUs
-python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py \
+python3 repro/tier2_single_node_e2e/launch_e2e.py \
   --mode 8gpu \
   --policy all \
   --gpus 0,1,2,3,4,5,6,7 \
   --dry-run
 
 # End-to-end real-GPU closed-loop RL run on 8x H20-3e
-bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
+bash repro/tier2_single_node_e2e/run_8gpu.sh \
   --gpus 0,1,2,3,4,5,6,7 \
   --model Qwen/Qwen3-4B \
   --output-dir ./logs/tier2_8gpu
@@ -45,7 +45,7 @@ Evaluates native **`Qwen3-32B`** (`61.03 GiB` BF16 weights, 64 layers, GQA `64/8
 
 ```bash
 # CPU dry-run: materialize 5-policy configs, long-tail JSONL dataset, and seeded causal trees
-python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py \
+python3 repro/tier2_single_node_e2e/launch_e2e.py \
   --mode 8gpu \
   --preset qwen3-32b-longtail \
   --policy all \
@@ -54,7 +54,7 @@ python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py \
 
 # 2-Node execution (4 FSDP Train GPUs on Node 0 + 7 Rollout GPUs [TP=1, 2, 4] on Node 1, shared output-dir):
 # On Rollout Node (Node 1):
-bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
+bash repro/tier2_single_node_e2e/run_8gpu.sh \
   --preset qwen3-32b-longtail \
   --launch-role rollout-only \
   --rollout-bind-host 0.0.0.0 \
@@ -64,7 +64,7 @@ bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
   --output-dir /shared/logs/tier2_qwen3_32b
 
 # On Train Node (Node 0):
-bash repro/tier2_four_gpu_closed_loop/run_8gpu.sh \
+bash repro/tier2_single_node_e2e/run_8gpu.sh \
   --preset qwen3-32b-longtail \
   --launch-role train-only \
   --rollout-host <NODE1_IP> \
@@ -92,19 +92,19 @@ Runs 1 FSDP trainer on GPU 0 and 2 heterogeneous vLLM rollout instances on GPUs 
 
 ```bash
 # Single policy run (default: cmlfq_cost on DAPO-Math mini + Qwen3-4B)
-bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
+bash repro/tier2_single_node_e2e/run_4gpu.sh \
   --model Qwen/Qwen3-4B \
   --gpus 0,1,2,3
 
 # Full policy sweep across round_robin, least_connections, and cmlfq_cost
-bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
+bash repro/tier2_single_node_e2e/run_4gpu.sh \
   --model Qwen/Qwen3-4B \
   --policy all \
   --gpus 0,1,2,3 \
   --output-dir ./logs/tier2_ab
 
 # Example: single-node 8x H20 Qwen3-32B 2-tier long-tail run (4 FSDP Train GPUs 0..3 + TP=[1,2] on GPUs 4..6)
-bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
+bash repro/tier2_single_node_e2e/run_4gpu.sh \
   --preset qwen3-32b-longtail \
   --gpus 0,1,2,3,4,5,6 \
   --policy all \
@@ -115,7 +115,7 @@ bash repro/tier2_four_gpu_closed_loop/run_4gpu.sh \
 Validate configs and inspect exact commands without starting GPUs:
 
 ```bash
-python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py --dry-run
+python3 repro/tier2_single_node_e2e/launch_e2e.py --dry-run
 ```
 
 ---
@@ -124,12 +124,12 @@ python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py --dry-run
 
 Open [colab_quickstart.ipynb](colab_quickstart.ipynb) directly in Google Colab:
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_four_gpu_closed_loop/colab_quickstart.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_single_node_e2e/colab_quickstart.ipynb)
 
 Or launch locally on any single GPU (`T4` / `L4` / `A100` / `RTX`):
 
 ```bash
-python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py \
+python3 repro/tier2_single_node_e2e/launch_e2e.py \
   --mode colab-1gpu \
   --colab-tier auto \
   --steps 4
@@ -163,10 +163,10 @@ Evaluates `PreflightPlanner` / `TwoLevelNestedOptimizer` configuration selection
 
 ```bash
 # CPU dry-run (Phase 1 planning + Phase 2 config validation without GPUs):
-python3 repro/tier2_four_gpu_closed_loop/benchmark_grp.py --dry-run --output-dir /tmp/grp_dry
+python3 repro/tier2_single_node_e2e/benchmark_grp.py --dry-run --output-dir /tmp/grp_dry
 
 # Full 8 x H20 closed-loop benchmark:
-bash repro/tier2_four_gpu_closed_loop/run_grp.sh
+bash repro/tier2_single_node_e2e/run_grp.sh
 ```
 
 ---
@@ -187,17 +187,17 @@ Verifies elastic GPU borrowing from the heterogeneous rollout pool to accelerate
 
 ```bash
 # CPU dry-run (Phase 1, Phase 2, and CPU gradient-parity verification):
-python3 repro/tier2_four_gpu_closed_loop/benchmark_ehp.py --dry-run --output-dir /tmp/ehp_dry
+python3 repro/tier2_single_node_e2e/benchmark_ehp.py --dry-run --output-dir /tmp/ehp_dry
 
 # Full multi-GPU H20 EHP benchmark:
-bash repro/tier2_four_gpu_closed_loop/run_ehp.sh
+bash repro/tier2_single_node_e2e/run_ehp.sh
 ```
 
 ---
 
 ## Bundled Sample Data, Scripts & Templates
 
-- [launch_4gpu.py](launch_4gpu.py), [qwen3_32b_longtail.py](qwen3_32b_longtail.py), [run_8gpu.sh](run_8gpu.sh), & [run_4gpu.sh](run_4gpu.sh): Slurm-free 3-tier (`--mode 8gpu`) and 2-tier (`--mode 4gpu`) closed-loop RL launcher (`--preset qwen3-4b` & `--preset qwen3-32b-longtail`) and 1-GPU Colab (`--mode colab-1gpu`) launcher.
+- [launch_e2e.py](launch_e2e.py), [qwen3_32b_longtail.py](qwen3_32b_longtail.py), [run_8gpu.sh](run_8gpu.sh), & [run_4gpu.sh](run_4gpu.sh): Slurm-free 3-tier (`--mode 8gpu`) and 2-tier (`--mode 4gpu`) closed-loop RL launcher (`--preset qwen3-4b` & `--preset qwen3-32b-longtail`) and 1-GPU Colab (`--mode colab-1gpu`) launcher.
 - [benchmark_grp.py](benchmark_grp.py) & [run_grp.sh](run_grp.sh): GRP `PreflightPlanner` cost-model verification and 3-way `8 × H20` closed-loop allocation benchmark.
 - [benchmark_ehp.py](benchmark_ehp.py) & [run_ehp.sh](run_ehp.sh): EHP 3-phase rollout lending, `ElasticHybridPool` / `ZERO_SYNC` / IPC safety, and real `Qwen3-4B` multi-GPU elastic training benchmark.
 - [colab_quickstart.ipynb](colab_quickstart.ipynb): End-to-end Google Colab notebook (Tier 1 replay + Tier 2 closed-loop RL).

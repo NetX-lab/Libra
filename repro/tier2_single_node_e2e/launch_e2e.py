@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Slurm-free Tier 2 launcher for 8-GPU / 4-GPU heterogeneous and 1-GPU Colab closed-loop RL.
+"""Slurm-free Tier 2 single-node end-to-end launcher for 8-GPU / 4-GPU heterogeneous and 1-GPU Colab closed-loop RL.
 
 Supports both the lightweight single-node `qwen3-4b` presets and the long-tail
 native `qwen3-32b-longtail` preset (`4 FSDP Train + 7 Rollout [TP=1, TP=2, TP=4]`
@@ -68,7 +68,7 @@ from RL_Framework.infra.scheduling.cmlfq_tool_state import (  # noqa: E402
     PayloadSizeClass,
     ToolReturnState,
 )
-from RL_Framework.repro.tier2_four_gpu_closed_loop.qwen3_32b_longtail import (  # noqa: E402
+from repro.tier2_single_node_e2e.qwen3_32b_longtail import (  # noqa: E402
     seed_qwen3_32b_tree,
     write_qwen3_32b_dataset,
 )
@@ -76,18 +76,18 @@ from RL_Framework.scripts.summarize_scheduler_rl import summarize  # noqa: E402
 
 
 DEFAULT_DATASET = (
-    REPO_ROOT / "repro/tier2_four_gpu_closed_loop/sample_data/dapo_math_mini.jsonl"
+    REPO_ROOT / "repro/tier2_single_node_e2e/sample_data/dapo_math_mini.jsonl"
 )
 DEFAULT_COST_PROFILE = (
-    REPO_ROOT / "repro/tier2_four_gpu_closed_loop/sample_data/dapo_cost_profile.json"
+    REPO_ROOT / "repro/tier2_single_node_e2e/sample_data/dapo_cost_profile.json"
 )
 QWEN3_32B_COST_PROFILE_3TIER = (
     REPO_ROOT
-    / "repro/tier2_four_gpu_closed_loop/sample_data/dapo_qwen3_32b_cost_profile_3tier.json"
+    / "repro/tier2_single_node_e2e/sample_data/dapo_qwen3_32b_cost_profile_3tier.json"
 )
 QWEN3_32B_COST_PROFILE_2TIER = (
     REPO_ROOT
-    / "repro/tier2_four_gpu_closed_loop/sample_data/dapo_qwen3_32b_cost_profile_2tier.json"
+    / "repro/tier2_single_node_e2e/sample_data/dapo_qwen3_32b_cost_profile_2tier.json"
 )
 
 SUPPORTED_PRESETS = ("qwen3-4b", "qwen3-32b-longtail")

@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from repro.tier2_four_gpu_closed_loop.launch_4gpu import (
+from repro.tier2_single_node_e2e.launch_e2e import (
     COLAB_TIER_PRESETS,
     REPO_ROOT,
     build_run_plan,
@@ -27,19 +27,19 @@ from RL_Framework.infra.scheduling.load_balance import LoadBalanceScheduler
 
 
 SAMPLE_DATASET = (
-    REPO_ROOT / "repro/tier2_four_gpu_closed_loop/sample_data/dapo_math_mini.jsonl"
+    REPO_ROOT / "repro/tier2_single_node_e2e/sample_data/dapo_math_mini.jsonl"
 )
 COST_PROFILE = (
-    REPO_ROOT / "repro/tier2_four_gpu_closed_loop/sample_data/dapo_cost_profile.json"
+    REPO_ROOT / "repro/tier2_single_node_e2e/sample_data/dapo_cost_profile.json"
 )
-CONFIG_8GPU = REPO_ROOT / "repro/tier2_four_gpu_closed_loop/config_8gpu_qwen3_4b.yaml"
-CONFIG_4GPU = REPO_ROOT / "repro/tier2_four_gpu_closed_loop/config_4gpu_qwen3_4b.yaml"
-CONFIG_COLAB = REPO_ROOT / "repro/tier2_four_gpu_closed_loop/config_colab_1gpu.yaml"
+CONFIG_8GPU = REPO_ROOT / "repro/tier2_single_node_e2e/config_8gpu_qwen3_4b.yaml"
+CONFIG_4GPU = REPO_ROOT / "repro/tier2_single_node_e2e/config_4gpu_qwen3_4b.yaml"
+CONFIG_COLAB = REPO_ROOT / "repro/tier2_single_node_e2e/config_colab_1gpu.yaml"
 COLAB_NOTEBOOK = (
-    REPO_ROOT / "repro/tier2_four_gpu_closed_loop/colab_quickstart.ipynb"
+    REPO_ROOT / "repro/tier2_single_node_e2e/colab_quickstart.ipynb"
 )
-LAUNCH_SCRIPT = REPO_ROOT / "repro/tier2_four_gpu_closed_loop/launch_4gpu.py"
-RUN_8GPU_SH = REPO_ROOT / "repro/tier2_four_gpu_closed_loop/run_8gpu.sh"
+LAUNCH_SCRIPT = REPO_ROOT / "repro/tier2_single_node_e2e/launch_e2e.py"
+RUN_8GPU_SH = REPO_ROOT / "repro/tier2_single_node_e2e/run_8gpu.sh"
 
 
 def test_dapo_math_mini_dataset():
@@ -101,7 +101,7 @@ def test_static_tier2_and_colab_yaml_configs():
     assert isinstance(sched_colab, LoadBalanceScheduler)
 
 
-def test_launch_4gpu_dry_run_slurm_free(tmp_path: Path):
+def test_launch_e2e_dry_run_slurm_free(tmp_path: Path):
     env = dict(os.environ)
     env.pop("SLURM_JOB_ID", None)
 
@@ -225,8 +225,8 @@ def test_colab_notebook_structure():
     assert "code" in cell_types
 
     all_text = "\n".join("".join(c["source"]) for c in nb["cells"])
-    assert "colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_four_gpu_closed_loop/colab_quickstart.ipynb" in all_text
-    assert "repro/tier2_four_gpu_closed_loop/launch_4gpu.py" in all_text
+    assert "colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_single_node_e2e/colab_quickstart.ipynb" in all_text
+    assert "repro/tier2_single_node_e2e/launch_e2e.py" in all_text
     assert "--mode colab-1gpu" in all_text
     assert "repro/tier1_zero_gpu_replay/run_replay.py" in all_text
     assert "latex2sympy2" in all_text
@@ -569,11 +569,11 @@ def test_benchmark_grp_dry_run_and_preflight_selection(tmp_path: Path) -> None:
     """GRP benchmark Phase 1 + Phase 2 dry-run selects 1 train + TP=[4,2,1] on 8 GPUs."""
     from types import SimpleNamespace
 
-    from repro.tier2_four_gpu_closed_loop import benchmark_grp, launch_4gpu
+    from repro.tier2_single_node_e2e import benchmark_grp, launch_e2e
 
     args = SimpleNamespace(
         model=benchmark_grp.DEFAULT_MODEL,
-        dataset=str(launch_4gpu.DEFAULT_DATASET),
+        dataset=str(launch_e2e.DEFAULT_DATASET),
         output_dir=str(tmp_path / "grp_dry"),
         steps=None,
         batch_size=None,
@@ -625,7 +625,7 @@ def test_benchmark_ehp_dry_run_and_elastic_lifecycle(tmp_path: Path) -> None:
     """EHP benchmark Phase 1 + Phase 2 + CPU Phase 3 dry-run checks lifecycle & gradient parity."""
     from types import SimpleNamespace
 
-    from repro.tier2_four_gpu_closed_loop import benchmark_ehp
+    from repro.tier2_single_node_e2e import benchmark_ehp
 
     args = SimpleNamespace(
         model=benchmark_ehp.DEFAULT_MODEL,
@@ -730,13 +730,13 @@ def test_benchmark_grp_enables_cuda_graphs_and_prefix_caching_on_recompute(
     tmp_path: Path,
 ) -> None:
     """GRP Phase 2 recompute plans must enable CUDA graphs & prefix caching without CPU-offload flags."""
-    from repro.tier2_four_gpu_closed_loop import benchmark_grp, launch_4gpu
+    from repro.tier2_single_node_e2e import benchmark_grp, launch_e2e
 
     for spec in benchmark_grp.GRP_ALLOCATIONS:
         plan = benchmark_grp.build_grp_allocation_plan(
             spec,
             output_dir=tmp_path / "grp_cmd_check",
-            dataset_path=launch_4gpu.DEFAULT_DATASET,
+            dataset_path=launch_e2e.DEFAULT_DATASET,
             model_path=None,
             steps=4,
             batch_size=16,
@@ -769,7 +769,7 @@ def test_mode1_qwen3_32b_longtail_preset_and_static_yaml(tmp_path: Path) -> None
     from RL_Framework.scripts.summarize_scheduler_rl import summarize
 
     static_32b_yaml = (
-        REPO_ROOT / "repro/tier2_four_gpu_closed_loop/config_qwen3_32b_longtail.yaml"
+        REPO_ROOT / "repro/tier2_single_node_e2e/config_qwen3_32b_longtail.yaml"
     )
     assert static_32b_yaml.is_file()
     cfg_static = AsyncRLConfig.from_yaml(str(static_32b_yaml))

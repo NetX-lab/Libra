@@ -15,11 +15,11 @@ Verifies Elastic Hybrid Parallelism across three phases:
 
 Usage:
   # Local CPU dry-run (verifies Phase 1, Phase 2, and CPU Phase 3):
-  python repro/tier2_four_gpu_closed_loop/benchmark_ehp.py --dry-run \\
+  python repro/tier2_single_node_e2e/benchmark_ehp.py --dry-run \\
       --output-dir /tmp/ehp_dry_run
 
   # Real 8x H20 GPU benchmark:
-  python repro/tier2_four_gpu_closed_loop/benchmark_ehp.py \\
+  python repro/tier2_single_node_e2e/benchmark_ehp.py \\
       --model /mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B \\
       --output-dir /workspace/libra-tier2-eval/runs/h20_8gpu_ehp
 """
@@ -56,7 +56,7 @@ from infra.elastic.hybrid_pool import (
 )
 from infra.elastic.rollout_lending import loan_replica_capacity
 
-DEFAULT_DATASET = REPO_ROOT / "repro" / "tier2_four_gpu_closed_loop" / "sample_data" / "dapo_math_mini.jsonl"
+DEFAULT_DATASET = REPO_ROOT / "repro" / "tier2_single_node_e2e" / "sample_data" / "dapo_math_mini.jsonl"
 DEFAULT_MODEL = "/mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B"
 
 

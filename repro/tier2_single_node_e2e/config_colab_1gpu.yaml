@@ -1,5 +1,5 @@
 # Tier 2 Colab: 1-GPU Co-Located Closed Loop (1 vLLM Rollout + 1 FSDP Trainer sharing GPU 0)
-# Default preset sized for Colab Free T4 16GB (launch_4gpu.py scales automatically on L4 / A100).
+# Default preset sized for Colab Free T4 16GB (launch_e2e.py scales automatically on L4 / A100).
 hardware_config: ../../configs/hardware_config/a800_80g.yaml
 model_arch_config: ../../configs/model_arch_config/qwen2.5-3b.yaml
 
