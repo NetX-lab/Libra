@@ -15,11 +15,11 @@ Verifies Global Resource Planner across two phases:
 
 Usage:
   # Local CPU dry-run (Phase 1 planning + Phase 2 config/plan verification):
-  python repro/tier2_four_gpu_closed_loop/benchmark_grp.py --dry-run \\
+  python repro/tier2_single_node_e2e/benchmark_grp.py --dry-run \\
       --output-dir /tmp/grp_dry_run
 
   # Real 8x H20 GPU benchmark:
-  python repro/tier2_four_gpu_closed_loop/benchmark_grp.py \\
+  python repro/tier2_single_node_e2e/benchmark_grp.py \\
       --model /mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B \\
       --output-dir /workspace/libra-tier2-eval/runs/h20_8gpu_grp
 """
@@ -49,11 +49,11 @@ from infra.cost_model.optimizer import (
     TrainParallelConfig,
 )
 from infra.cost_model.preflight_planner import PreflightPlanner
-from repro.tier2_four_gpu_closed_loop import launch_4gpu
+from repro.tier2_single_node_e2e import launch_single_node
 
 DEFAULT_MODEL = "/mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B"
 DEFAULT_CONFIG = (
-    REPO_ROOT / "repro" / "tier2_four_gpu_closed_loop" / "config_8gpu_qwen3_4b.yaml"
+    REPO_ROOT / "repro" / "tier2_single_node_e2e" / "config_8gpu_qwen3_4b.yaml"
 )
 
 
@@ -208,10 +208,10 @@ def build_grp_allocation_plan(
     max_new_tokens: int | None,
     python_bin: str,
 ) -> dict[str, Any]:
-    """Build a launch_4gpu-compatible run plan for one 8-GPU GRP allocation."""
-    # Start from launch_4gpu's verified 8-GPU base plan, then rewire topology & directory.
+    """Build a launch_single_node-compatible run plan for one 8-GPU GRP allocation."""
+    # Start from launch_single_node's verified 8-GPU base plan, then rewire topology & directory.
     plan = deepcopy(
-        launch_4gpu.build_run_plan(
+        launch_single_node.build_run_plan(
             mode="8gpu",
             policy=spec.policy,
             gpus=list(range(8)),
@@ -235,12 +235,12 @@ def build_grp_allocation_plan(
     config_path = run_dir / "config.yaml"
     control_dir = run_dir / "control"
     tree_path = run_dir / "tree.json"
-    kv_storage_dir = run_dir / "kv_cache"
+    kv_storage_dir: Path | None = None
 
     plan["run_dir"] = str(run_dir)
     plan["config_path"] = str(config_path)
     plan["policy"] = spec.policy
-    plan["kv_storage_dir"] = str(kv_storage_dir)
+    plan["kv_storage_dir"] = None
     plan["grp_allocation"] = {
         "name": spec.name,
         "description": spec.description,
@@ -278,7 +278,7 @@ def build_grp_allocation_plan(
 
     hetero = cfg["heterogeneous_rollout"]
     hetero["total_gpus"] = spec.rollout_gpus
-    hetero["scheduling"] = launch_4gpu._scheduling_block(
+    hetero["scheduling"] = launch_single_node._scheduling_block(
         spec.policy,
         run_dir,
         "recompute",
@@ -318,7 +318,7 @@ def build_grp_allocation_plan(
                 "port": port,
                 "health_url": health_url,
                 "log_path": str(log_path),
-                "command": launch_4gpu._vllm_supervisor_command(
+                "command": launch_single_node._vllm_supervisor_command(
                     python_bin,
                     instance_id=inst_id,
                     control_dir=control_dir,
@@ -332,6 +332,7 @@ def build_grp_allocation_plan(
                     max_num_seqs=_max_num_seqs_for_tp(tp),
                     seed=seed,
                     kv_storage_dir=kv_storage_dir,
+                    enable_cuda_graphs=True,
                 ),
             }
         )
@@ -482,7 +483,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             and _is_completed_run(run_dir, expected_steps)
         )
         if not reused:
-            launch_4gpu.materialize_run_plan(plan)
+            launch_single_node.materialize_run_plan(plan)
 
         # Validate config with AsyncRLConfig.from_yaml (when newly materialized or present).
         cfg_file = Path(plan["config_path"])
@@ -518,7 +519,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             continue
 
         t0 = time.perf_counter()
-        launch_4gpu.execute_run_plan(plan, timeout_s=args.timeout_s)
+        launch_single_node.execute_run_plan(plan, timeout_s=args.timeout_s)
         exec_wall_s = time.perf_counter() - t0
         parsed = _parse_run_metrics(run_dir, spec)
         parsed["exec_wall_s"] = round(exec_wall_s, 3)
@@ -551,7 +552,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="GRP 8-GPU Benchmark")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--dataset", default=str(launch_4gpu.DEFAULT_DATASET))
+    parser.add_argument("--dataset", default=str(launch_single_node.DEFAULT_DATASET))
     parser.add_argument(
         "--output-dir",
         default="/workspace/libra-tier2-eval/runs/h20_8gpu_grp",

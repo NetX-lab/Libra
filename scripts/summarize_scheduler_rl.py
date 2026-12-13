@@ -30,12 +30,29 @@ def summarize(root):
         gens = read_lines(run/'generations.jsonl')
         imports = [g['offload'] for g in gens if g.get('offload', {}).get('imported_tokens',0)>0]
         warm = steps[1:]
+        warm_seconds = sum(s['stats']['step_time'] for s in warm)
+        after_first_sps = (
+            sum(s['stats']['n_trajectories'] for s in warm) / warm_seconds
+            if warm and warm_seconds > 0
+            else samples / seconds
+        )
+        gen_by_req = {}
+        for g in gens:
+            rt = g.get('route') or {}
+            tp = int(rt.get('tp_degree') or 0)
+            rid = str(rt.get('request_id') or '')
+            if rid and tp > 0:
+                gen_by_req.setdefault(rid, []).append(tp)
+        observed_migrations = sum(
+            sum(1 for a, b in zip(tps, tps[1:]) if a != b)
+            for tps in gen_by_req.values()
+        )
         row = dict(policy=policy, seed=int(seed), steps=len(steps), samples=samples,
             optimizer_updates=sum(s['stats']['n_updates'] for s in steps),
             loop_seconds=seconds, process_seconds=completion['end']-completion['start'],
             samples_per_second=samples/seconds, generated_tokens=tokens,
             generated_tokens_per_second=tokens/seconds,
-            after_first_step_samples_per_second=sum(s['stats']['n_trajectories'] for s in warm)/sum(s['stats']['step_time'] for s in warm),
+            after_first_step_samples_per_second=after_first_sps,
             rollout_wait_seconds=sum(s['stats']['rollout_time'] for s in steps),
             train_seconds=sum(s['stats']['train_time'] for s in steps),
             recompute_seconds=sum(s['stats']['recompute_logprob_time'] for s in steps),
@@ -44,6 +61,7 @@ def summarize(root):
             kv_import_generations=len(imports), imported_tokens=sum(i['imported_tokens'] for i in imports),
             kv_visible_wait_ms=sum(g.get('offload', {}).get('visible_wait_ms',0) for g in gens),
             generation_calls=len(gens), reload_acks=len(acks),
+            observed_tp_migrations=observed_migrations,
             route_counts={})
         for g in gens:
             key=str(g.get('route', {}).get('tp_degree','unknown'))
@@ -57,7 +75,7 @@ def summarize(root):
             generated_tokens_per_second=sum(r['generated_tokens'] for r in rows)/sum(r['loop_seconds'] for r in rows))
     improvements={}
     if 'cmlfq_cost' in aggregates:
-        for baseline in ('round_robin','least_connections'):
+        for baseline in ('round_robin', 'least_connections', 'la_mlfq', 'cmlfq'):
             if baseline in aggregates:
                 improvements[baseline]={metric:100*(aggregates['cmlfq_cost'][metric]/aggregates[baseline][metric]-1)
                     for metric in ('samples_per_second','generated_tokens_per_second')}

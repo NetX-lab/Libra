@@ -88,7 +88,7 @@ heterogeneous_rollout:
     enable_fallback: true
     cmlfq_rebuild_interval: 8
     cmlfq_tree_path: "./logs/tier2_8gpu/tree.json"
-    cmlfq_cost_profile_path: "./repro/tier2_four_gpu_closed_loop/sample_data/dapo_cost_profile.json"
+    cmlfq_cost_profile_path: "./repro/tier2_single_node_e2e/sample_data/dapo_cost_profile.json"
     cmlfq_kv_backend: "recompute"
     cmlfq_kv_transfer_tp_pairs: []
     cmlfq_buckets:

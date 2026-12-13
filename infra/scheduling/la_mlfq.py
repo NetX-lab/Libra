@@ -508,10 +508,24 @@ class LAMLFQScheduler(BaseScheduler):
 
     # ----------------------------------------------------------------
 
+    def _bucket_rank(self, bucket: str) -> int:
+        """Return monotonic bucket tier rank ordered by configured max_tokens."""
+        ordered = sorted(
+            self._buckets.items(),
+            key=lambda item: float(item[1].get("max_tokens", float("inf"))),
+        )
+        for rank_idx, (bname, _) in enumerate(ordered):
+            if bname == bucket:
+                return rank_idx
+        fallback_order = {"short": 0, "medium": 1, "long": 2, "extra_long": 3}
+        return fallback_order.get(bucket, -1)
+
     def _categorize_to_bucket(self, input_tokens: int) -> str:
         """Categorize to bucket."""
-
-        short_th = self._thresholds.get("short", 5000)
+        default_short = int(
+            self._buckets.get("short", {}).get("max_tokens", 5000)
+        )
+        short_th = int(self._thresholds.get("short", default_short))
         if input_tokens <= short_th:
             return "short"
         return "long"
@@ -539,25 +553,30 @@ class LAMLFQScheduler(BaseScheduler):
         if not prompt_id:
             return self._default_length_route(input_tokens, prompt_id, max_new_tokens)
 
-
+        length_bucket = self._categorize_to_bucket(input_tokens)
         historical_bucket = self.history_table.lookup(
             prompt_id, current_epoch=self._current_epoch
         )
         if historical_bucket:
+            promoted = (
+                self._bucket_rank(length_bucket)
+                > self._bucket_rank(historical_bucket)
+            )
+            target_bucket = length_bucket if promoted else historical_bucket
+            route_reason = "length_promotion" if promoted else "history_hit"
             logger.debug(
-                f"[LA-MLFQ] inter-epoch hit: prompt={prompt_id}, "
-                f"bucket={historical_bucket}"
+                f"[LA-MLFQ] history lookup: prompt={prompt_id}, "
+                f"historical={historical_bucket}, length_bucket={length_bucket}, "
+                f"selected={target_bucket}"
             )
             result = self._route_to_bucket(
-                historical_bucket, input_tokens, prompt_id,
-                reason="history_hit", max_new_tokens=max_new_tokens,
+                target_bucket, input_tokens, prompt_id,
+                reason=route_reason, max_new_tokens=max_new_tokens,
             )
             if result.instance_index >= 0:
                 return result
 
-
-
-        if n_samples > 1:
+        if n_samples > 1 and length_bucket == "short":
 
             if self.scout_manager.should_scout(prompt_id):
 
@@ -795,8 +814,20 @@ class LAMLFQScheduler(BaseScheduler):
 
 
         if prompt_id and final_bucket:
+            existing_bucket = self.history_table.lookup(
+                prompt_id, current_epoch=self._current_epoch
+            )
+            best_bucket = (
+                existing_bucket
+                if (
+                    existing_bucket
+                    and self._bucket_rank(existing_bucket)
+                    > self._bucket_rank(final_bucket)
+                )
+                else final_bucket
+            )
             self.history_table.update(
-                prompt_id, final_bucket, epoch=self._current_epoch
+                prompt_id, best_bucket, epoch=self._current_epoch
             )
 
 
