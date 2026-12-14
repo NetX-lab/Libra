@@ -48,6 +48,18 @@ except ImportError:
     _HAS_REQUESTS = False
 
 # ---------------------------------------------------------------------------
+# Optional floo-sandbox import (used by Floo sandbox mode)
+# Install with: pip install floo-sandbox
+# ---------------------------------------------------------------------------
+try:
+    import floo_sandbox
+
+    _HAS_FLOO_SANDBOX = True
+except ImportError:
+    _HAS_FLOO_SANDBOX = False
+    floo_sandbox = None  # type: ignore
+
+# ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 DEFAULT_TIMEOUT = 10
@@ -640,14 +652,21 @@ def _remote_process_single_case(
     case_index: int,
     stdin_data: Any,
     expected_output: Any,
-    sandbox_fusion_url: str,
+    sandbox_fusion_url: Optional[str],
     generation: str,
     timeout: int,
     memory_limit_mb: int,
     language: str,
     fn_name: Optional[str] = None,
+    runner=None,
 ) -> tuple[int | bool, dict[str, Any]]:
-    """Process a single test case via remote sandbox."""
+    """Process a single test case via remote sandbox.
+
+    ``runner`` optionally replaces the sandbox_fusion HTTP call: it takes
+    ``(code, stdin)`` and returns ``(api_response, error_msg)`` in the same
+    shape as :func:`_call_sandbox_api`. The Floo mode uses this so both
+    remote backends share the wrapper, comparison, and metadata logic.
+    """
     current_generation_code = generation
 
     if fn_name and language == "python":
@@ -696,15 +715,18 @@ if __name__ == "__main__":
         current_generation_code = wrapper_code
 
     stdin = None if stdin_data is None else str(stdin_data)
-    api_response, error_msg = _call_sandbox_api(
-        sandbox_fusion_url=sandbox_fusion_url,
-        code=current_generation_code,
-        stdin=stdin,
-        compile_timeout=timeout,
-        run_timeout=timeout,
-        memory_limit_mb=memory_limit_mb,
-        language=language,
-    )
+    if runner is not None:
+        api_response, error_msg = runner(current_generation_code, stdin)
+    else:
+        api_response, error_msg = _call_sandbox_api(
+            sandbox_fusion_url=sandbox_fusion_url,
+            code=current_generation_code,
+            stdin=stdin,
+            compile_timeout=timeout,
+            run_timeout=timeout,
+            memory_limit_mb=memory_limit_mb,
+            language=language,
+        )
 
     metadata: dict[str, Any] = {
         "case_index": case_index,
@@ -786,14 +808,15 @@ if __name__ == "__main__":
 
 
 def remote_check_correctness(
-    sandbox_fusion_url: str,
+    sandbox_fusion_url: Optional[str],
     in_outs: Optional[dict],
     generation: str,
     timeout: int = DEFAULT_TIMEOUT,
     memory_limit_mb: int = 1024,
     language: str = "python",
+    runner=None,
 ) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Check correctness via remote sandbox_fusion."""
+    """Check correctness via remote sandbox_fusion (or ``runner`` if given)."""
     if not in_outs or "inputs" not in in_outs or "outputs" not in in_outs:
         return [-1], [{"error": "Invalid input/output data"}]
 
@@ -821,6 +844,7 @@ def remote_check_correctness(
                 memory_limit_mb,
                 language,
                 fn_name,
+                runner,
             ): i
             for i, stdin_data in enumerate(inputs)
         }
@@ -855,12 +879,132 @@ def remote_check_correctness(
 
 
 # =============================================================================
+# Remote Floo sandboxes (https://getfloo.com)
+# =============================================================================
+
+DEFAULT_FLOO_APP_NAME = "libra-code-executor"
+
+_floo_app = None
+_floo_app_name: Optional[str] = None
+_floo_app_lock = threading.Lock()
+
+
+def _get_floo_app(app_name: str):
+    """Return the (cached) Floo app sandboxes are created under."""
+    global _floo_app, _floo_app_name
+    with _floo_app_lock:
+        if _floo_app is None or _floo_app_name != app_name:
+            _floo_app = floo_sandbox.App.lookup(app_name, create_if_missing=True)
+            _floo_app_name = app_name
+        return _floo_app
+
+
+def _call_floo_sandbox(
+    code: str,
+    stdin: Optional[str],
+    timeout: int,
+    memory_limit_mb: int,
+    language: str = "python",
+    app_name: str = DEFAULT_FLOO_APP_NAME,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Run one case in a fresh Floo sandbox.
+
+    Returns the same ``(api_response, error_msg)`` shape as
+    :func:`_call_sandbox_api`, so grading and metadata handling are shared
+    with the sandbox_fusion mode. Authentication is the ``FLOO_API_KEY``
+    environment variable read by the floo-sandbox SDK (``FLOO_KEY`` is
+    accepted as an alias); for a person's key, ``FLOO_ORG_ID`` selects the
+    org, per the SDK docs.
+    """
+    if not _HAS_FLOO_SANDBOX:
+        return None, "floo-sandbox is not installed; run: pip install floo-sandbox"
+    if language != "python":
+        return None, f"Floo mode supports language='python' only, got: {language}"
+    if not os.environ.get("FLOO_API_KEY"):
+        floo_key = os.environ.get("FLOO_KEY")
+        if not floo_key:
+            return None, "FLOO_API_KEY is not set (FLOO_KEY is accepted as an alias)"
+        os.environ["FLOO_API_KEY"] = floo_key
+
+    sandbox = None
+    try:
+        sandbox = floo_sandbox.Sandbox.create(
+            app=_get_floo_app(app_name),
+            image=floo_sandbox.Image.debian_slim(),
+            # Sandbox lifetime covers boot plus the per-case run timeout.
+            timeout=timeout + API_TIMEOUT,
+            memory=memory_limit_mb,
+            block_network=True,
+        )
+        sandbox.filesystem.write_text(code, "/tmp/libra_solution.py")
+        process = sandbox.exec("python3", "/tmp/libra_solution.py", timeout=timeout)
+        if stdin:
+            process.stdin.write(stdin)
+        process.stdin.write_eof()
+        process.stdin.drain()
+        stdout = process.stdout.read()
+        stderr = process.stderr.read()
+        return_code = process.wait()
+    except Exception as e:
+        return None, f"Floo sandbox error: {e}"
+    finally:
+        if sandbox is not None:
+            try:
+                sandbox.terminate()
+            except Exception:
+                pass
+
+    return {
+        "status": "Success" if return_code == 0 else "Failed",
+        "compile_result": None,
+        "run_result": {
+            "status": "Finished",
+            "stdout": stdout,
+            "stderr": stderr,
+            "return_code": return_code,
+        },
+    }, None
+
+
+def floo_check_correctness(
+    in_outs: Optional[dict],
+    generation: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    memory_limit_mb: int = 1024,
+    language: str = "python",
+    app_name: str = DEFAULT_FLOO_APP_NAME,
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Check correctness in Floo sandboxes, one isolated sandbox per case.
+
+    Selectable exactly like the sandbox_fusion mode, but with no service to
+    self-host: ``pip install floo-sandbox`` and set ``FLOO_API_KEY``.
+    """
+    return remote_check_correctness(
+        None,
+        in_outs,
+        generation,
+        timeout=timeout,
+        memory_limit_mb=memory_limit_mb,
+        language=language,
+        runner=lambda code, stdin: _call_floo_sandbox(
+            code, stdin, timeout, memory_limit_mb, language, app_name
+        ),
+    )
+
+
+# =============================================================================
 # Unified CodeExecutor class
 # =============================================================================
 
 
 class CodeExecutor:
-    """Code executor implementation."""
+    """Code executor implementation.
+
+    Modes: ``local`` (multiprocess sandbox), ``remote`` (self-hosted
+    sandbox_fusion at ``sandbox_fusion_url``), and ``floo`` (Floo sandboxes
+    via the floo-sandbox SDK; set ``FLOO_API_KEY``, see
+    :func:`floo_check_correctness`).
+    """
 
     def __init__(
         self,
@@ -869,18 +1013,26 @@ class CodeExecutor:
         timeout: int = DEFAULT_TIMEOUT,
         memory_limit_mb: int = DEFAULT_MEMORY_LIMIT_MB,
         language: str = "python",
+        floo_app_name: str = DEFAULT_FLOO_APP_NAME,
+        floo_api_key: Optional[str] = None,
     ):
-        if mode not in ("local", "remote"):
-            raise ValueError(f"mode must be 'local' or 'remote', got {mode}")
+        if mode not in ("local", "remote", "floo"):
+            raise ValueError(f"mode must be 'local', 'remote', or 'floo', got {mode}")
         if mode == "remote" and not sandbox_fusion_url:
             raise ValueError("sandbox_fusion_url is required when mode='remote'")
+        if mode == "floo" and language != "python":
+            raise ValueError(f"Floo mode supports language='python' only, got: {language}")
+        if floo_api_key:
+            # The floo-sandbox SDK reads its key from the environment.
+            os.environ["FLOO_API_KEY"] = floo_api_key
 
         self.mode = mode
         self.sandbox_fusion_url = sandbox_fusion_url
         self.timeout = timeout
         self.memory_limit_mb = memory_limit_mb
         self.language = language
-        self._semaphore = asyncio.Semaphore(32)  # Concurrency limit for remote mode
+        self.floo_app_name = floo_app_name
+        self._semaphore = asyncio.Semaphore(32)  # Concurrency limit for remote modes
 
     async def execute(
         self,
@@ -888,19 +1040,31 @@ class CodeExecutor:
         test_cases: dict[str, Any],
     ) -> tuple[float, dict[str, Any]]:
         """Execute."""
-        if self.mode == "remote":
+        if self.mode in ("remote", "floo"):
             async with self._semaphore:
                 loop = asyncio.get_running_loop()
-                results, metadata_list = await loop.run_in_executor(
-                    None,
-                    remote_check_correctness,
-                    self.sandbox_fusion_url,
-                    test_cases,
-                    code,
-                    self.timeout,
-                    self.memory_limit_mb,
-                    self.language,
-                )
+                if self.mode == "floo":
+                    results, metadata_list = await loop.run_in_executor(
+                        None,
+                        floo_check_correctness,
+                        test_cases,
+                        code,
+                        self.timeout,
+                        self.memory_limit_mb,
+                        self.language,
+                        self.floo_app_name,
+                    )
+                else:
+                    results, metadata_list = await loop.run_in_executor(
+                        None,
+                        remote_check_correctness,
+                        self.sandbox_fusion_url,
+                        test_cases,
+                        code,
+                        self.timeout,
+                        self.memory_limit_mb,
+                        self.language,
+                    )
         else:
             loop = asyncio.get_running_loop()
             results, metadata_list = await loop.run_in_executor(
