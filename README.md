@@ -47,7 +47,6 @@ for Agentic RL Post-Training"**, [arXiv:2606.03077](https://arxiv.org/abs/2606.0
 
 ## Latest News
 
-- **2026-12-14** -- Project renamed in-place from **Libra** (`NetX-lab/Libra`) to **Monza** (`NetX-lab/Monza`); full provenance is documented in [`NOTICE`](NOTICE) and [`docs/provenance/`](docs/provenance/README.md).
 - **2026-12-09** -- **Monza** was accepted to **USENIX NSDI 2027** (Acceptance Rate: 13.3%). Thank you to all collaborators for their support!
 - **2026-09-16** -- arXiv v3 added GPU and NPU evaluation, causality-guided
   scheduling, and non-blocking elastic coordination.
