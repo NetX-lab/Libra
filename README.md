@@ -2,10 +2,6 @@
 
 <h3 align="center">Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training</h3>
 
-<p align="center">
-  A resource-aware systems framework for disaggregated, asynchronous
-  post-training of agentic language models.
-</p>
 
 <p align="center">
   <a href="#documentation">
