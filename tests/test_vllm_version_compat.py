@@ -13,17 +13,17 @@ vllm = pytest.importorskip("vllm")
 from starlette.middleware.cors import CORSMiddleware
 
 from RL_Framework.infra.scheduling import vllm_cpu_offload as cpu_offload
-from RL_Framework.infra.scheduling.vllm_cpu_offload import LibraCPUOffloadConnector
+from RL_Framework.infra.scheduling.vllm_cpu_offload import MonzaCPUOffloadConnector
 from RL_Framework.scripts import vllm_hot_reload_api_server as server
 from RL_Framework.scripts.serving_protocol import GenerationMiddleware
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MODEL_PATH = "libra-test-model"
+MODEL_PATH = "monza-test-model"
 
 
 def bare_connector():
-    connector = object.__new__(LibraCPUOffloadConnector)
+    connector = object.__new__(MonzaCPUOffloadConnector)
     connector.block_size = 16
     connector.num_heads = 8
     connector.tp = 1
@@ -213,7 +213,7 @@ def test_server_builds_private_routes_and_reports_publication_status():
     routes = app.openapi()["paths"].keys()
     assert {
         "/publication/status", "/reload_weights", "/reload_weights_nccl",
-        "/libra/kv/{key}",
+        "/monza/kv/{key}",
     } <= routes
 
     middleware = {item.cls for item in app.user_middleware}
@@ -238,7 +238,7 @@ def test_server_builds_private_routes_and_reports_publication_status():
 def test_checked_prefix_reset_is_asserted_only_for_installed_092():
     if vllm.__version__.split("+")[0] == "0.9.2":
         engine_core = importlib.import_module("vllm.v1.engine.core")
-        assert getattr(engine_core.EngineCore, "_libra_checked_prefix_reset", False)
+        assert getattr(engine_core.EngineCore, "_monza_checked_prefix_reset", False)
 
 
 def test_server_cli_help_exits_successfully():

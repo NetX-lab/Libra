@@ -1,12 +1,12 @@
 """Load-balanced P2P RDMA & host-memory live state transport with async snapshots.
 
-Implements Libra's Non-Blocking Joining state plane (§4.4, §6, Appendix D):
+Implements Monza's Non-Blocking Joining state plane (§4.4, §6, Appendix D):
 * Immutable in-memory snapshots over CPU host memory (zero disk checkpoints);
 * Per-step asynchronous overlapped snapshot staging (`AsyncSnapshotManager`) using
   dedicated non-blocking CUDA D2H copy streams + background preparation futures so
   active training steps never stall waiting for snapshot materialization;
 * P2P RDMA over CPU host memory via persistent/ephemeral `libibverbs` Reliable-Connected
-  (RC) Queue Pairs (`csrc/libra_ibverbs.c`) when active InfiniBand/RoCE NICs are
+  (RC) Queue Pairs (`csrc/monza_ibverbs.c`) when active InfiniBand/RoCE NICs are
   present (`transport="auto"`), avoiding GPU collective network contention, with
   automatic zero-copy `TCP_NODELAY` host-memory fallback;
 * Load-balanced P2P donor selection across Core DP replicas (`DonorLoadBalancer`,
@@ -225,7 +225,7 @@ class LiveStateServer:
         # Pre-load libibverbs C runtime at server startup so the first joining Hybrid
         # never pays shared-library compilation latency on its recovery critical path.
         self._resolve_ibv_lib()
-        self._thread = threading.Thread(target=self._serve, name="libra-live-state-srv", daemon=True)
+        self._thread = threading.Thread(target=self._serve, name="monza-live-state-srv", daemon=True)
         self._thread.start()
 
     @staticmethod
@@ -403,7 +403,7 @@ class LiveStateServer:
         timeout_s: float,
     ) -> None:
         timeout_ms = max(1000, int(timeout_s * 1000))
-        sess = ibv_lib.libra_ibv_session_from_fd(
+        sess = ibv_lib.monza_ibv_session_from_fd(
             conn.fileno(),
             self._rdma_device.encode("utf-8"),
             self._rdma_ib_port,
@@ -419,7 +419,7 @@ class LiveStateServer:
                 if nbytes == 0:
                     continue
                 rc = int(
-                    ibv_lib.libra_ibv_send_bytes(
+                    ibv_lib.monza_ibv_send_bytes(
                         ctypes.c_void_p(sess),
                         ctypes.c_void_p(tensor.data_ptr()),
                         ctypes.c_size_t(nbytes),
@@ -439,7 +439,7 @@ class LiveStateServer:
                 self._last_transport_mode = "ibverbs_rc_qp"
             conn.sendall(b"\x01")
         finally:
-            ibv_lib.libra_ibv_session_close(ctypes.c_void_p(sess))
+            ibv_lib.monza_ibv_session_close(ctypes.c_void_p(sess))
 
 
 _LAST_RECEIVE_STATS_LOCAL = threading.local()
@@ -509,7 +509,7 @@ def receive_live_state(
             if ibv_lib is None:
                 raise RuntimeError("server negotiated P2P RDMA upgrade without local libibverbs runtime")
             resolved_dev = _resolve_affined_rdma_device(rdma_device)
-            sess = ibv_lib.libra_ibv_session_from_fd(
+            sess = ibv_lib.monza_ibv_session_from_fd(
                 conn.fileno(),
                 resolved_dev.encode("utf-8"),
                 int(rdma_ib_port),
@@ -527,7 +527,7 @@ def receive_live_state(
                     if nbytes > 0:
                         next_len = ctypes.c_uint64(0)
                         if (
-                            ibv_lib.libra_ibv_peek_next_len(
+                            ibv_lib.monza_ibv_peek_next_len(
                                 ctypes.c_void_p(sess),
                                 ctypes.byref(next_len),
                                 timeout_ms,
@@ -540,7 +540,7 @@ def receive_live_state(
                                 f"P2P RDMA snapshot tensor size mismatch: {int(next_len.value)} != {nbytes}"
                             )
                         rc = int(
-                            ibv_lib.libra_ibv_recv_body(
+                            ibv_lib.monza_ibv_recv_body(
                                 ctypes.c_void_p(sess),
                                 ctypes.c_void_p(tensor.data_ptr()),
                                 ctypes.c_size_t(nbytes),
@@ -553,7 +553,7 @@ def receive_live_state(
                 conn.sendall(b"\x01")
                 _ = _read(conn, 1)
             finally:
-                ibv_lib.libra_ibv_session_close(ctypes.c_void_p(sess))
+                ibv_lib.monza_ibv_session_close(ctypes.c_void_p(sess))
             mode = "ibverbs_rc_qp"
         else:
             for dtype_name, shape in metadata["tensors"]:
@@ -754,7 +754,7 @@ class AsyncSnapshotManager:
         self.pin_memory = bool(pin_memory)
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
-            thread_name_prefix="libra-async-snap",
+            thread_name_prefix="monza-async-snap",
         )
         self._lock = threading.RLock()
         self._copy_streams: dict[torch.device, torch.cuda.Stream] = {}

@@ -1,4 +1,4 @@
-"""Tests for Libra's decoupled 2-SM Ring AllReduce, CPU consensus control plane,
+"""Tests for Monza's decoupled 2-SM Ring AllReduce, CPU consensus control plane,
 and bidirectional in-memory RDMA gradient transport (§6, Appendix C & D).
 """
 
@@ -28,7 +28,7 @@ from RL_Framework.infra.elastic import (
     TwoSMRingKernelExecutor,
 )
 from RL_Framework.infra.elastic.ring_kernel_ops import (
-    LIBRA_RING_NUM_SMS,
+    MONZA_RING_NUM_SMS,
     RING_STATUS_ABORTED,
     RING_STATUS_TIMEOUT,
 )
@@ -37,8 +37,8 @@ from RL_Framework.infra.elastic.ring_kernel_ops import (
 def test_native_2sm_ring_kernel_compilation_timeout_and_abort():
     csrc_dir = Path(__file__).resolve().parents[1] / "infra" / "elastic" / "csrc"
     cu_src = (csrc_dir / "decoupled_ring_kernel.cu").read_text(encoding="utf-8")
-    assert LIBRA_RING_NUM_SMS == 2
-    assert "<<<LIBRA_RING_NUM_SMS, LIBRA_RING_THREADS_PER_SM, 0, stream>>>" in cu_src
+    assert MONZA_RING_NUM_SMS == 2
+    assert "<<<MONZA_RING_NUM_SMS, MONZA_RING_THREADS_PER_SM, 0, stream>>>" in cu_src
 
     executor = TwoSMRingKernelExecutor()
     assert executor.backend_name in {"cpp_2sm_native", "cuda_2sm_native"}

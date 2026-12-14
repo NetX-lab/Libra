@@ -1,7 +1,7 @@
 """In-memory persistent libibverbs RDMA gradient transport with bidirectional updates.
 
 Upgrades the legacy temporary-file + per-transfer `fork/exec` wrapper to a
-persistent in-memory RC QP session (`csrc/libra_ibverbs.c` via `LibIbverbsRuntime`):
+persistent in-memory RC QP session (`csrc/monza_ibverbs.c` via `LibIbverbsRuntime`):
 * Zero temporary `.pt` disk I/O and zero subprocess spawning per step;
 * Persistent Reliable-Connected (RC) Queue Pairs with pre-registered host-pinned
   Memory Regions (`ibv_reg_mr`);
@@ -135,7 +135,7 @@ class _BidirectionalMemoryChannel:
         self.ibv_lib = ibv_lib
         self.ibv_sess: int | None = None
         if self.ibv_lib is not None:
-            ptr = self.ibv_lib.libra_ibv_session_from_fd(
+            ptr = self.ibv_lib.monza_ibv_session_from_fd(
                 sock.fileno(),
                 config.device.encode("utf-8"),
                 int(config.ib_port),
@@ -155,7 +155,7 @@ class _BidirectionalMemoryChannel:
         if self.ibv_sess is not None and self.ibv_lib is not None:
             buf = ctypes.create_string_buffer(data, len(data))
             rc = int(
-                self.ibv_lib.libra_ibv_send_bytes(
+                self.ibv_lib.monza_ibv_send_bytes(
                     ctypes.c_void_p(self.ibv_sess),
                     ctypes.cast(buf, ctypes.c_void_p),
                     ctypes.c_size_t(len(data)),
@@ -174,7 +174,7 @@ class _BidirectionalMemoryChannel:
             next_len = ctypes.c_uint64(0)
             timeout_ms = max(100, int(timeout_s * 1000))
             if (
-                self.ibv_lib.libra_ibv_peek_next_len(
+                self.ibv_lib.monza_ibv_peek_next_len(
                     ctypes.c_void_p(self.ibv_sess),
                     ctypes.byref(next_len),
                     timeout_ms,
@@ -185,7 +185,7 @@ class _BidirectionalMemoryChannel:
             nbytes = int(next_len.value)
             out_buf = ctypes.create_string_buffer(nbytes)
             rc = int(
-                self.ibv_lib.libra_ibv_recv_body(
+                self.ibv_lib.monza_ibv_recv_body(
                     ctypes.c_void_p(self.ibv_sess),
                     ctypes.cast(out_buf, ctypes.c_void_p),
                     ctypes.c_size_t(nbytes),
@@ -214,7 +214,7 @@ class _BidirectionalMemoryChannel:
 
     def close(self) -> None:
         if self.ibv_sess is not None and self.ibv_lib is not None:
-            self.ibv_lib.libra_ibv_session_close(ctypes.c_void_p(self.ibv_sess))
+            self.ibv_lib.monza_ibv_session_close(ctypes.c_void_p(self.ibv_sess))
             self.ibv_sess = None
         try:
             self.sock.close()

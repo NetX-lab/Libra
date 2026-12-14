@@ -1,4 +1,4 @@
-// Persistent in-memory bidirectional libibverbs RC QP transport for Libra.
+// Persistent in-memory bidirectional libibverbs RC QP transport for Monza.
 //
 // Replaces the legacy per-transfer temporary `.pt` file + `fork/exec` helper
 // with persistent Reliable-Connected (RC) Queue Pairs and pre-registered
@@ -22,14 +22,14 @@
 #include <time.h>
 #include <unistd.h>
 
-struct libra_qp_wire {
+struct monza_qp_wire {
     uint32_t lid;
     uint32_t qpn;
     uint32_t psn;
     uint8_t gid[16];
 };
 
-struct libra_ibv_session {
+struct monza_ibv_session {
     struct ibv_context *ctx;
     struct ibv_pd *pd;
     struct ibv_cq *send_cq;
@@ -104,7 +104,7 @@ static int wait_cq_one(struct ibv_cq *cq, uint32_t *byte_len_out, int timeout_ms
     }
 }
 
-void libra_ibv_session_close(struct libra_ibv_session *s) {
+void monza_ibv_session_close(struct monza_ibv_session *s) {
     if (!s) return;
     if (s->ctrl_fd >= 0) close(s->ctrl_fd);
     if (s->qp) ibv_destroy_qp(s->qp);
@@ -159,7 +159,7 @@ static int auto_select_roce_v2_gid(const char *actual_dev, int ib_port, int requ
     return (fallback_v2 >= 0) ? fallback_v2 : (requested_gid >= 0 ? requested_gid : 0);
 }
 
-static struct libra_ibv_session *setup_qp_over_fd(
+static struct monza_ibv_session *setup_qp_over_fd(
     int ctrl_fd,
     const char *dev_name,
     int ib_port,
@@ -232,7 +232,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
     char actual_dev_name[64];
     snprintf(actual_dev_name, sizeof(actual_dev_name), "%s", ibv_get_device_name(chosen));
 
-    struct libra_ibv_session *s = (struct libra_ibv_session *)calloc(1, sizeof(*s));
+    struct monza_ibv_session *s = (struct monza_ibv_session *)calloc(1, sizeof(*s));
     if (!s) {
         ibv_free_device_list(dev_list);
         return NULL;
@@ -242,13 +242,13 @@ static struct libra_ibv_session *setup_qp_over_fd(
     s->ctx = ibv_open_device(chosen);
     ibv_free_device_list(dev_list);
     if (!s->ctx) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
     struct ibv_port_attr port_attr;
     if (ibv_query_port(s->ctx, (uint8_t)ib_port, &port_attr) != 0) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -256,13 +256,13 @@ static struct libra_ibv_session *setup_qp_over_fd(
     s->send_cq = ibv_create_cq(s->ctx, 32, NULL, NULL, 0);
     s->recv_cq = ibv_create_cq(s->ctx, 32, NULL, NULL, 0);
     if (!s->pd || !s->send_cq || !s->recv_cq) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
     if (posix_memalign((void **)&s->tx_buf, 4096, s->chunk_cap) != 0 ||
         posix_memalign((void **)&s->rx_buf, 4096, s->chunk_cap) != 0) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
     memset(s->tx_buf, 0, s->chunk_cap);
@@ -272,7 +272,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
     s->tx_mr = ibv_reg_mr(s->pd, s->tx_buf, s->chunk_cap, mr_flags);
     s->rx_mr = ibv_reg_mr(s->pd, s->rx_buf, s->chunk_cap, mr_flags);
     if (!s->tx_mr || !s->rx_mr) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -287,7 +287,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
     init_attr.cap.max_recv_sge = 1;
     s->qp = ibv_create_qp(s->pd, &init_attr);
     if (!s->qp) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -298,7 +298,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
     attr.port_num = (uint8_t)ib_port;
     attr.qp_access_flags = mr_flags;
     if (ibv_modify_qp(s->qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -314,7 +314,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
     }
 
     uint32_t local_psn = (uint32_t)((monotonic_ms() ^ (uintptr_t)s) & 0xFFFFFFu);
-    struct libra_qp_wire local_wire, remote_wire;
+    struct monza_qp_wire local_wire, remote_wire;
     local_wire.lid = htonl((uint32_t)port_attr.lid);
     local_wire.qpn = htonl(s->qp->qp_num);
     local_wire.psn = htonl(local_psn);
@@ -322,7 +322,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
 
     if (send_all_fd(ctrl_fd, &local_wire, sizeof(local_wire), timeout_ms) != 0 ||
         recv_all_fd(ctrl_fd, &remote_wire, sizeof(remote_wire), timeout_ms) != 0) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -356,7 +356,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
             IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                 IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER
         ) != 0) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -373,7 +373,7 @@ static struct libra_ibv_session *setup_qp_over_fd(
             IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                 IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC
         ) != 0) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
 
@@ -381,13 +381,13 @@ static struct libra_ibv_session *setup_qp_over_fd(
     if (send_all_fd(ctrl_fd, &ready, 1, timeout_ms) != 0 ||
         recv_all_fd(ctrl_fd, &peer_ready, 1, timeout_ms) != 0 ||
         peer_ready != 1) {
-        libra_ibv_session_close(s);
+        monza_ibv_session_close(s);
         return NULL;
     }
     return s;
 }
 
-struct libra_ibv_session *libra_ibv_session_from_fd(
+struct monza_ibv_session *monza_ibv_session_from_fd(
     int dup_fd,
     const char *dev_name,
     int ib_port,
@@ -400,8 +400,8 @@ struct libra_ibv_session *libra_ibv_session_from_fd(
     return setup_qp_over_fd(fd, dev_name, ib_port, gid_index, chunk_cap, timeout_ms);
 }
 
-int libra_ibv_send_header_and_body(
-    struct libra_ibv_session *s,
+int monza_ibv_send_header_and_body(
+    struct monza_ibv_session *s,
     const void *hdr,
     size_t hdr_len,
     const void *body,
@@ -455,8 +455,8 @@ int libra_ibv_send_header_and_body(
     return 0;
 }
 
-int libra_ibv_send_bytes(
-    struct libra_ibv_session *s,
+int monza_ibv_send_bytes(
+    struct monza_ibv_session *s,
     const void *data,
     size_t total_len,
     int timeout_ms
@@ -497,8 +497,8 @@ int libra_ibv_send_bytes(
     return 0;
 }
 
-int libra_ibv_peek_next_len(
-    struct libra_ibv_session *s,
+int monza_ibv_peek_next_len(
+    struct monza_ibv_session *s,
     uint64_t *len_out,
     int timeout_ms
 ) {
@@ -506,8 +506,8 @@ int libra_ibv_peek_next_len(
     return recv_all_fd(s->ctrl_fd, len_out, sizeof(*len_out), timeout_ms);
 }
 
-int libra_ibv_recv_body(
-    struct libra_ibv_session *s,
+int monza_ibv_recv_body(
+    struct monza_ibv_session *s,
     void *out_buf,
     size_t expected_len,
     int timeout_ms

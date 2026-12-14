@@ -52,7 +52,7 @@ _RING_WIRE_HDR = struct.Struct("!IiiiiI")
 
 
 class LibIbverbsRuntime:
-    """Loader for `csrc/libra_ibverbs.c` persistent RC QP in-memory transport."""
+    """Loader for `csrc/monza_ibverbs.c` persistent RC QP in-memory transport."""
 
     _lock = threading.Lock()
     _lib: ctypes.CDLL | None = None
@@ -92,15 +92,15 @@ class LibIbverbsRuntime:
             if compiler is None:
                 return None
 
-            src = Path(__file__).with_name("csrc") / "libra_ibverbs.c"
+            src = Path(__file__).with_name("csrc") / "monza_ibverbs.c"
             if not src.exists():
                 return None
 
             suffix = ".dylib" if platform.system() == "Darwin" else ".so"
-            cache_dir = Path(os.environ.get("LIBRA_CSRC_CACHE_DIR", tempfile.gettempdir())) / "libra_csrc_cache"
+            cache_dir = Path(os.environ.get("MONZA_CSRC_CACHE_DIR", tempfile.gettempdir())) / "monza_csrc_cache"
             cache_dir.mkdir(parents=True, exist_ok=True)
             digest = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
-            out_path = cache_dir / f"libra_ibverbs_{digest}{suffix}"
+            out_path = cache_dir / f"monza_ibverbs_{digest}{suffix}"
             if not out_path.exists():
                 tmp_out = out_path.with_suffix(f".tmp.{os.getpid()}{suffix}")
                 cmd = [compiler, "-O3", "-shared", "-fPIC", str(src), "-libverbs", "-o", str(tmp_out)]
@@ -111,7 +111,7 @@ class LibIbverbsRuntime:
                 tmp_out.replace(out_path)
 
             lib = ctypes.CDLL(str(out_path))
-            lib.libra_ibv_session_from_fd.argtypes = [
+            lib.monza_ibv_session_from_fd.argtypes = [
                 ctypes.c_int,
                 ctypes.c_char_p,
                 ctypes.c_int,
@@ -119,15 +119,15 @@ class LibIbverbsRuntime:
                 ctypes.c_size_t,
                 ctypes.c_int,
             ]
-            lib.libra_ibv_session_from_fd.restype = ctypes.c_void_p
-            lib.libra_ibv_send_bytes.argtypes = [
+            lib.monza_ibv_session_from_fd.restype = ctypes.c_void_p
+            lib.monza_ibv_send_bytes.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_size_t,
                 ctypes.c_int,
             ]
-            lib.libra_ibv_send_bytes.restype = ctypes.c_int
-            lib.libra_ibv_send_header_and_body.argtypes = [
+            lib.monza_ibv_send_bytes.restype = ctypes.c_int
+            lib.monza_ibv_send_header_and_body.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_size_t,
@@ -135,22 +135,22 @@ class LibIbverbsRuntime:
                 ctypes.c_size_t,
                 ctypes.c_int,
             ]
-            lib.libra_ibv_send_header_and_body.restype = ctypes.c_int
-            lib.libra_ibv_peek_next_len.argtypes = [
+            lib.monza_ibv_send_header_and_body.restype = ctypes.c_int
+            lib.monza_ibv_peek_next_len.argtypes = [
                 ctypes.c_void_p,
                 ctypes.POINTER(ctypes.c_uint64),
                 ctypes.c_int,
             ]
-            lib.libra_ibv_peek_next_len.restype = ctypes.c_int
-            lib.libra_ibv_recv_body.argtypes = [
+            lib.monza_ibv_peek_next_len.restype = ctypes.c_int
+            lib.monza_ibv_recv_body.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_size_t,
                 ctypes.c_int,
             ]
-            lib.libra_ibv_recv_body.restype = ctypes.c_int
-            lib.libra_ibv_session_close.argtypes = [ctypes.c_void_p]
-            lib.libra_ibv_session_close.restype = None
+            lib.monza_ibv_recv_body.restype = ctypes.c_int
+            lib.monza_ibv_session_close.argtypes = [ctypes.c_void_p]
+            lib.monza_ibv_session_close.restype = None
             cls._lib = lib
             return lib
 
@@ -259,7 +259,7 @@ class RingPeerChannelServer:
         self._sock = sock
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
-            name="libra-ring-data-accept",
+            name="monza-ring-data-accept",
             daemon=True,
         )
         self._accept_thread.start()
@@ -279,7 +279,7 @@ class RingPeerChannelServer:
             self._outbound.clear()
         for sock, ibv_sess in conns:
             if ibv_sess and self._ibv_lib is not None:
-                self._ibv_lib.libra_ibv_session_close(ctypes.c_void_p(ibv_sess))
+                self._ibv_lib.monza_ibv_session_close(ctypes.c_void_p(ibv_sess))
             try:
                 sock.close()
             except OSError:
@@ -297,7 +297,7 @@ class RingPeerChannelServer:
         if entry is not None:
             sock, ibv_sess = entry
             if ibv_sess and self._ibv_lib is not None:
-                self._ibv_lib.libra_ibv_session_close(ctypes.c_void_p(ibv_sess))
+                self._ibv_lib.monza_ibv_session_close(ctypes.c_void_p(ibv_sess))
             try:
                 sock.close()
             except OSError:
@@ -326,7 +326,7 @@ class RingPeerChannelServer:
         sock.settimeout(timeout_s)
         ibv_sess: int | None = None
         if self._ibv_lib is not None:
-            sess_ptr = self._ibv_lib.libra_ibv_session_from_fd(
+            sess_ptr = self._ibv_lib.monza_ibv_session_from_fd(
                 sock.fileno(),
                 self.ib_device.encode("utf-8"),
                 self.ib_port,
@@ -343,7 +343,7 @@ class RingPeerChannelServer:
             raced = self._outbound.get(key)
             if raced is not None:
                 if ibv_sess and self._ibv_lib is not None:
-                    self._ibv_lib.libra_ibv_session_close(ctypes.c_void_p(ibv_sess))
+                    self._ibv_lib.monza_ibv_session_close(ctypes.c_void_p(ibv_sess))
                 sock.close()
                 return raced
             self._outbound[key] = (sock, ibv_sess)
@@ -376,7 +376,7 @@ class RingPeerChannelServer:
                 # while ctypes releases the GIL across all 8 GPU worker threads.
                 hdr_buf = ctypes.create_string_buffer(hdr, len(hdr))
                 rc = int(
-                    self._ibv_lib.libra_ibv_send_header_and_body(
+                    self._ibv_lib.monza_ibv_send_header_and_body(
                         ctypes.c_void_p(ibv_sess),
                         ctypes.cast(hdr_buf, ctypes.c_void_p),
                         ctypes.c_size_t(len(hdr)),
@@ -450,7 +450,7 @@ class RingPeerChannelServer:
             th = threading.Thread(
                 target=self._recv_loop,
                 args=(conn,),
-                name="libra-ring-data-recv",
+                name="monza-ring-data-recv",
                 daemon=True,
             )
             self._conn_threads.add(th)
@@ -461,7 +461,7 @@ class RingPeerChannelServer:
         try:
             with conn:
                 if self._ibv_lib is not None:
-                    sess_ptr = self._ibv_lib.libra_ibv_session_from_fd(
+                    sess_ptr = self._ibv_lib.monza_ibv_session_from_fd(
                         conn.fileno(),
                         self.ib_device.encode("utf-8"),
                         self.ib_port,
@@ -474,14 +474,14 @@ class RingPeerChannelServer:
                     ibv_sess = int(sess_ptr)
                     while not self._stop.is_set():
                         next_len = ctypes.c_uint64(0)
-                        if self._ibv_lib.libra_ibv_peek_next_len(ctypes.c_void_p(ibv_sess), ctypes.byref(next_len), 500) != 0:
+                        if self._ibv_lib.monza_ibv_peek_next_len(ctypes.c_void_p(ibv_sess), ctypes.byref(next_len), 500) != 0:
                             continue
                         total = int(next_len.value)
                         if total < _RING_WIRE_HDR.size:
                             break
                         frame_buf = ctypes.create_string_buffer(total)
                         rc = int(
-                            self._ibv_lib.libra_ibv_recv_body(
+                            self._ibv_lib.monza_ibv_recv_body(
                                 ctypes.c_void_p(ibv_sess),
                                 ctypes.cast(frame_buf, ctypes.c_void_p),
                                 ctypes.c_size_t(total),
@@ -521,7 +521,7 @@ class RingPeerChannelServer:
                         self._deliver_frame(epoch, ex_seq, c_idx, s_seq, bytes(body))
         finally:
             if ibv_sess is not None and self._ibv_lib is not None:
-                self._ibv_lib.libra_ibv_session_close(ctypes.c_void_p(ibv_sess))
+                self._ibv_lib.monza_ibv_session_close(ctypes.c_void_p(ibv_sess))
             self._conn_threads.discard(threading.current_thread())
 
     def _deliver_frame(
@@ -540,7 +540,7 @@ class RingPeerChannelServer:
 
 
 class DecoupledRingAllReduceTransport:
-    """Libra's decoupled inter-replica Ring AllReduce transport (§6, Appendix C).
+    """Monza's decoupled inter-replica Ring AllReduce transport (§6, Appendix C).
 
     Implements the `GradientTransport` protocol for `InterReplicaGradientDomain`
     without touching `torch.distributed` or rebuilding NCCL communicators:

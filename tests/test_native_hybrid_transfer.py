@@ -77,7 +77,7 @@ def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, m
 
     monkeypatch.setattr(transport, '_communicator', communicator)
     monkeypatch.setattr(socket, 'gethostbyname', lambda host: '127.0.0.1')
-    monkeypatch.setenv('LIBRA_HYBRID_RUN_ID', 'run')
+    monkeypatch.setenv('MONZA_HYBRID_RUN_ID', 'run')
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')
     monkeypatch.setenv('LOCAL_RANK', '0')
     monkeypatch.setenv('SLURMD_NODENAME', 'worker')
@@ -97,8 +97,8 @@ def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, m
             if owner == 'second' and not resident:
                 target = _engine(gradient_only=True)
                 target._device = lambda: 'cpu'
-            monkeypatch.setenv('LIBRA_HYBRID_LAUNCH_OWNER', owner)
-            monkeypatch.setenv('LIBRA_HYBRID_GENERATION', str(generation))
+            monkeypatch.setenv('MONZA_HYBRID_LAUNCH_OWNER', owner)
+            monkeypatch.setenv('MONZA_HYBRID_GENERATION', str(generation))
             source.optimizer_revision = revision
             with torch.no_grad():
                 source.model[0].weight.fill_(revision + 1)
@@ -148,7 +148,7 @@ def test_held_refresh_grants_only_after_all_four_lanes_install_current_weights(t
                            weight_contract={"optimizer_revision": 8}, **owner)
     lanes = {str(rank): f"ehp-nccl://core-{rank}/rev9" for rank in range(4)}
     manifest = tmp_path / "revision9.json"
-    manifest.write_text(json.dumps(dict(format="libra-ehp-lanes-v1", state_kind="weights",
+    manifest.write_text(json.dumps(dict(format="monza-ehp-lanes-v1", state_kind="weights",
                                         optimizer_revision=9, snapshot_id="snapshot9", lanes={"dp0": lanes})))
     executor = SimpleNamespace(
         elastic_pool=SimpleNamespace(membership_snapshot=lambda: {"h": {"role": "hybrid_training"}}),
@@ -165,7 +165,7 @@ def test_held_refresh_grants_only_after_all_four_lanes_install_current_weights(t
     assert torch.load(meta.weight_install_task, weights_only=False) == dict(
         install_state=True, snapshot_path=str(manifest), **owner)
     for key, value in owner.items():
-        monkeypatch.setenv("LIBRA_HYBRID_" + key.upper(), str(value))
+        monkeypatch.setenv("MONZA_HYBRID_" + key.upper(), str(value))
 
     def write_lane(rank):
         monkeypatch.setenv("RANK", str(rank))
@@ -179,10 +179,10 @@ def test_held_refresh_grants_only_after_all_four_lanes_install_current_weights(t
     for rank in range(3):
         write_lane(rank)
     assert ready_held_workers(executor, ["h"], 9) == []
-    monkeypatch.setenv("LIBRA_HYBRID_LAUNCH_OWNER", "old")
+    monkeypatch.setenv("MONZA_HYBRID_LAUNCH_OWNER", "old")
     write_lane(3)
     assert ready_held_workers(executor, ["h"], 9) == []
-    monkeypatch.setenv("LIBRA_HYBRID_LAUNCH_OWNER", owner["launch_owner"])
+    monkeypatch.setenv("MONZA_HYBRID_LAUNCH_OWNER", owner["launch_owner"])
     write_lane(3)
     assert ready_held_workers(executor, ["h"], 9) == ["h"]
     assert ready_held_workers(executor, ["h"], 10) == []

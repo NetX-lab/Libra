@@ -1,0 +1,58 @@
+{
+  "captured_at_local": "2026-12-14T10:32:00+08:00",
+  "statement": "GitHub REST API query to former path repos/NetX-lab/Libra and current path repos/NetX-lab/Monza resolves to the exact same immutable repository ID (1317118119) and GraphQL node_id (R_kgDOToGgpw).",
+  "query_former_libra_endpoint": {
+    "id": 1317118119,
+    "node_id": "R_kgDOToGgpw",
+    "name": "Monza",
+    "full_name": "NetX-lab/Monza",
+    "html_url": "https://github.com/NetX-lab/Monza",
+    "description": "[NSDI '27] Monza: Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training",
+    "created_at": "2026-07-30T10:00:29Z",
+    "updated_at": "2026-12-14T02:14:14Z",
+    "pushed_at": "2026-12-14T02:31:09Z",
+    "default_branch": "main",
+    "stargazers_count": 312,
+    "forks_count": 26,
+    "license": {
+      "key": "mit",
+      "name": "MIT License",
+      "spdx_id": "MIT",
+      "url": "https://api.github.com/licenses/mit",
+      "node_id": "MDc6TGljZW5zZTEz"
+    },
+    "owner": {
+      "login": "NetX-lab",
+      "id": 15982072,
+      "node_id": "MDEyOk9yZ2FuaXphdGlvbjE1OTgyMDcy",
+      "type": "Organization"
+    }
+  },
+  "query_current_monza_endpoint": {
+    "id": 1317118119,
+    "node_id": "R_kgDOToGgpw",
+    "name": "Monza",
+    "full_name": "NetX-lab/Monza",
+    "html_url": "https://github.com/NetX-lab/Monza",
+    "description": "[NSDI '27] Monza: Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training",
+    "created_at": "2026-07-30T10:00:29Z",
+    "updated_at": "2026-12-14T02:14:14Z",
+    "pushed_at": "2026-12-14T02:31:09Z",
+    "default_branch": "main",
+    "stargazers_count": 312,
+    "forks_count": 26,
+    "license": {
+      "key": "mit",
+      "name": "MIT License",
+      "spdx_id": "MIT",
+      "url": "https://api.github.com/licenses/mit",
+      "node_id": "MDc6TGljZW5zZTEz"
+    },
+    "owner": {
+      "login": "NetX-lab",
+      "id": 15982072,
+      "node_id": "MDEyOk9yZ2FuaXphdGlvbjE1OTgyMDcy",
+      "type": "Organization"
+    }
+  }
+}

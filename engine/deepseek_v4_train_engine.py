@@ -74,7 +74,7 @@ def _configure_flash_mla_for_cp():
     fused_sparse_attention._ensure_flash_mla()
     sparse_forward = fused_sparse_attention._flash_mla_sparse_fwd
     parameters = signature(sparse_forward).parameters
-    if "indexer_topk" in parameters or getattr(sparse_forward, "_libra_zero_indexer_compat", False):
+    if "indexer_topk" in parameters or getattr(sparse_forward, "_monza_zero_indexer_compat", False):
         return
     if "topk_length" not in parameters:
         raise RuntimeError("DeepSeek V4 CP requires FlashMLA sparse forward with topk_length")
@@ -87,12 +87,12 @@ def _configure_flash_mla_for_cp():
             raise RuntimeError("FlashMLA does not support returning indexer LSE")
         return sparse_forward(*args, **kwargs)
 
-    forward_without_indexer_lse._libra_zero_indexer_compat = True
+    forward_without_indexer_lse._monza_zero_indexer_compat = True
     fused_sparse_attention._flash_mla_sparse_fwd = forward_without_indexer_lse
 
 
 class DeepSeekV4TrainEngine(MegatronCoreTrainEngine):
-    """Run Libra's GRPO loss through the native Megatron 1F1B schedule."""
+    """Run Monza's GRPO loss through the native Megatron 1F1B schedule."""
 
     supports_pipeline_parallelism = True
     dependency_guide = "docs/deepseek_v4_cuda.md"
@@ -122,7 +122,7 @@ class DeepSeekV4TrainEngine(MegatronCoreTrainEngine):
         super()._configure_provider(max_seq_length)
         provider.moe_router_dtype = router_dtype
         # Match the Hopper-compatible no-MTP recipe and keep the native hybrid
-        # W/CSA/HCA + MoE layout. MTP is not part of Libra's GRPO objective.
+        # W/CSA/HCA + MoE layout. MTP is not part of Monza's GRPO objective.
         provider.transformer_impl = "transformer_engine"
         provider.attention_backend = None
         # V4's native CP implementation requires contiguous THD and cuDNN CSA.

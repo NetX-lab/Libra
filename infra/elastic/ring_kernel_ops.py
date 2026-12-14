@@ -26,8 +26,8 @@ import torch
 
 
 # Constants mirrored from `csrc/decoupled_ring_common.h`.
-LIBRA_RING_NUM_SMS = 2
-LIBRA_RING_THREADS_PER_SM = 256
+MONZA_RING_NUM_SMS = 2
+MONZA_RING_THREADS_PER_SM = 256
 
 CTRL_TX_READY_SEQ = 0
 CTRL_RX_READY_SEQ = 1
@@ -184,7 +184,7 @@ class _HostLibHandle:
     raw_handle: ctypes.c_void_p
 
     def wait(self) -> int:
-        return int(self.lib.libra_wait_ring_allreduce_host(self.raw_handle))
+        return int(self.lib.monza_wait_ring_allreduce_host(self.raw_handle))
 
 
 @dataclass
@@ -265,7 +265,7 @@ class _CudaDriver2SMLauncher:
                     self.libcuda.cuModuleGetFunction(
                         ctypes.byref(fn),
                         mod,
-                        b"libra_2sm_ring_allreduce_kernel",
+                        b"monza_2sm_ring_allreduce_kernel",
                     )
                 )
                 if rc2 != 0:
@@ -322,10 +322,10 @@ class _CudaDriver2SMLauncher:
             rc = int(
                 self.libcuda.cuLaunchKernel(
                     fn,
-                    LIBRA_RING_NUM_SMS,
+                    MONZA_RING_NUM_SMS,
                     1,
                     1,
-                    LIBRA_RING_THREADS_PER_SM,
+                    MONZA_RING_THREADS_PER_SM,
                     1,
                     1,
                     0,
@@ -339,7 +339,7 @@ class _CudaDriver2SMLauncher:
 
 
 class RingKernelCompiler:
-    """On-demand compiler and cache for Libra's native CUDA and C++ ring kernels."""
+    """On-demand compiler and cache for Monza's native CUDA and C++ ring kernels."""
 
     _lock = threading.Lock()
     _host_lib: ctypes.CDLL | None = None
@@ -353,7 +353,7 @@ class RingKernelCompiler:
 
     @staticmethod
     def _cache_dir() -> Path:
-        base = Path(os.environ.get("LIBRA_CSRC_CACHE_DIR", tempfile.gettempdir())) / "libra_csrc_cache"
+        base = Path(os.environ.get("MONZA_CSRC_CACHE_DIR", tempfile.gettempdir())) / "monza_csrc_cache"
         base.mkdir(parents=True, exist_ok=True)
         return base
 
@@ -403,7 +403,7 @@ class RingKernelCompiler:
                 tmp_out.replace(out_path)
 
             lib = ctypes.CDLL(str(out_path))
-            lib.libra_launch_2sm_ring_allreduce_host_async.argtypes = [
+            lib.monza_launch_2sm_ring_allreduce_host_async.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_void_p,
@@ -413,9 +413,9 @@ class RingKernelCompiler:
                 ctypes.c_float,
                 ctypes.c_uint64,
             ]
-            lib.libra_launch_2sm_ring_allreduce_host_async.restype = ctypes.c_void_p
-            lib.libra_wait_ring_allreduce_host.argtypes = [ctypes.c_void_p]
-            lib.libra_wait_ring_allreduce_host.restype = ctypes.c_int
+            lib.monza_launch_2sm_ring_allreduce_host_async.restype = ctypes.c_void_p
+            lib.monza_wait_ring_allreduce_host.argtypes = [ctypes.c_void_p]
+            lib.monza_wait_ring_allreduce_host.restype = ctypes.c_int
             cls._host_lib = lib
             return lib
 
@@ -584,7 +584,7 @@ class TwoSMRingKernelExecutor:
 
         host_lib = RingKernelCompiler.load_host_lib()
         if host_lib is not None:
-            raw = host_lib.libra_launch_2sm_ring_allreduce_host_async(
+            raw = host_lib.monza_launch_2sm_ring_allreduce_host_async(
                 ctypes.c_void_p(data_buf.data_ptr()),
                 ctypes.c_void_p(tx_staging_buf.data_ptr()),
                 ctypes.c_void_p(rx_staging_buf.data_ptr()),
@@ -660,6 +660,6 @@ class TwoSMRingKernelExecutor:
                 descriptor.c_ptr[CTRL_COMPLETED_STEP] = seq
             descriptor.c_ptr[CTRL_STATUS] = RING_STATUS_OK
 
-        th = threading.Thread(target=_worker, name="libra-ring-py-fallback", daemon=True)
+        th = threading.Thread(target=_worker, name="monza-ring-py-fallback", daemon=True)
         th.start()
         return _PythonFallbackHandle(thread=th, descriptor=descriptor)

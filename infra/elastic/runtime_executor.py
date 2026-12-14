@@ -240,7 +240,7 @@ class RuntimeElasticExecutor:
         return context
 
     def _begin_hybrid_launch(self, replica_id):
-        run_id = os.environ.get("LIBRA_HYBRID_RUN_ID") or self.membership_run_id
+        run_id = os.environ.get("MONZA_HYBRID_RUN_ID") or self.membership_run_id
         join = getattr(getattr(self.elastic_pool, "_activation_context", None), "join", None)
         generation = int(join[1]) if join is not None else 0
         context = dict(run_id=run_id, generation=generation,
@@ -254,9 +254,9 @@ class RuntimeElasticExecutor:
 
     def _hybrid_identity_command(self, command, context):
         variables = {
-            "LIBRA_HYBRID_RUN_ID": context["run_id"],
-            "LIBRA_HYBRID_GENERATION": str(context["generation"]),
-            "LIBRA_HYBRID_LAUNCH_OWNER": context["launch_owner"],
+            "MONZA_HYBRID_RUN_ID": context["run_id"],
+            "MONZA_HYBRID_GENERATION": str(context["generation"]),
+            "MONZA_HYBRID_LAUNCH_OWNER": context["launch_owner"],
         }
         return "env " + " ".join(shlex.quote(f"{key}={value}")
                                    for key, value in variables.items()) + " bash -c " + shlex.quote(command)
@@ -902,7 +902,7 @@ class RuntimeElasticExecutor:
                 replica_width=width,
             )
         manifest: dict[str, Any] = {
-            "format": "libra-ehp-lanes-v1",
+            "format": "monza-ehp-lanes-v1",
             "optimizer_revision": revision,
             "snapshot_id": uuid.uuid4().hex,
             "capture_mode": capture_source,
@@ -3884,18 +3884,18 @@ class RuntimeElasticExecutor:
         env["PLANNED_CUDA_VISIBLE_DEVICES"] = devices
         env["CUDA_VISIBLE_DEVICES"] = devices
         env["RL_FRAMEWORK_ROLE"] = "runtime_rollout"
-        env["LIBRA_INSTANCE_ID"] = meta.instance_id
-        env["LIBRA_SERVICE_LABEL"] = meta.instance_id
-        env["LIBRA_EXPECTED_TP_SIZE"] = str(meta.tp)
-        env.setdefault("LIBRA_CAPTURE_BEHAVIOR", "0")
+        env["MONZA_INSTANCE_ID"] = meta.instance_id
+        env["MONZA_SERVICE_LABEL"] = meta.instance_id
+        env["MONZA_EXPECTED_TP_SIZE"] = str(meta.tp)
+        env.setdefault("MONZA_CAPTURE_BEHAVIOR", "0")
         if getattr(self.config, "grpo_objective", "legacy") == "decoupled":
-            env["LIBRA_CAPTURE_BEHAVIOR"] = "1"
-        env.setdefault("LIBRA_CHECK_PREFIX_CACHE", "1")
+            env["MONZA_CAPTURE_BEHAVIOR"] = "1"
+        env.setdefault("MONZA_CHECK_PREFIX_CACHE", "1")
         env.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
         backend = str(self.config.heterogeneous_rollout.scheduling.cmlfq_kv_backend)
         if backend == "cpu_offload":
             directory = str(Path(self.config.rollout_weight_sync_control_dir) / "kv-store")
-            env["LIBRA_KV_STORAGE_PATH"] = os.environ.get("LIBRA_KV_STORAGE_PATH", directory)
+            env["MONZA_KV_STORAGE_PATH"] = os.environ.get("MONZA_KV_STORAGE_PATH", directory)
         return env
 
     def _stop_rollout_process(self, instance_id: str) -> list[ManagedRolloutProcess]:
@@ -4146,7 +4146,7 @@ class RuntimeElasticExecutor:
             # helper's responsibility for default local commands.
             command = template.format(**values)
             if getattr(self.config, "grpo_objective", "legacy") == "decoupled":
-                return shlex.join(["env", "LIBRA_CAPTURE_BEHAVIOR=1", "bash", "-c", command])
+                return shlex.join(["env", "MONZA_CAPTURE_BEHAVIOR=1", "bash", "-c", command])
             return command
         if (len(inst.gpus) != int(inst.tp) or len(set(inst.gpus)) != len(inst.gpus)
                 or any(int(gpu) < 0 for gpu in inst.gpus)):
@@ -4162,9 +4162,9 @@ class RuntimeElasticExecutor:
             server.append(sleep_flag)
         backend = str(self.config.heterogeneous_rollout.scheduling.cmlfq_kv_backend)
         if backend == "cpu_offload":
-            storage = os.environ.get("LIBRA_KV_STORAGE_PATH") or str(Path(control) / "kv-store")
+            storage = os.environ.get("MONZA_KV_STORAGE_PATH") or str(Path(control) / "kv-store")
             server += ["--kv-transfer-config", json.dumps(dict(
-                kv_connector="LibraCPUOffloadConnector", kv_role="kv_both",
+                kv_connector="MonzaCPUOffloadConnector", kv_role="kv_both",
                 kv_connector_module_path="RL_Framework.infra.scheduling.vllm_cpu_offload",
                 kv_connector_extra_config=dict(storage_path=storage)), separators=(",", ":"))]
         supervisor = [sys.executable, "-m", "RL_Framework.scripts.restartable_vllm_server",
@@ -4174,7 +4174,7 @@ class RuntimeElasticExecutor:
             "--reload-method", "inplace", "--reload-strategy", "parallel", "--", *server]
         environment = ["env", "CUDA_VISIBLE_DEVICES=" + devices]
         if getattr(self.config, "grpo_objective", "legacy") == "decoupled":
-            environment.append("LIBRA_CAPTURE_BEHAVIOR=1")
+            environment.append("MONZA_CAPTURE_BEHAVIOR=1")
         return shlex.join([*environment, *supervisor])
 
     def close(self):

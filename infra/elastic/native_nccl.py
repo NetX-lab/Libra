@@ -76,9 +76,9 @@ def receive_native_snapshot(engine, snapshot_path, target_core_id, lane, uri, ma
     gpu = physical[local_rank] if physical != [""] else str(local_rank)
     request = dict(uri=uri, rank=lane, target_core_id=target_core_id, host=host, port=store.port,
                    node=os.environ.get("SLURMD_NODENAME") or socket.gethostname(), gpu=gpu,
-                   run_id=os.environ["LIBRA_HYBRID_RUN_ID"],
-                   generation=int(os.environ["LIBRA_HYBRID_GENERATION"]),
-                   launch_owner=os.environ["LIBRA_HYBRID_LAUNCH_OWNER"])
+                   run_id=os.environ["MONZA_HYBRID_RUN_ID"],
+                   generation=int(os.environ["MONZA_HYBRID_GENERATION"]),
+                   launch_owner=os.environ["MONZA_HYBRID_LAUNCH_OWNER"])
     if runtime_id := getattr(engine, "_native_runtime_id", None):
         request["runtime_id"] = runtime_id
     spec = _spec(engine, request, 1, store)

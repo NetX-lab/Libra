@@ -1,4 +1,4 @@
-"""Verify an actual full-weight Libra GRPO update on the CUDA V4 path."""
+"""Verify an actual full-weight Monza GRPO update on the CUDA V4 path."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def run_gate(args: argparse.Namespace) -> None:
         (output / f"rank_{dist.get_rank():04d}.json").write_text(json.dumps(receipt) + "\n")
         dist.barrier()
         if engine.is_main_process:
-            print(f"LIBRA_DEEPSEEK_V4_CUDA_GATE_PASSED ranks={dist.get_world_size()}", flush=True)
+            print(f"MONZA_DEEPSEEK_V4_CUDA_GATE_PASSED ranks={dist.get_world_size()}", flush=True)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

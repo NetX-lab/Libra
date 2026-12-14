@@ -1,0 +1,111 @@
+# Cryptographic Git Lineage Manifest: Libra -> Monza
+# Generated on: 2026-12-14T10:32:00+08:00
+
+## 1. Anchor Commit & Tree Hashes (SHA-1)
+root_commit_libra                  = 4d2a9350d6b6332815afce2f54c7c3d17c97d17a
+root_tree_libra                    = be4d6b5851329ae7109e8d462f3694cfca0358a7
+pre_rename_main_commit_libra       = 62138181baf47bf181c3bb785c98fa55d1762d4e
+pre_rename_main_tree_libra         = 7d8e52072af57da684353392fbfd9bfeb146520b
+pre_rename_main_readme_blob        = 8eb6ee9692082e36079be7af8c145cbe18fc657b
+pre_rename_main_pyproject_blob     = 138945203858cae0fb9e78794d596fe44810c022
+pre_rename_main_license_blob       = 824b239c1a358aa0a83753ed1bf2998bd5a4a97b
+
+## 2. Verbatim Pre-Rename `pyproject.toml` Header (`62138181:pyproject.toml`)
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "libra-agentic-rl"
+version = "0.2.0"
+description = "Efficient resource management for agentic RL post-training"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = {file = "LICENSE"}
+authors = [
+  {name = "Kaiwen Chen"},
+  {name = "Xin Tan"},
+  {name = "Jingzong Li"},
+  {name = "Hong Xu"},
+]
+keywords = [
+  "agentic reinforcement learning",
+  "distributed training",
+  "resource management",
+  "vllm",
+  "megatron-core",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dynamic = ["dependencies"]
+
+[project.urls]
+Homepage = "https://github.com/NetX-lab/Libra"
+Repository = "https://github.com/NetX-lab/Libra"
+Paper = "https://arxiv.org/abs/2606.03077"
+
+
+## 3. Pre-Rename Commit History on `main` (`Libra` Era, Most Recent 55 Commits)
+62138181baf47bf181c3bb785c98fa55d1762d4e | 2026-12-13 14:15:26 +0800 | CHEN, Kaiwen | Merge pull request #50 from NetX-lab/feat/tier2-mode1-qwen3-32b-longtail
+1afa5863116e04f0d8946b1cfdd2b8cf637e9610 | 2026-12-13 14:11:58 +0800 | kaiwen | refactor(repro): rename Tier 2 launcher to launch_single_node.py
+569c3eef0bc6f996dc558fd33a8113b46f22894a | 2026-12-13 13:38:44 +0800 | kaiwen | refactor(repro): rename Tier 2 to single-node end-to-end (tier2_single_node_e2e)
+83431d9cffee9400f4ae57188401da5ca3a8c409 | 2026-12-13 11:38:48 +0800 | kaiwen | feat(repro,scheduling): update Tier-2 Mode 1 with Qwen3-32B long-tail suite and LA-MLFQ/GRP fixes
+06e04a7522e2aee1ee7bfe888e7754d57f6bc7dd | 2026-12-13 10:53:52 +0800 | CHEN, Kaiwen | Merge pull request #49 from NetX-lab/fix/cost-model-dp-bw-and-moe-compat
+589a6c679b98db652534afcb784a31ee79a4715d | 2026-12-13 10:46:50 +0800 | kaiwen | fix(config): preserve DP x CP expert_axis message for deepseek_v4
+60f6eb3933013851a2d2c3877b5ae8eae6978417 | 2026-12-12 10:19:32 +0800 | kaiwen | fix(cost-model,megatron): fix DP bandwidth selection, MoE ep_shares_tp_cp migration, and grouped_gemm fallback
+909424551a6d45f6239ae660b28307048b3d7fa8 | 2026-12-12 08:47:15 +0800 | CHEN, Kaiwen | Merge pull request #48 from NetX-lab/feat/tier2-pipeline-slack-rebuild
+71e317ec7f3747d6c7c549636771c3f4169b1b49 | 2026-12-12 08:43:20 +0800 | CHEN, Kaiwen | feat(elastic,planner): Tier-2 Core Pool parallelism rebuild in Pipeline Slack Windows
+184099cca3728388162da03f17302ef6e0a98c0d | 2026-12-11 18:09:57 +0800 | CHEN, Kaiwen | Merge pull request #47 from NetX-lab/feat/async-p2p-snapshot-and-polynomial-ce
+35e8a10ae5e61610fa257dd2f431d095ec700111 | 2026-12-11 18:03:49 +0800 | CHEN, Kaiwen | feat(elastic,cost-model): per-step async snapshot with P2P RDMA recovery and Vidur operator polynomial cost evaluator
+fb884dec1d5962d10744714897f76deac98caf1e | 2026-12-11 17:19:16 +0800 | CHEN, Kaiwen | Merge pull request #46 from NetX-lab/feat/decoupled-ring-2sm-rdma
+a79316bda761d7ef89e9142740ade7a4402c1d28 | 2026-12-11 16:56:33 +0800 | CHEN, Kaiwen | feat(elastic): add 2-SM CUDA decoupled ring kernel, async consensus control plane, and persistent bidirectional RDMA
+06521a24cd356588f3449101c7eca569acc4fe78 | 2026-12-06 10:17:26 +0800 | CHEN, Kaiwen | Merge pull request #44 from NetX-lab/kaiwenKevinn-patch-1
+4bd6b614d3f4c2abda67732040e4975107bdac39 | 2026-12-06 10:04:35 +0800 | CHEN, Kaiwen | update readme
+aecc0597713c02a70c21bfc36bcde1e5438326be | 2026-12-06 10:03:12 +0800 | CHEN, Kaiwen | Merge pull request #41 from tcyjohn/codex/qwen3-14b-waterlevel-example
+cfb9da14909ee65ad6a1048ae99aab496bfb2425 | 2026-12-06 09:58:25 +0800 | CHEN, Kaiwen | Merge branch 'main' into codex/qwen3-14b-waterlevel-example
+89214355fa0aedc2057ec85b4f97dc96b1a1d7e4 | 2026-12-06 09:57:00 +0800 | CHEN, Kaiwen | Merge pull request #40 from tcyjohn/codex/waterlevel-runtime
+4059a71bf5ab8d2e003578c0c1c5cfafcf5ddbff | 2026-12-06 09:54:32 +0800 | CHEN, Kaiwen | Keep capacity for a complete GRPO group during GPU loans
+c7079092e7cdafcb9b4108ae25f67494b53a2d0d | 2026-12-06 09:48:59 +0800 | CHEN, Kaiwen | Merge main and align waterlevel publication with staged send intent
+b2f66229d355e27fda719d16416c252e03a06b57 | 2026-12-06 09:45:12 +0800 | CHEN, Kaiwen | Merge pull request #39 from tcyjohn/codex/grouped-hybrid-gradients
+e1ba62001478456141da1309ff9dc91ff3e63bd8 | 2026-12-04 14:19:15 +0800 | CHEN, Kaiwen | Require all assigned Hybrid gradients and advertise each Core host
+40d5b6af7d03743eeb87a10bbae3401f31913c67 | 2026-12-06 09:37:47 +0800 | CHEN, Kaiwen | Merge branch 'main' into codex/grouped-hybrid-gradients
+3c167f1a31d373e73479a97e10d84ae4d1b90ab5 | 2026-12-04 14:07:18 +0800 | CHEN, Kaiwen | Merge pull request #38 from tcyjohn/codex/attested-rollout-publication
+8519db3a08541a059c3df6dfbe5468e04620bc78 | 2026-12-04 13:57:00 +0800 | CHEN, Kaiwen | Merge remote-tracking branch 'origin/main' into codex/pr38-publication-recovery
+c3edf09938e4843e1aff410fac069b5a5e0e9bef | 2026-12-04 13:57:00 +0800 | CHEN, Kaiwen | Bind staged NCCL publication at send and recover abandoned drains
+d99e99052749817c94f7d382fdeef91b1bacf548 | 2026-12-04 13:46:54 +0800 | CHEN, Kaiwen | Merge pull request #37 from tcyjohn/codex/host-local-grp-search
+592e9c72106b9505282d4e776e2f54ab1ecf813b | 2026-12-04 13:43:47 +0800 | CHEN, Kaiwen | Merge remote-tracking branch 'origin/main' into codex/pr37-placement-fix
+5db009bba34e7e8c5747d85f36bbfed01b8d8c60 | 2026-12-04 13:43:47 +0800 | CHEN, Kaiwen | Bind startup rollout services in allocation host order
+c1ce8566ddc1fedd1d796ef209cc66a6780abddc | 2026-12-04 11:51:40 +0800 | CHEN, Kaiwen | Merge pull request #36 from tcyjohn/codex/r2e-run-io
+deb94b43c45c5e88104386551a57d1b4c9548b3e | 2026-12-04 11:08:50 +0800 | CHEN, Kaiwen | Preserve readable history after partial writes
+b4977de3a7a240977aa3ea3a15edb0ce81317ac5 | 2026-12-03 21:08:37 +0800 | cytsoi | Sync the tensor-parallel CPU regression check
+7b352990c6c9bcbc0a5a1af10ab1034b9f101e48 | 2026-12-03 21:08:37 +0800 | cytsoi | Include Gloo reduction teardown in tensor-parallel gradient tests
+2d154ae8107fe3ff33debe17b67627eca3757ace | 2026-12-03 21:08:14 +0800 | cytsoi | Keep TP logprob all-reduce tensors alive through Gloo test teardown
+8d9874391dcc6d01776f4d6c3c1b7ea68a8a57a6 | 2026-12-03 20:52:27 +0800 | cytsoi | Include the event-based check for asynchronous joins
+b7b35fe2cd920de1b3d20a47a44f6e22db8c0439 | 2026-12-03 20:52:27 +0800 | cytsoi | Verify nonblocking Hybrid joins while the snapshot fetch is pending
+395920f01ff5a31b5bd87995a2aba202afa3370d | 2026-12-03 20:47:29 +0800 | cytsoi | Carry distributed CPU test fixes into the Qwen3-14B example
+e0dd567fd0c75c5c9d52d7d7871d97e7bdae28cf | 2026-12-03 20:47:29 +0800 | cytsoi | Use spawned Gloo workers and retain collective tensors in streamed group tests
+50f82c7586b6ea9fc3b5267678da1e78b83a9616 | 2026-12-03 20:47:01 +0800 | cytsoi | Integrate the shared Gloo test lifetime fix
+a089773e48892ad0ca6357a4e891d193b7d69c44 | 2026-12-03 20:46:39 +0800 | cytsoi | Keep Gloo gather tensors alive through distributed test teardown
+952c70c3fb8972d954c164fe237dbc6769a99c4e | 2026-12-03 20:29:54 +0800 | cytsoi | Document measured loan capacity and graph the 100 reference updates
+9154e1c2611af2555fa405014e02295c4a6b7922 | 2026-12-03 20:21:54 +0800 | cytsoi | Ship the four-node Qwen3-14B waterlevel training run and reproduce its results
+cc84639078cd693a8c5d7523c18ea6dc3b680fca | 2026-12-03 20:21:40 +0800 | cytsoi | Route waterlevel loans through GRP and stream groups to ready replicas
+56cb358f6331a31a0fdf9edf4e0328aacb9ea201 | 2026-12-03 20:19:24 +0800 | cytsoi | Integrate grouped Hybrid gradients and shard ownership
+ddbb57d93b7c93d0b6dd4c6ceeb72f90067aa355 | 2026-12-03 20:18:56 +0800 | cytsoi | Accumulate Hybrid group gradients on their owning Core before shared Adam
+4b23ae5c940e3c537683fffffcfe9013b90656c4 | 2026-12-03 20:16:23 +0800 | cytsoi | Integrate staged rollout publication
+8c3b9dab0aca64d19b35e05e6d566be1692e9ce1 | 2026-12-03 20:16:23 +0800 | cytsoi | Integrate host-local GRP layout search
+6ead66c553988a1d9b04a121daeec86aae6a1b35 | 2026-12-03 20:12:46 +0800 | cytsoi | Preserve the no-allocation preflight call signature
+877d0a1be052d22c0494d71ab46234cadeaae8d4 | 2026-12-03 20:12:00 +0800 | cytsoi | Stage rollout weight publication and verify the returning service owner
+eaab5df2fac3a0256b1c0207fa262df495882aed | 2026-12-03 20:10:17 +0800 | cytsoi | Search GRP startup layouts within the allocated host GPU pools
+374ad7f392fd5b5c73b10ca487fa516021b04f27 | 2026-12-01 17:09:44 +0800 | cytsoi | Keep runtime profiles available when detailed history exceeds filesystem limits
+3193a7ca1c2e22530892a4b1290d42dcef06a8e4 | 2026-12-01 17:05:31 +0800 | cytsoi | Keep formal R2E preprocessing in memory on each rank
+54642d187d88c2da531076c88b8b87711248bfd7 | 2026-11-30 17:21:50 +0800 | CHEN, Kaiwen | Merge pull request #35 from NetX-lab/feat/tier2-closed-loop
+d93a3dfa197a8286b699672259dd1218c5fcc673 | 2026-11-30 16:20:39 +0800 | CHEN, Kaiwen | test(ci): use spawn instead of fork in R2E rank-zero exception test
+bb6739cae87282e4099af180b3049eb430a8074b | 2026-11-30 13:51:31 +0800 | CHEN, Kaiwen | docs(repro): remove redundant closed-loop scheduling comparison from Tier 2 README
+

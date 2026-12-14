@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert Libra per-rank phase JSONL files to Chrome Trace JSON.
+"""Convert Monza per-rank phase JSONL files to Chrome Trace JSON.
 
 Example:
   python scripts/phase_trace_to_chrome.py \
@@ -32,7 +32,7 @@ def convert(paths: list[str]) -> list[dict[str, Any]]:
                 events.append(
                     {
                         "name": phase,
-                        "cat": "libra.phase",
+                        "cat": "monza.phase",
                         "ph": "X",
                         "ts": int(record["start_ns"]) / 1000.0,
                         "dur": max(

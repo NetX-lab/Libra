@@ -395,7 +395,7 @@ def test_dispatched_worker_completes_two_grants_after_native_merge_ack(tmp_path,
     # tensors normally sent on the installed NCCL session.
     identity = dict(run_id="run", launch_owner="owner", generation=1)
     for key, val in identity.items():
-        monkeypatch.setenv("LIBRA_HYBRID_" + key.upper(), str(val))
+        monkeypatch.setenv("MONZA_HYBRID_" + key.upper(), str(val))
     domain = InterReplicaGradientDomain(core_replica_ids=["dp0"])
     domain.request_join("hybrid", "dp0", membership_epoch=7)
     domain.mark_active("hybrid", membership_epoch=7)

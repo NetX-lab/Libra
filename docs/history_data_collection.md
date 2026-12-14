@@ -1,6 +1,6 @@
 # Runtime History Collection
 
-Libra can record per-step rollout lengths, timing measurements, resource configurations, and cost-model predictions. The history serves three purposes:
+Monza can record per-step rollout lengths, timing measurements, resource configurations, and cost-model predictions. The history serves three purposes:
 
 1. Validate cost-model accuracy against observed rollout and training time.
 2. Compare throughput across resource and parallelism configurations.
@@ -13,7 +13,7 @@ enable_history_collection: true
 history_output_dir: ./logs/history
 history_save_raw_lengths: false
 history_flush_interval: 1
-history_experiment_name: libra_run
+history_experiment_name: monza_run
 ```
 
 `HistoryDataCollector` writes JSONL records during training and a summary at shutdown. Records include sequence-length statistics, rollout and training timing, current resource allocation, model version, and optional predicted times. Raw per-trajectory lengths can be retained with `history_save_raw_lengths: true`, but this substantially increases output size for large batches.

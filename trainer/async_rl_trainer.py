@@ -585,7 +585,7 @@ class AsyncRLTrainer:
         source_count = getattr(self, "_rollout_source_world_size", None) or 1
         self._stream_sources = None
         if source_count > 1:
-            store = dist.PrefixStore(f"libra/stream-sources/{step}/", dist.distributed_c10d._get_default_store())
+            store = dist.PrefixStore(f"monza/stream-sources/{step}/", dist.distributed_c10d._get_default_store())
             quotas = complete_group_sample_counts(self.config.batch_size, self.config.n_samples, source_count)
             self._stream_sources = StreamSources(store, quotas)
 

@@ -6,7 +6,7 @@ Each update uses 96 trajectories in 24 groups of four. When at most 80 trajector
 
 ## Prepare the model and tasks
 
-The reference run used PyTorch 2.7.0, vLLM 0.9.2, Megatron-Core 0.14.0 and Transformers 4.51.1. Activate Libra's GPU environment on a shared path and stage the Hugging Face Qwen3-14B weights and tokenizer on storage visible to every node. The launcher uses local model files in offline mode. [Environment setup](../../docs/env_creation.md) · [Megatron-Core setup](../../docs/megatron_core_backend.md) · [Qwen3-14B](https://huggingface.co/Qwen/Qwen3-14B)
+The reference run used PyTorch 2.7.0, vLLM 0.9.2, Megatron-Core 0.14.0 and Transformers 4.51.1. Activate Monza's GPU environment on a shared path and stage the Hugging Face Qwen3-14B weights and tokenizer on storage visible to every node. The launcher uses local model files in offline mode. [Environment setup](../../docs/env_creation.md) · [Megatron-Core setup](../../docs/megatron_core_backend.md) · [Qwen3-14B](https://huggingface.co/Qwen/Qwen3-14B)
 
 Run the following commands from the repository root. Set `SHARED` to your shared work directory. The data preparation command reads the two `dev_100pr_v1-*.parquet` shards from the R2E-Gym Lite dataset and creates a new JSONL file. It requires PyArrow. [R2E-Gym Lite](https://huggingface.co/datasets/R2E-Gym/R2E-Gym-Lite)
 

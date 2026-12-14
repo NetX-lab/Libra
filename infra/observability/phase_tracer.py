@@ -23,7 +23,7 @@ class PhaseTracer:
 
     def _write(self, record: dict[str, Any]) -> None:
         record = {
-            "schema": "libra.phase_trace.v1",
+            "schema": "monza.phase_trace.v1",
             "rank": self.rank,
             "world_size": self.world_size,
             **record,

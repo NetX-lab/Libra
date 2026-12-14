@@ -2,6 +2,7 @@
 
 <h3 align="center">Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training</h3>
 
+
 <p align="center">
   <a href="#documentation">
     <img alt="Documentation" src="https://img.shields.io/badge/Docs-Guides-2563EB?style=for-the-badge&logo=readthedocs&logoColor=white">
@@ -12,8 +13,8 @@
   <a href="./LICENSE">
     <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge">
   </a>
-  <a href="https://github.com/NetX-lab/Libra/stargazers">
-    <img alt="GitHub Stars" src="https://img.shields.io/github/stars/NetX-lab/Libra?style=for-the-badge&logo=github&label=Stars">
+  <a href="https://github.com/NetX-lab/Monza/stargazers">
+    <img alt="GitHub Stars" src="https://img.shields.io/github/stars/NetX-lab/Monza?style=for-the-badge&logo=github&label=Stars">
   </a>
 </p>
 
@@ -33,18 +34,25 @@ changes during training. Across three agentic RL benchmarks on both GPU and NPU
 clusters, Monza delivers up to **4.2x higher throughput** and **2.7x faster
 reward convergence**.
 
+This repository accompanies the USENIX NSDI '27 paper **"Monza: Causality-Guided
+Scheduling and Resource Coordination for Agentic RL Post-Training"** (earlier
+arXiv preprint released under the name **"Libra: Efficient Resource Management
+for Agentic RL Post-Training"**, [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
+
+> **Provenance & Former Name (`Libra`):** **Monza** (`NetX-lab/Monza`, package `monza-agentic-rl`) was formerly named **Libra** (`NetX-lab/Libra`, package `libra-agentic-rl`). The repository was renamed in-place on GitHub (immutable Repository ID `1317118119`), preserving full commit lineage, stars/forks, and permanent URL redirection from `https://github.com/NetX-lab/Libra`. See [`NOTICE`](NOTICE) and [`docs/provenance/README.md`](docs/provenance/README.md) for compliance and lineage records.
 
 ## Latest News
-- **2026-12-09** -- Monza was accepted to NSDI 2027 (Acceptation Ratio: 13.3%), Thank all the collaboraters for their support!
+
+- **2026-12-09** -- **Monza** was accepted to **USENIX NSDI 2027** (Acceptance Rate: 13.3%). Thank you to all collaborators for their support!
 - **2026-09-16** -- arXiv v3 added GPU and NPU evaluation, causality-guided
   scheduling, and non-blocking elastic coordination.
 - **2026-08-11** -- The `NPU_Support` branch added NPU support for all core
   functionalities.
-- **2026-08-03** -- Libra was officially open sourced.
+- **2026-08-03** -- Officially open sourced (originally under the name **Libra**).
 
 ## System Overview
 
-![Libra overview](docs/assets/libra-overview.png)
+![Monza overview](docs/assets/monza-overview.png)
 
 Monza splits RL post-training into a core training pool, a core rollout pool,
 and an elastic hybrid pool. The Global Resource Planner chooses how many GPUs
@@ -139,6 +147,7 @@ Search-R1, R2E-Gym, and DAPO-Math-17K:
 | [Multi-node Slurm guide](docs/slurm_multi_node_guide.md) | Distributed launch configuration and operational notes |
 | [Megatron-Core backend](docs/megatron_core_backend.md) | Backend architecture, configuration, and stability guidance |
 | [Runtime history collection](docs/history_data_collection.md) | Metrics and history data used by the online planner |
+| [Rename provenance (`Libra` → `Monza`)](docs/provenance/README.md) | Compliance notice, immutable GitHub/Git IDs, and arXiv lineage |
 > Monza is a research artifact. The supplied launchers target multi-node NVIDIA
 > GPU clusters. Paths, partitions, node names, network devices, container
 > runtimes, and model locations should be adapted to your own cluster.
@@ -176,17 +185,16 @@ elastic test suites under `tests/`.
 
 ## Citation
 
-If Monza is useful in your research, please cite:
+If Monza (formerly released on arXiv as **Libra**) is useful in your research, please cite:
 
 ```bibtex
-@misc{chen2026libraefficientresourcemanagement,
-      title={Libra: Efficient Resource Management for Agentic RL Post-Training},
+@inproceedings{chen2027monza,
+      title={Monza: Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training},
       author={Kaiwen Chen and Xin Tan and Jingzong Li and Zhi Zhou and Cen Li and
               Jiang Liu and Jie Meng and Jiazhi Jiang and Hong Xu},
-      year={2026},
-      eprint={2606.03077},
-      archivePrefix={arXiv},
-      primaryClass={cs.LG},
+      booktitle={Proceedings of the 24th USENIX Symposium on Networked Systems Design and Implementation (NSDI '27)},
+      year={2027},
+      note={Earlier preprint released as ``Libra: Efficient Resource Management for Agentic RL Post-Training'', arXiv:2606.03077},
       url={https://arxiv.org/abs/2606.03077},
 }
 ```
@@ -204,4 +212,4 @@ and Vidur. Please cite the corresponding projects when using those components.
 
 ## License
 
-Monza is released under the [MIT License](LICENSE).
+Monza (formerly Libra) is released under the [MIT License](LICENSE). See [NOTICE](NOTICE) for project rename provenance.

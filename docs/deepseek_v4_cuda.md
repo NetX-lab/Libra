@@ -1,7 +1,7 @@
 # DeepSeek V4 Flash training on CUDA
 
 The opt-in `megatron_model_family: deepseek_v4` selects NVIDIA's native
-DeepSeek V4 Bridge and Megatron hybrid model. Libra retains its GRPO loss,
+DeepSeek V4 Bridge and Megatron hybrid model. Monza retains its GRPO loss,
 policy logprob recomputation and distributed training checkpoint path. Both
 training and recomputation use Megatron's non-interleaved pipeline scheduler.
 The default Megatron backend keeps its existing PP=1 and dependency behavior.
@@ -15,9 +15,9 @@ and its
 Build the CUDA environment from the Bridge checkout with its pinned Megatron-LM
 submodule, following the upstream container setup. That checkout requires Python
 3.12, a recent Transformers release with `DeepseekV4ForCausalLM`, and a CUDA
-build of Transformer Engine. Install Libra into that environment with
+build of Transformer Engine. Install Monza into that environment with
 `python -m pip install --no-deps -e .`. Use the Bridge environment's torch,
-Transformers and Megatron versions. Libra's Qwen Megatron install script pins
+Transformers and Megatron versions. Monza's Qwen Megatron install script pins
 older versions for a separate stack.
 
 Make a complete local Hugging Face snapshot of
@@ -29,7 +29,7 @@ and selective recomputation. Attention TP and expert TP are fixed at 1.
 CP1 retains the unfused DSA path. CP>1 uses Megatron-Core's contiguous
 packed attention with the cuDNN DSA backend and requires a compatible
 cuDNN Frontend and FlashMLA sparse forward in the CUDA runtime. Older
-Hopper FlashMLA with `topk_length` supports this path when Libra's indexer
+Hopper FlashMLA with `topk_length` supports this path when Monza's indexer
 loss is disabled. Requesting indexer LSE requires the extended FlashMLA API.
 
 ## Context parallelism
@@ -49,7 +49,7 @@ the actual placement and workload.
 
 Each CP group handles the same logical trajectories. The packed
 attention shards the padded sequence, preserving document boundaries and
-global next-token targets across rank boundaries. Libra gathers scalar
+global next-token targets across rank boundaries. Monza gathers scalar
 logprobs before returning them to the trainer. GRPO uses global action
 counts to normalize the local loss contributions and reports each
 trajectory once. Additional right padding aligns shards and gives
@@ -75,7 +75,7 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 ```
 
 Success requires 32 per-rank receipts and
-`LIBRA_DEEPSEEK_V4_CUDA_GATE_PASSED ranks=32`. The gate checks finite
+`MONZA_DEEPSEEK_V4_CUDA_GATE_PASSED ranks=32`. The gate checks finite
 recomputed logprobs and loss, one optimizer revision, a change in sampled
 parameters, and GPU memory peaks.
 Pass `--cp-size 2` or `--cp-size 4` to the same gate to derive a
@@ -85,7 +85,7 @@ optimizer reports the configured global sample count.
 
 The gate measures a training update. A separate rollout allocation or a
 validated colocated runtime is needed for generation during this run. Before
-using this path for a full Libra efficiency benchmark, validate HF export,
+using this path for a full Monza efficiency benchmark, validate HF export,
 rollout weight publication and consumption, and elastic training with the
 chosen backend and parallel layout.
 
@@ -98,8 +98,8 @@ allocation after the parameters are remapped. Apply it to a separate checkout
 of the compatible Megatron-Core source used by each training rank.
 
 ```bash
-git -C "$MCORE_PATH" apply --check "$LIBRA_PATH/patches/mcore-defer-ddp-grad-allocation.patch"
-git -C "$MCORE_PATH" apply "$LIBRA_PATH/patches/mcore-defer-ddp-grad-allocation.patch"
+git -C "$MCORE_PATH" apply --check "$MONZA_PATH/patches/mcore-defer-ddp-grad-allocation.patch"
+git -C "$MCORE_PATH" apply "$MONZA_PATH/patches/mcore-defer-ddp-grad-allocation.patch"
 ```
 
 CUDA V4 still requires a static topology. Enabling EHP additionally requires
@@ -141,7 +141,7 @@ python -m RL_Framework.scripts.deepseek_v4_spec_rollout verify \
   --model-name "$SERVED_MODEL_NAME"
 ```
 
-The verifier sends three sampled requests through Libra's `VLLMRolloutEngine`,
+The verifier sends three sampled requests through Monza's `VLLMRolloutEngine`,
 requires 64 tokens with finite logprobs per request, and checks that vLLM's
 draft and accepted-token counters increased. Save the JSON from all four
 nodes per mode. This gate covers fixed-checkpoint generation and standard

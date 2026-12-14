@@ -21,7 +21,7 @@ Usage:
   # Real 8x H20 GPU benchmark:
   python repro/tier2_single_node_e2e/benchmark_ehp.py \\
       --model /mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B \\
-      --output-dir /workspace/libra-tier2-eval/runs/h20_8gpu_ehp
+      --output-dir /workspace/monza-tier2-eval/runs/h20_8gpu_ehp
 """
 
 from __future__ import annotations
@@ -949,7 +949,7 @@ def main() -> None:
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
     parser.add_argument(
         "--output-dir",
-        default="/workspace/libra-tier2-eval/runs/h20_8gpu_ehp",
+        default="/workspace/monza-tier2-eval/runs/h20_8gpu_ehp",
     )
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--warmup-steps", type=int, default=1)

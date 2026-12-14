@@ -2,7 +2,7 @@
 
 Supports both single-GPU FSDP (`WORLD_SIZE=1`) and multi-GPU `torchrun` FSDP
 (`WORLD_SIZE > 1`, e.g., 4-GPU full-parameter FSDP for Qwen3-32B) while keeping
-rollout scheduling centralized on rank 0 (`LIBRA_SINGLE_ROLLOUT_SOURCE=1`,
+rollout scheduling centralized on rank 0 (`MONZA_SINGLE_ROLLOUT_SOURCE=1`,
 default) so heterogeneous rollout schedulers observe unified global queue and
 reservation state.
 """
@@ -91,7 +91,7 @@ class MeasuredWorkflow(DAPOMathWorkflow):
 
 class MeasuredTrainer(AsyncRLTrainer):
     def _initialize_rollout_source_layout(self) -> None:
-        if os.environ.get("LIBRA_SINGLE_ROLLOUT_SOURCE", "1") != "0":
+        if os.environ.get("MONZA_SINGLE_ROLLOUT_SOURCE", "1") != "0":
             self._rollout_source_ranks = (0,)
             self._rollout_source_world_size = 1
             self._rollout_source_rank = 0 if int(self.rank) == 0 else None

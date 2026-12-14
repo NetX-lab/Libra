@@ -85,7 +85,7 @@ class CMLFQGenerationBackend:
             raise ValueError("CPU offload requires a managed request id")
         previous = self._offloads.get(request_id)
         key = uuid.uuid4().hex
-        params = {"libra_offload_key": key}
+        params = {"monza_offload_key": key}
         fallback = "cache_unavailable" if path == "transfer" and previous is None else ""
         wait_started = time.perf_counter()
         status = None
@@ -93,9 +93,9 @@ class CMLFQGenerationBackend:
             old_engine, descriptor = previous
             try:
                 status = await old_engine.wait_for_cpu_offload(
-                    descriptor["libra_offload_key"], descriptor["source_tp"],
+                    descriptor["monza_offload_key"], descriptor["source_tp"],
                 )
-                params["libra_load_key"] = descriptor["libra_offload_key"]
+                params["monza_load_key"] = descriptor["monza_offload_key"]
             except Exception as error:
                 fallback = type(error).__name__
         wait_ms = (time.perf_counter() - wait_started) * 1000
@@ -105,23 +105,23 @@ class CMLFQGenerationBackend:
             except SamplingEvidenceError:
                 raise
             except Exception as error:
-                if "libra_load_key" not in params:
+                if "monza_load_key" not in params:
                     raise
                 fallback = type(error).__name__
-                params.pop("libra_load_key")
+                params.pop("monza_load_key")
                 output = await target.generate(prompt=prompt, kv_transfer_params=params, **kwargs)
         except BaseException:
             self._release(target, key)
             raise
         descriptor = output.get("kv_transfer_params", {})
-        if descriptor.get("libra_offload_key"):
+        if descriptor.get("monza_offload_key"):
             self._offloads[request_id] = (target, descriptor)
         else:
             self._offloads.pop(request_id, None)
             self._release(target, key)
         if previous:
-            self._release(previous[0], previous[1]["libra_offload_key"])
-        imported = int(descriptor.get("libra_imported_tokens", 0))
+            self._release(previous[0], previous[1]["monza_offload_key"])
+        imported = int(descriptor.get("monza_imported_tokens", 0))
         output["_cpu_offload_info"] = {
             "visible_wait_ms": wait_ms, "imported_tokens": imported,
             "source_status": status,
@@ -144,7 +144,7 @@ class CMLFQGenerationBackend:
     def release_request(self, request_id):
         previous = self._offloads.pop(request_id, None)
         if previous:
-            self._release(previous[0], previous[1]["libra_offload_key"])
+            self._release(previous[0], previous[1]["monza_offload_key"])
 
     async def close(self):
         for request_id in list(self._offloads):

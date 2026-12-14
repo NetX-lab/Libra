@@ -223,7 +223,7 @@ def test_runtime_executor_uses_per_step_async_receipts_without_collective_stall(
     try:
         manifest_path = executor._capture_core_snapshot()
         manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-        assert manifest["format"] == "libra-ehp-lanes-v1"
+        assert manifest["format"] == "monza-ehp-lanes-v1"
         assert manifest["optimizer_revision"] == 5
         assert manifest["capture_mode"] == "per_step_async"
         # Verify dp0 and dp1 each serve their own P2P endpoints (load-balanced across Core DP replicas!)

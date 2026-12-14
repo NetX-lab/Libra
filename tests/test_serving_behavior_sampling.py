@@ -60,7 +60,7 @@ def metadata(temperature=.8, top_p=.95, *, seed=42):
                            max_num_logprobs=1, temperature=torch.tensor([temperature]),
                            top_k=None, top_p=torch.tensor([top_p]),
                            no_penalties=True, presence_penalties=torch.tensor([0.0]),
-                           libra_behavior_rows=(0,))
+                           monza_behavior_rows=(0,))
 
 
 @pytest.mark.parametrize('top_k,top_p', [(None, None), (None, .95), (3, .6), (3, None)])
@@ -162,9 +162,9 @@ def test_response_uses_actual_resolved_defaults_unclamped_probs_and_exact_ids():
     install_behavior_response(cls, request_cls)
     async def run():
         return await asyncio.gather(*(cls().create_completion(request_cls(seed=i),
-            raw_request=SimpleNamespace(headers={'x-libra-capture-behavior': '1'})) for i in (1, 2)))
+            raw_request=SimpleNamespace(headers={'x-monza-capture-behavior': '1'})) for i in (1, 2)))
     for seed, result in enumerate(asyncio.run(run()), 1):
-        trace = result.choices[0].libra_behavior
+        trace = result.choices[0].monza_behavior
         assert trace['output_token_ids'] == [99, 2] and trace['prompt_token_ids'] == [3, 4]
         assert trace['logprobs'] == [-10000.0, -.5]
         assert trace['sampling_parameters']['seed'] == seed
@@ -181,11 +181,11 @@ def test_server_prevalidation_prevents_unsupported_worker_requests(changes):
     install_behavior_response(cls, request_cls)
     with pytest.raises(BehaviorEvidenceError):
         asyncio.run(cls().create_completion(request_cls(**changes),
-            raw_request=SimpleNamespace(headers={'x-libra-capture-behavior': '1'})))
+            raw_request=SimpleNamespace(headers={'x-monza-capture-behavior': '1'})))
 
 
 def test_response_without_capture_context_keeps_ordinary_output():
     cls, request_cls = response_classes()
     install_behavior_response(cls, request_cls)
     result = cls().request_output_to_completion_response([], request_cls())
-    assert not hasattr(result.choices[0], 'libra_behavior')
+    assert not hasattr(result.choices[0], 'monza_behavior')

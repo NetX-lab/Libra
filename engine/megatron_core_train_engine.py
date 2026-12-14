@@ -1631,7 +1631,7 @@ class MegatronCoreTrainEngine:
         transport_pref = getattr(self, "_state_transfer_transport", "auto")
         if not str(snapshot_path).startswith("ehp://"):
             manifest = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
-            if manifest.get("format") != "libra-ehp-lanes-v1":
+            if manifest.get("format") != "monza-ehp-lanes-v1":
                 raise ValueError("invalid live EHP lane manifest")
             if target_core_id is None:
                 raise ValueError("target core identity is required for a live EHP lane manifest")

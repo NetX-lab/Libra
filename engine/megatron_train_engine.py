@@ -882,7 +882,7 @@ class Megatron3DTrainEngine:
             }
 
         saved_version = int(self.current_version)
-        tmp_dir = rebuild_checkpoint_dir or tempfile.mkdtemp(prefix="libra_m3d_rebuild_")
+        tmp_dir = rebuild_checkpoint_dir or tempfile.mkdtemp(prefix="monza_m3d_rebuild_")
         if dist.is_initialized():
             holder = [tmp_dir if self.is_main_process else None]
             dist.broadcast_object_list(holder, src=0)

@@ -1,6 +1,6 @@
 # Compute-Node Environment Checklist
 
-The complete offline installation procedure is in [env_creation.md](env_creation.md). Before launching Libra, validate the environment from an actual compute-node allocation rather than only on the login node.
+The complete offline installation procedure is in [env_creation.md](env_creation.md). Before launching Monza, validate the environment from an actual compute-node allocation rather than only on the login node.
 
 ```bash
 srun --nodes=1 --ntasks=1 bash -lc '

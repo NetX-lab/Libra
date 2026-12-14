@@ -1,4 +1,4 @@
-# Libra runtime dependencies
+# Monza runtime dependencies
 
 # Core ML/DL frameworks
 # Qwen3-30B-A3B is a MoE model. vLLM 0.9.0 has a known broken

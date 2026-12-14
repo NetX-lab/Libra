@@ -1,13 +1,13 @@
 """Pipeline Slack Window detection and deferred Tier-2 Core Pool rebuild controller (§4.4, §7.4).
 
-In Libra's two-tier elastic architecture:
+In Monza's two-tier elastic architecture:
 * **Tier 1 (Elastic Hybrid Pool)** absorbs short-term workload imbalances immediately
   by toggling complete DP replicas between rollout and training without stalling
   the Core Training Pool.
 * **Tier 2 (Core Pool Reconstruction)** handles persistent workload shifts by
   rebuilding the Core Training Pool's internal parallelism strategy ``(TP, EP, PP, CP, DP)``
   and/or repartitioning Core Training and Core Rollout GPU pools. Because a Tier-2
-  rebuild requires collective resharding and communicator reconstruction, Libra
+  rebuild requires collective resharding and communicator reconstruction, Monza
   defers it until a natural **Pipeline Slack Window** — an interval in which
   training is already stalled awaiting fresh rollout batches — absorbing the
   reconfiguration latency inside the pipeline bubble.

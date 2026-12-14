@@ -79,7 +79,7 @@ _custom_router = APIRouter()
 
 
 @_custom_router.get('/publication/status')
-@_custom_router.get('/libra/kv/identity')
+@_custom_router.get('/monza/kv/identity')
 async def publication_status(request: Request):
     return request.app.state.serving_state.status()
 
@@ -107,7 +107,7 @@ async def _drive_loan_phase(state, client, *, sleeping, timeout):
     return state.status()
 
 
-@_custom_router.post('/libra/loan/sleep')
+@_custom_router.post('/monza/loan/sleep')
 async def sleep_rollout(payload: LoanRequest, request: Request):
     async with _reload_lock:
         state = request.app.state.serving_state
@@ -122,7 +122,7 @@ async def sleep_rollout(payload: LoanRequest, request: Request):
                                        timeout=payload.timeout_seconds)
 
 
-@_custom_router.post('/libra/loan/wake')
+@_custom_router.post('/monza/loan/wake')
 async def wake_rollout(payload: LoanRequest, request: Request):
     async with _reload_lock:
         state = request.app.state.serving_state
@@ -137,7 +137,7 @@ async def wake_rollout(payload: LoanRequest, request: Request):
                                        timeout=payload.timeout_seconds)
 
 
-@_custom_router.post('/libra/kv/lease')
+@_custom_router.post('/monza/kv/lease')
 async def acquire_kv_lease(request: Request):
     body = await request.body()
     lease_id = json.loads(body).get('lease_id') if body else None
@@ -149,14 +149,14 @@ async def acquire_kv_lease(request: Request):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@_custom_router.delete('/libra/kv/lease/{lease_id}')
+@_custom_router.delete('/monza/kv/lease/{lease_id}')
 async def release_kv_lease(lease_id: str, request: Request):
     await request.app.state.serving_state.release_kv_lease(lease_id)
     return {'released': True}
 
 
 async def ensure_behavior_capture(request):
-    if os.environ.get('LIBRA_CAPTURE_BEHAVIOR', '0') != '1':
+    if os.environ.get('MONZA_CAPTURE_BEHAVIOR', '0') != '1':
         raise HTTPException(status_code=409, detail='Actual sampler capture was not enabled')
     async with request.app.state.behavior_install_lock:
         existing = getattr(request.app.state, 'behavior_capture_workers', None)
@@ -181,10 +181,10 @@ async def install_behavior(request: Request):
 def _kv_directory(key: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}", key):
         raise HTTPException(status_code=400, detail="invalid KV key")
-    return Path(os.environ.get("LIBRA_KV_STORAGE_PATH", "/dev/shm/libra-kv")) / key
+    return Path(os.environ.get("MONZA_KV_STORAGE_PATH", "/dev/shm/monza-kv")) / key
 
 
-@_custom_router.get("/libra/kv/{key}")
+@_custom_router.get("/monza/kv/{key}")
 async def cpu_offload_status(key: str, source_tp: int = 1):
     directory = _kv_directory(key)
     if not 1 <= source_tp <= 64:
@@ -205,7 +205,7 @@ async def cpu_offload_status(key: str, source_tp: int = 1):
     ]}
 
 
-@_custom_router.delete("/libra/kv/{key}")
+@_custom_router.delete("/monza/kv/{key}")
 async def release_cpu_offload(key: str):
     directory = _kv_directory(key)
     directory.mkdir(parents=True, exist_ok=True)
@@ -217,7 +217,7 @@ async def release_cpu_offload(key: str):
 
 @_custom_router.post("/reload_weights")
 async def reload_weights(payload: ReloadWeightsRequest, request: Request):
-    """Replace resident worker weights after Libra has drained rollout work."""
+    """Replace resident worker weights after Monza has drained rollout work."""
     checkpoint = Path(payload.checkpoint_path).resolve()
     if not checkpoint.is_dir():
         raise HTTPException(status_code=400, detail=f"Missing checkpoint: {checkpoint}")
@@ -233,7 +233,7 @@ async def reload_weights(payload: ReloadWeightsRequest, request: Request):
                 args=(str(checkpoint),),
             )
             cleared = await reset_prefix_cache_verified(client,
-                require_verified=os.environ.get('LIBRA_CHECK_PREFIX_CACHE') == '1')
+                require_verified=os.environ.get('MONZA_CHECK_PREFIX_CACHE') == '1')
             state.install(snapshot_id=None, optimizer_revision=None, workers=results)
             await state.reopen()
         except BaseException as exc:
@@ -282,7 +282,7 @@ async def reload_weights_nccl(
                         (payload.expected_tensor_count,) if payload.expected_tensor_count is not None else ()),
             )
             cleared = await reset_prefix_cache_verified(client,
-                require_verified=bool(payload.snapshot_id) or os.environ.get('LIBRA_CHECK_PREFIX_CACHE') == '1')
+                require_verified=bool(payload.snapshot_id) or os.environ.get('MONZA_CHECK_PREFIX_CACHE') == '1')
             state.install(snapshot_id=payload.snapshot_id, optimizer_revision=payload.optimizer_revision,
                           workers=results, rank_offset=payload.rank_offset,
                           expected_tensor_count=payload.expected_tensor_count)
@@ -330,7 +330,7 @@ def make_serving_state(args):
                         sleep_enabled=getattr(args, 'enable_sleep_mode', False))
 
 
-def _build_app_for_libra(args, *pos, **kwargs):
+def _build_app_for_monza(args, *pos, **kwargs):
     app = _build_app(args, *pos, **kwargs)
     # SageMaker bootstrap eagerly builds this stack before serving starts.
     app.middleware_stack = None
@@ -338,12 +338,12 @@ def _build_app_for_libra(args, *pos, **kwargs):
 
 
 def build_app_with_reload_routes(args, *pos, **kwargs):
-    app = _build_app_for_libra(args, *pos, **kwargs)
+    app = _build_app_for_monza(args, *pos, **kwargs)
     app.state.serving_state = make_serving_state(args)
     app.state.behavior_install_lock = asyncio.Lock()
     app.include_router(_custom_router)
     async def ensure(scope):
-        if dict(scope.get('headers', ())).get(b'x-libra-capture-behavior') == b'1':
+        if dict(scope.get('headers', ())).get(b'x-monza-capture-behavior') == b'1':
             await ensure_behavior_capture(Request(scope))
     app.add_middleware(GenerationMiddleware, state=app.state.serving_state, ensure_behavior=ensure)
     return app
@@ -359,7 +359,7 @@ if __name__ == "__main__":
         cli_env_setup = api_server.cli_env_setup
     cli_env_setup()
     parser = FlexibleArgumentParser(
-        description="vLLM OpenAI server with Libra hot weight reload support."
+        description="vLLM OpenAI server with Monza hot weight reload support."
     )
     parser = make_arg_parser(parser)
     args = parser.parse_args()

@@ -14,7 +14,7 @@ def snapshot_contract(snapshot_path, *, state_version=None, target_core_id=None)
         return {'snapshot_path': str(snapshot_path), 'snapshot_id': None,
                 'optimizer_revision': int(state_version), 'target_core_id': target_core_id}
     manifest = json.loads(Path(snapshot_path).read_text(encoding='utf-8'))
-    if manifest.get('format') != 'libra-ehp-lanes-v1' or not manifest.get('snapshot_id'):
+    if manifest.get('format') != 'monza-ehp-lanes-v1' or not manifest.get('snapshot_id'):
         raise ValueError('Hybrid readiness requires a live lane manifest')
     revision = int(manifest['optimizer_revision'])
     if state_version is not None and revision != int(state_version):

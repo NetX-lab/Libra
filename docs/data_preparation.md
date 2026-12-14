@@ -1,6 +1,6 @@
 # Data Preparation
 
-The commands below assume the Libra repository root is the current directory.
+The commands below assume the Monza repository root is the current directory.
 
 ## R2E-Gym
 
@@ -15,7 +15,7 @@ The full workflow also needs the Docker images referenced by the dataset.
 
 ## Search-R1
 
-Download the official Search-R1 training parquet and convert it to Libra's local
+Download the official Search-R1 training parquet and convert it to Monza's local
 schema:
 
 ```bash
@@ -35,7 +35,7 @@ export SERPER_KEY_ID=/path/to/serper_key_file
 ## DAPO-Math-17K
 
 Place the official parquet or JSONL file under `data/DAPO-Math-17K/{all,en}/`,
-or point Libra to it explicitly:
+or point Monza to it explicitly:
 
 ```bash
 export DAPO_MATH_PATH=/path/to/train.parquet

@@ -72,7 +72,7 @@ def worker_identity(data=None):
     """Reject a task from another launch before installing or computing."""
     identity = {}
     for field in ("run_id", "generation", "launch_owner"):
-        launched = os.environ.get("LIBRA_HYBRID_" + field.upper(), "")
+        launched = os.environ.get("MONZA_HYBRID_" + field.upper(), "")
         if not launched:
             continue
         if field == "generation":
@@ -139,7 +139,7 @@ def _initialize_megatron_worker(args):
     if getattr(args, "parkable", False):
         # Logical loan owners change on every borrow. This process keeps its
         # receiver store and NCCL pair until the node controller shuts it down.
-        engine._native_runtime_id = os.environ["LIBRA_HYBRID_LAUNCH_OWNER"]
+        engine._native_runtime_id = os.environ["MONZA_HYBRID_LAUNCH_OWNER"]
     if getattr(args, "gradient_only", False):
         engine.initialize(max_seq_length=config.max_seq_length, gradient_only=True)
     else:
@@ -264,7 +264,7 @@ def main(args=None):
                 if (directory / "shutdown").exists():
                     return
                 time.sleep(.05)
-            os.environ.update({"LIBRA_HYBRID_" + key.upper(): str(request[key]) for key in identity})
+            os.environ.update({"MONZA_HYBRID_" + key.upper(): str(request[key]) for key in identity})
             args = parse_args(request["worker_argv"])
             storage.wake()
             _install_state_and_prepare(args, engine, args.snapshot_path)

@@ -153,7 +153,7 @@ cmlfq_cost_profile_path: /absolute/path/to/measured-costs.json
 
 The pairs above are configuration examples, not a claim that every model/backend
 supports those pairs. With an empty allowlist no transfer is attempted. Server
-load-failure policy `fail` lets Libra observe failures and report its recompute
+load-failure policy `fail` lets Monza observe failures and report its recompute
 fallback; server-side silent recomputation cannot be distinguished from transfer
 success using the ordinary completion response alone. Older vLLM servers without
 this connector protocol must use `recompute`.
@@ -166,14 +166,14 @@ and [vLLM P/D proxy](https://github.com/vllm-project/vllm/blob/v0.22.0/examples/
 ### Tool-time CPU offload (vLLM V1 0.9.2)
 
 `cmlfq_kv_backend: cpu_offload` adds a separate path using
-`LibraCPUOffloadConnector`. NIXL and recomputation remain available. Start servers
+`MonzaCPUOffloadConnector`. NIXL and recomputation remain available. Start servers
 with `scripts/vllm_hot_reload_api_server.py` and:
 
 ```text
---kv-transfer-config '{"kv_connector":"LibraCPUOffloadConnector","kv_role":"kv_both","kv_connector_module_path":"RL_Framework.infra.scheduling.vllm_cpu_offload","kv_connector_extra_config":{"storage_path":"/dev/shm/libra-kv"}}'
+--kv-transfer-config '{"kv_connector":"MonzaCPUOffloadConnector","kv_role":"kv_both","kv_connector_module_path":"RL_Framework.infra.scheduling.vllm_cpu_offload","kv_connector_extra_config":{"storage_path":"/dev/shm/monza-kv"}}'
 ```
 
-Set `LIBRA_KV_STORAGE_PATH` on the API server to the same directory. Source and
+Set `MONZA_KV_STORAGE_PATH` on the API server to the same directory. Source and
 target workers must see the same storage; tmpfs is suitable on one host. The
 current transport is shared CPU storage, not direct RDMA. Do not configure a
 node-local `/dev/shm` directory for endpoints on different hosts.

@@ -33,12 +33,12 @@ def run_one(policy, seed):
     run = OUT / f'{policy}_{seed}'
     run.mkdir(parents=True)
     control = run / 'control'
-    storage = Path('/dev/shm') / f'libra-rl-{os.environ["SLURM_JOB_ID"]}-{policy}-{seed}'
+    storage = Path('/dev/shm') / f'monza-rl-{os.environ["SLURM_JOB_ID"]}-{policy}-{seed}'
     storage.mkdir()
     env = dict(os.environ, PYTHONPATH=str(ROOT.parent), VLLM_USE_V1='1',
         VLLM_ATTENTION_BACKEND='FLASH_ATTN', OMP_NUM_THREADS='4',
         TOKENIZERS_PARALLELISM='false', WANDB_MODE='disabled',
-        LIBRA_KV_STORAGE_PATH=str(storage), FSDP_GRADIENT_CHECKPOINTING='1',
+        MONZA_KV_STORAGE_PATH=str(storage), FSDP_GRADIENT_CHECKPOINTING='1',
         FSDP_PROGRESS_DIR=str(run / 'progress'), BENCH_RUN_DIR=str(run),
         DAPO_MATH_PATH=str(OUT / 'dataset.jsonl'), NO_PROXY='localhost,127.0.0.1')
     cpu = policy == 'cmlfq_cost'
@@ -83,7 +83,7 @@ def run_one(policy, seed):
                 '--no-enable-prefix-caching', '--seed', str(seed),
                 '--worker-extension-cls', 'RL_Framework.vllm_hot_reload.InplaceReloadWorkerExtension']
             if cpu:
-                command += ['--kv-transfer-config', json.dumps(dict(kv_connector='LibraCPUOffloadConnector',
+                command += ['--kv-transfer-config', json.dumps(dict(kv_connector='MonzaCPUOffloadConnector',
                     kv_role='kv_both', kv_connector_module_path='RL_Framework.infra.scheduling.vllm_cpu_offload',
                     kv_connector_extra_config=dict(storage_path=str(storage))))]
             supervisor = [PYTHON, str(ROOT/'scripts/restartable_vllm_server.py'),

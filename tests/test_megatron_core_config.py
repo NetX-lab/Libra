@@ -118,7 +118,7 @@ def test_direct_nccl_rollout_sync_is_valid_for_megatron_core():
     config = make_config(
         weight_sync_mode="nccl",
         rollout_weight_sync_mode="nccl",
-        rollout_weight_sync_control_dir="/tmp/libra-rollout-sync",
+        rollout_weight_sync_control_dir="/tmp/monza-rollout-sync",
     )
 
     assert config.weight_sync_mode == "nccl"

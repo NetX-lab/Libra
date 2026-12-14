@@ -1,0 +1,47 @@
+Monza (formerly Libra)
+Copyright (c) 2026 Monza contributors (formerly Libra contributors)
+
+========================================================================
+PROJECT CONTINUITY & RENAME PROVENANCE NOTICE
+========================================================================
+
+This software project, "Monza" (Python distribution: `monza-agentic-rl`),
+is the official rename and direct continuation of the open-source research
+project originally released under the name "Libra" (Python distribution:
+`libra-agentic-rl`).
+
+No transfer of ownership, fork, or relicensing occurred during this rename.
+All source code, Git commit history, copyright attributions, MIT license
+grants, and academic artifacts prior to 2026-12-14 under the name "Libra"
+originate from the exact same repository and author group.
+
+1. Immutable Platform & Repository Identity
+   - Current Repository URL : https://github.com/NetX-lab/Monza
+   - Former Repository URL  : https://github.com/NetX-lab/Libra
+                              (permanently redirects via GitHub HTTP 301 & API)
+   - GitHub Repository ID   : 1317118119 (immutable across renames)
+   - GitHub GraphQL Node ID : R_kgDOToGgpw (immutable across renames)
+   - Repository Created At  : 2026-07-30T10:00:29Z
+   - Rename Executed On     : 2026-12-14
+
+2. Cryptographic Git Commit Lineage
+   - Initial Public Root Commit (Libra):
+     4d2a9350d6b6332815afce2f54c7c3d17c97d17a (2026-07-31 10:59:26 +0800)
+   - Final `main` Commit Prior to Rename (tagged `legacy/libra-pre-rename`):
+     62138181baf47bf181c3bb785c98fa55d1762d4e (2026-12-14, PR #50)
+
+3. Academic Preprint & Publication Lineage
+   - arXiv Preprint (v1-v3, 2026):
+     "Libra: Efficient Resource Management for Agentic RL Post-Training"
+     arXiv:2606.03077 (https://arxiv.org/abs/2606.03077)
+   - Conference Publication (USENIX NSDI '27):
+     "Monza: Causality-Guided Scheduling and Resource Coordination for
+      Agentic RL Post-Training"
+   - Authors:
+     Kaiwen Chen, Xin Tan, Jingzong Li, Zhi Zhou, Cen Li,
+     Jiang Liu, Jie Meng, Jiazhi Jiang, and Hong Xu.
+
+4. Independent Verification
+   See `docs/provenance/README.md`, `docs/provenance/github_repo_identity_20261214.json`,
+   and `docs/provenance/libra_git_lineage_manifest.txt` for recorded API proofs,
+   Git object hashes, and step-by-step verification commands.
