@@ -39,7 +39,6 @@ Scheduling and Resource Coordination for Agentic RL Post-Training"** (earlier
 arXiv preprint released under the name **"Libra: Efficient Resource Management
 for Agentic RL Post-Training"**, [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
 
-> **Provenance & Former Name (`Libra`):** **Monza** (`NetX-lab/Monza`, package `monza-agentic-rl`) was formerly named **Libra** (`NetX-lab/Libra`, package `libra-agentic-rl`). The repository was renamed in-place on GitHub (immutable Repository ID `1317118119`), preserving full commit lineage, stars/forks, and permanent URL redirection from `https://github.com/NetX-lab/Libra`. See [`NOTICE`](NOTICE) and [`docs/provenance/README.md`](docs/provenance/README.md) for compliance and lineage records.
 
 ## Latest News
 
@@ -188,14 +187,14 @@ elastic test suites under `tests/`.
 If Monza (formerly released on arXiv as **Libra**) is useful in your research, please cite:
 
 ```bibtex
-@inproceedings{chen2027monza,
-      title={Monza: Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training},
-      author={Kaiwen Chen and Xin Tan and Jingzong Li and Zhi Zhou and Cen Li and
-              Jiang Liu and Jie Meng and Jiazhi Jiang and Hong Xu},
-      booktitle={Proceedings of the 24th USENIX Symposium on Networked Systems Design and Implementation (NSDI '27)},
-      year={2027},
-      note={Earlier preprint released as ``Libra: Efficient Resource Management for Agentic RL Post-Training'', arXiv:2606.03077},
-      url={https://arxiv.org/abs/2606.03077},
+@misc{chen2026libraefficientresourcemanagement,
+      title={Libra: Efficient Resource Management for Agentic RL Post-Training}, 
+      author={Kaiwen Chen and Xin Tan and Jingzong Li and Zhi Zhou and Cen Li and Jiang Liu and Meng Jie and Jiazhi Jiang and Hong Xu},
+      year={2026},
+      eprint={2606.03077},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2606.03077}, 
 }
 ```
 ## Contact
