@@ -39,7 +39,6 @@ Scheduling and Resource Coordination for Agentic RL Post-Training"** (earlier
 arXiv preprint released under the name **"Libra: Efficient Resource Management
 for Agentic RL Post-Training"**, [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
 
-> **Provenance & Former Name (`Libra`):** **Monza** (`NetX-lab/Monza`, package `monza-agentic-rl`) was formerly named **Libra** (`NetX-lab/Libra`, package `libra-agentic-rl`). The repository was renamed in-place on GitHub (immutable Repository ID `1317118119`), preserving full commit lineage, stars/forks, and permanent URL redirection from `https://github.com/NetX-lab/Libra`. See [`NOTICE`](NOTICE) and [`docs/provenance/README.md`](docs/provenance/README.md) for compliance and lineage records.
 
 ## Latest News
 
