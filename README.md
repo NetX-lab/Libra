@@ -1,11 +1,6 @@
-<h1 align="center">Libra</h1>
+<h1 align="center">Monza</h1>
 
-<h3 align="center">Efficient Resource Management for Agentic RL Post-Training</h3>
-
-<p align="center">
-  A resource-aware systems framework for disaggregated, asynchronous
-  post-training of agentic language models.
-</p>
+<h3 align="center">Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training</h3>
 
 <p align="center">
   <a href="#documentation">
@@ -17,8 +12,8 @@
   <a href="./LICENSE">
     <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge">
   </a>
-  <a href="https://github.com/NetX-lab/Libra/stargazers">
-    <img alt="GitHub Stars" src="https://img.shields.io/github/stars/NetX-lab/Libra?style=for-the-badge&logo=github&label=Stars">
+  <a href="https://github.com/NetX-lab/Monza/stargazers">
+    <img alt="GitHub Stars" src="https://img.shields.io/github/stars/NetX-lab/Monza?style=for-the-badge&logo=github&label=Stars">
   </a>
 </p>
 
@@ -32,36 +27,45 @@
   <a href="#citation">Citation</a>
 </p>
 
-Libra coordinates training and rollout clusters, routes requests across
+Monza coordinates training and rollout clusters, routes requests across
 heterogeneous vLLM workers, and adapts resource allocation as workload pressure
 changes during training. Across three agentic RL benchmarks on both GPU and NPU
-clusters, Libra delivers up to **4.2x higher throughput** and **2.7x faster
+clusters, Monza delivers up to **4.2x higher throughput** and **2.7x faster
 reward convergence**.
 
-This repository accompanies the paper **"Libra: Efficient Resource Management
-for Agentic RL Post-Training"**. Read the [paper](https://arxiv.org/abs/2606.03077) for the full design.
+This repository accompanies the USENIX NSDI '27 paper **"Monza: Causality-Guided
+Scheduling and Resource Coordination for Agentic RL Post-Training"** (earlier
+arXiv preprint released under the name **"Libra: Efficient Resource Management
+for Agentic RL Post-Training"**, [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
+
+> **Branch Note (`NPU_Support`):** This branch maintains **Huawei Ascend NPU**
+> runtime support (`torch_npu` / CANN / HCCL, MindSpeed training integration,
+> vLLM-Ascend rollout workers, and heterogeneous-TP `PD-CMLFQ` prefill/decode
+> disaggregation) alongside NVIDIA GPU support. For the primary GPU release
+> branch, see [`main`](https://github.com/NetX-lab/Monza/tree/main).
 
 ## Latest News
 
-- **2026-09-16** -- arXiv v3 adds GPU and NPU evaluation, causality-guided
+- **2026-12-09** -- **Monza** was accepted to **USENIX NSDI 2027** (Acceptance Rate: 13.3%). Thank you to all collaborators for their support!
+- **2026-09-16** -- arXiv v3 added GPU and NPU evaluation, causality-guided
   scheduling, and non-blocking elastic coordination.
 - **2026-08-11** -- The `NPU_Support` branch added NPU support for all core
   functionalities.
-- **2026-08-03** -- Libra was officially open sourced.
+- **2026-08-03** -- Officially open sourced (originally under the name **Libra**).
 
 ## System Overview
 
-![Libra overview](docs/assets/libra-overview.png)
+![Monza overview](docs/assets/monza-overview.png)
 
-Libra splits RL post-training into a core training pool, a core rollout pool,
-and an elastic hybrid pool. The Global Resource Planner chooses how many GPUs
-belong to training and rollout, then jointly selects the training parallelism
-(TP/EP/PP/DP) and heterogeneous rollout TP buckets. The Causality-Guided Bucket
-Scheduler uses tool-return states to estimate residual sequence length and route
-requests to suitable buckets. Elastic execution moves complete data-parallel
-replicas between rollout and training through decoupled communication domains
-and a non-blocking RDMA joining protocol, keeping the core training topology
-stable.
+Monza splits RL post-training into a core training pool, a core rollout pool,
+and an elastic hybrid pool. The Global Resource Planner chooses how many
+accelerators (GPUs/NPUs) belong to training and rollout, then jointly selects
+the training parallelism (TP/EP/PP/DP) and heterogeneous rollout TP buckets. The
+Causality-Guided Bucket Scheduler uses tool-return states to estimate residual
+sequence length and route requests to suitable buckets. Elastic execution moves
+complete data-parallel replicas between rollout and training through decoupled
+communication domains and a non-blocking RDMA/HCCL joining protocol, keeping the
+core training topology stable.
 
 ## Repository Layout
 
@@ -69,50 +73,53 @@ stable.
 RL_Framework/
 ├── config.py                         # Dataclass configuration loader
 ├── trainer/async_rl_trainer.py       # Asynchronous GRPO training loop
-├── engine/                           # vLLM, FSDP, and Megatron adapters
+├── engine/                           # vLLM / vLLM-Ascend, FSDP, Megatron, and MindSpeed adapters
 ├── infra/
 │   ├── cost_model/                   # Cost evaluator and global planner
 │   ├── elastic/                      # Hybrid pool, runtime executor, IPC
 │   ├── execution/                    # Async runner and batch dispatcher
 │   ├── observability/                # Runtime history collection
-│   ├── scheduling/                   # C-MLFQ and baseline schedulers
+│   ├── scheduling/                   # C-MLFQ, PD-CMLFQ, and baseline schedulers
 │   └── sync/                         # Staleness and weight synchronization
 ├── workflow/                         # Agentic workload implementations
 ├── env/                              # Tools, prompts, graders, and rewards
 ├── configs/                          # Hardware, model, and experiment configs
 ├── examples/                         # Training entrypoints and validation examples
-├── scripts/                          # Local and Slurm launchers
+├── scripts/                          # Local and cluster launchers
 ├── data/                             # Dataset preparation utilities
 └── tests/                            # Unit and integration tests
 ```
 
-
 ## Features
 
 - **Global Resource Planner (GRP).** Searches training and rollout allocations
-  under a fixed GPU budget, including training TP/PP/DP choices and rollout TP
-  bucket layouts.
+  under a fixed GPU/NPU budget, including training TP/PP/DP choices and rollout
+  TP bucket layouts.
 - **Online dynamic replanning.** Periodically consumes runtime history and queue
   pressure, evaluates candidate allocations, and applies a new plan only when
   the expected benefit exceeds the configured transition cost.
 - **Causality-Guided Bucket Scheduler.** Maintains a causality-aware prefix tree
   over tool type, payload size, and execution status. It uses the resulting
   residual-length distribution to route or migrate requests across TP buckets
-  without a separately trained length predictor.
-- **Heterogeneous rollout cluster.** Runs multiple OpenAI-compatible vLLM
-  instances with different tensor-parallel degrees, such as TP-1, TP-2, TP-4,
-  and TP-8 buckets.
+  without a separately trained length predictor, including heterogeneous-TP
+  prefill/decode (`PD-CMLFQ`) routing on Ascend NPUs.
+- **Heterogeneous rollout cluster.** Runs multiple OpenAI-compatible vLLM /
+  vLLM-Ascend instances with different tensor-parallel degrees, such as TP-1,
+  TP-2, TP-4, and TP-8 buckets.
+- **Ascend NPU & GPU dual-stack execution (`NPU_Support`).** Supports Huawei
+  Ascend 910B NPUs via `torch_npu`, CANN/HCCL collectives, MindSpeed /
+  Megatron-Core training backends, and vLLM-Ascend serving workers.
 - **Elastic Hybrid Pool.** Moves complete data-parallel replicas between rollout
   and training without changing the fixed core training topology.
 - **Decoupled communication domains.** Keeps core training collectives separate
   from elastic hybrid-worker gradient exchange, so dynamic training-side
-  changes do not perturb Megatron-Core or FSDP process groups.
+  changes do not perturb Megatron-Core, MindSpeed, or FSDP process groups.
 - **Two-tier reconfiguration.** Handles transient imbalance by switching hybrid
   workers between roles, while persistent workload shifts trigger planned core
   pool repartitioning during pipeline slack windows.
-- **Megatron-Core training backend.** Supports tensor parallelism, distributed
-  optimizer, sharded checkpoint metadata, precision-aware optimizer settings,
-  and CPU optimizer offload for large models.
+- **Megatron-Core & MindSpeed training backends.** Supports tensor parallelism,
+  distributed optimizer, sharded checkpoint metadata, precision-aware optimizer
+  settings, and CPU optimizer offload for large models.
 - **Async GRPO pipeline.** Decouples rollout and training, tracks policy
   versions, bounds off-policyness, and can recompute log probabilities before
   policy updates.
@@ -123,7 +130,7 @@ RL_Framework/
 
 ## Evaluation Highlights
 
-The updated paper evaluates Libra with Qwen3-14B and Qwen3-30B-A3B on
+The updated paper evaluates Monza with Qwen3-14B and Qwen3-30B-A3B on
 Search-R1, R2E-Gym, and DAPO-Math-17K:
 
 - **48x NVIDIA A800-SXM4-80GB GPUs:** 4.2x peak throughput improvement and up
@@ -139,16 +146,20 @@ Search-R1, R2E-Gym, and DAPO-Math-17K:
 | --- | --- |
 | [Cluster manual](docs/manual.md) | End-to-end configuration and launch workflow |
 | [Data preparation](docs/data_preparation.md) | R2E-Gym, Search-R1, and DAPO-Math datasets |
-| [Configuration reference](docs/configuration_reference.md) | Core, Megatron-Core, planner, and elastic options |
+| [Configuration reference](docs/configuration_reference.md) | Core, Megatron-Core / MindSpeed, planner, and elastic options |
 | [Observability](docs/observability.md) | Logs, manifests, planner decisions, and runtime history |
 | [Environment setup](docs/env_creation.md) | Base software environment and dependencies |
 | [Compute-node setup](docs/env_creation_compute_node.md) | Environment preparation on cluster compute nodes |
 | [Multi-node Slurm guide](docs/slurm_multi_node_guide.md) | Distributed launch configuration and operational notes |
 | [Megatron-Core backend](docs/megatron_core_backend.md) | Backend architecture, configuration, and stability guidance |
 | [Runtime history collection](docs/history_data_collection.md) | Metrics and history data used by the online planner |
-> Libra is a research artifact. The supplied launchers target multi-node NVIDIA
-> GPU clusters. Paths, partitions, node names, network devices, container
-> runtimes, and model locations should be adapted to your own cluster.
+| [Rename provenance (`Libra` → `Monza`)](docs/provenance/README.md) | Compliance notice, immutable GitHub/Git IDs, and arXiv lineage |
+
+> Monza is a research artifact. On the `NPU_Support` branch, the runtime and
+> launchers target multi-node Huawei Ascend NPU (CANN / HCCL / MindSpeed /
+> vLLM-Ascend) and NVIDIA GPU clusters. Paths, partitions, node names, network
+> devices, container runtimes, and model locations should be adapted to your own
+> cluster.
 
 ## Installation
 
@@ -159,25 +170,10 @@ python -m pip install --upgrade pip setuptools wheel
 python -m pip install -e .
 ```
 
-If your platform has a compatible vLLM wheel, you can simplify installation by
-using that wheel instead of a source build. On clusters, install inside the same
-environment that Slurm jobs will activate.
-
-## Qwen3-14B elastic R2E run on 16 GPUs
-
-This example runs 100 updates with the corrected learner and the training settings from job 1938329. A group contains four responses, and each update consumes 96 responses. The Core uses four GPUs with tensor parallelism of four. The other three four-GPU nodes start with the observed rollout layout (one TP4, two TP2 and four TP1 services). The scheduler can lend GPUs to a four-GPU Hybrid replica during training. [Experiment configuration](configs/r2e_qwen3_14b_16gpu.yaml)
-
-Use a shared checkout, a shared GPU Python environment with Megatron-Core and vLLM, and a local copy of Qwen3-14B accessible on all four nodes. Prepare the task index from the directory containing the 13 R2E-Gym V1 Parquet shards. The example uses seed 42 to choose 800 training tasks and a separate held-out cohort. It scores the same 20 held-out tasks before training and every 20 updates. [R2E-Gym V1 dataset](https://huggingface.co/datasets/R2E-Gym/R2E-Gym-V1)
-
-```bash
-python data/prepare_r2e_gym.py /shared/data/R2E-Gym-V1/data
-sbatch scripts/submit_r2e_qwen3_14b_16gpu.slurm \
-  --source "$PWD" --model /shared/models/Qwen3-14B \
-  --tasks /shared/data/R2E-Gym-V1/data/index.jsonl \
-  --run-dir /shared/runs/r2e-14b-001
-```
-
-Use a new run directory visible to every node. It contains `planned.yaml` with the physical layout, `train.log`, and `logs/eval/heldout-step-*.json` with per-task rewards and their mean. The original job used an earlier gradient implementation and its own frozen task split.
+On Ascend NPU clusters, install inside a CANN-enabled Python environment with
+matching `torch`, `torch_npu`, MindSpeed / Megatron-Core, and `vllm-ascend`
+wheels. On Slurm clusters, install inside the same environment that cluster jobs
+will activate.
 
 ## Testing
 
@@ -192,20 +188,18 @@ pytest -q \
   tests/test_runtime_elastic_executor.py
 ```
 
-GPU, distributed, native-RDMA, and end-to-end tests are environment dependent.
-See the production Slurm launchers under `scripts/` and the distributed or
-elastic test suites under `tests/`.
-
+NPU/GPU, distributed, HCCL/RDMA, and end-to-end tests are environment dependent.
+See the cluster launchers under `scripts/` and the distributed or elastic test
+suites under `tests/`.
 
 ## Citation
 
-If Libra is useful in your research, please cite:
+If Monza (formerly released on arXiv as **Libra**) is useful in your research, please cite:
 
 ```bibtex
 @misc{chen2026libraefficientresourcemanagement,
       title={Libra: Efficient Resource Management for Agentic RL Post-Training},
-      author={Kaiwen Chen and Xin Tan and Jingzong Li and Zhi Zhou and Cen Li and
-              Jiang Liu and Jie Meng and Jiazhi Jiang and Hong Xu},
+      author={Kaiwen Chen and Xin Tan and Jingzong Li and Zhi Zhou and Cen Li and Jiang Liu and Meng Jie and Jiazhi Jiang and Hong Xu},
       year={2026},
       eprint={2606.03077},
       archivePrefix={arXiv},
@@ -213,6 +207,7 @@ If Libra is useful in your research, please cite:
       url={https://arxiv.org/abs/2606.03077},
 }
 ```
+
 ## Contact
 If you have any questions or feedback, please email Kaiwen Chen (kwchen@link.cuhk.edu.hk).
 
@@ -221,10 +216,10 @@ If you have any questions or feedback, please email Kaiwen Chen (kwchen@link.cuh
 We gratefully acknowledge Huawei's 2012 Laboratories for their collaboration
 and support.
 
-Libra builds on ideas and components from the broader open-source RL and
+Monza builds on ideas and components from the broader open-source RL and
 distributed-systems ecosystem, including verl, vLLM, Megatron-LM, AReaL, Sailor,
 and Vidur. Please cite the corresponding projects when using those components.
 
 ## License
 
-Libra is released under the [MIT License](LICENSE).
+Monza (formerly Libra) is released under the [MIT License](LICENSE). See [NOTICE](NOTICE) for project rename provenance.
