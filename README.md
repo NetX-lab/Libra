@@ -1,11 +1,6 @@
-<h1 align="center">Libra</h1>
+<h1 align="center">Monza</h1>
 
-<h3 align="center">Efficient Resource Management for Agentic RL Post-Training</h3>
-
-<p align="center">
-  A resource-aware systems framework for disaggregated, asynchronous
-  post-training of agentic language models.
-</p>
+<h3 align="center">Causality-Guided Scheduling and Resource Coordination for Agentic RL Post-Training</h3>
 
 <p align="center">
   <a href="#documentation">
@@ -32,18 +27,16 @@
   <a href="#citation">Citation</a>
 </p>
 
-Libra coordinates training and rollout clusters, routes requests across
+Monza coordinates training and rollout clusters, routes requests across
 heterogeneous vLLM workers, and adapts resource allocation as workload pressure
 changes during training. Across three agentic RL benchmarks on both GPU and NPU
-clusters, Libra delivers up to **4.2x higher throughput** and **2.7x faster
+clusters, Monza delivers up to **4.2x higher throughput** and **2.7x faster
 reward convergence**.
 
-This repository accompanies the paper **"Libra: Efficient Resource Management
-for Agentic RL Post-Training"**. Read the [paper](https://arxiv.org/abs/2606.03077) for the full design.
 
 ## Latest News
-
-- **2026-09-16** -- arXiv v3 adds GPU and NPU evaluation, causality-guided
+- **2026-12-09** -- Monza was accepted to NSDI 2027 (Acceptation Ratio: 13.3%), Thank all the collaboraters for their support!
+- **2026-09-16** -- arXiv v3 added GPU and NPU evaluation, causality-guided
   scheduling, and non-blocking elastic coordination.
 - **2026-08-11** -- The `NPU_Support` branch added NPU support for all core
   functionalities.
@@ -53,7 +46,7 @@ for Agentic RL Post-Training"**. Read the [paper](https://arxiv.org/abs/2606.030
 
 ![Libra overview](docs/assets/libra-overview.png)
 
-Libra splits RL post-training into a core training pool, a core rollout pool,
+Monza splits RL post-training into a core training pool, a core rollout pool,
 and an elastic hybrid pool. The Global Resource Planner chooses how many GPUs
 belong to training and rollout, then jointly selects the training parallelism
 (TP/EP/PP/DP) and heterogeneous rollout TP buckets. The Causality-Guided Bucket
@@ -123,7 +116,7 @@ RL_Framework/
 
 ## Evaluation Highlights
 
-The updated paper evaluates Libra with Qwen3-14B and Qwen3-30B-A3B on
+The updated paper evaluates Monza with Qwen3-14B and Qwen3-30B-A3B on
 Search-R1, R2E-Gym, and DAPO-Math-17K:
 
 - **48x NVIDIA A800-SXM4-80GB GPUs:** 4.2x peak throughput improvement and up
@@ -146,7 +139,7 @@ Search-R1, R2E-Gym, and DAPO-Math-17K:
 | [Multi-node Slurm guide](docs/slurm_multi_node_guide.md) | Distributed launch configuration and operational notes |
 | [Megatron-Core backend](docs/megatron_core_backend.md) | Backend architecture, configuration, and stability guidance |
 | [Runtime history collection](docs/history_data_collection.md) | Metrics and history data used by the online planner |
-> Libra is a research artifact. The supplied launchers target multi-node NVIDIA
+> Monza is a research artifact. The supplied launchers target multi-node NVIDIA
 > GPU clusters. Paths, partitions, node names, network devices, container
 > runtimes, and model locations should be adapted to your own cluster.
 
@@ -183,7 +176,7 @@ elastic test suites under `tests/`.
 
 ## Citation
 
-If Libra is useful in your research, please cite:
+If Monza is useful in your research, please cite:
 
 ```bibtex
 @misc{chen2026libraefficientresourcemanagement,
@@ -205,10 +198,10 @@ If you have any questions or feedback, please email Kaiwen Chen (kwchen@link.cuh
 We gratefully acknowledge Huawei's 2012 Laboratories for their collaboration
 and support.
 
-Libra builds on ideas and components from the broader open-source RL and
+Monza builds on ideas and components from the broader open-source RL and
 distributed-systems ecosystem, including verl, vLLM, Megatron-LM, AReaL, Sailor,
 and Vidur. Please cite the corresponding projects when using those components.
 
 ## License
 
-Libra is released under the [MIT License](LICENSE).
+Monza is released under the [MIT License](LICENSE).
