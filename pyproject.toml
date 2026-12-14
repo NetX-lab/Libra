@@ -3,7 +3,8 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "libra-agentic-rl"
+# Official rename of `libra-agentic-rl` (https://github.com/NetX-lab/Libra); see NOTICE.
+name = "monza-agentic-rl"
 version = "0.2.0"
 description = "Efficient resource management for agentic RL post-training"
 readme = "README.md"
@@ -34,8 +35,8 @@ classifiers = [
 dynamic = ["dependencies"]
 
 [project.urls]
-Homepage = "https://github.com/NetX-lab/Libra"
-Repository = "https://github.com/NetX-lab/Libra"
+Homepage = "https://github.com/NetX-lab/Monza"
+Repository = "https://github.com/NetX-lab/Monza"
 Paper = "https://arxiv.org/abs/2606.03077"
 
 [tool.setuptools]

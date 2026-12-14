@@ -14,7 +14,7 @@ def install_checked_prefix_cache_reset(core_class=None):
             raise RuntimeError('Checked prefix reset requires vLLM 0.9.2')
         from vllm.v1.engine.core import EngineCore
         core_class = EngineCore
-    if getattr(core_class, '_libra_checked_prefix_reset', False):
+    if getattr(core_class, '_monza_checked_prefix_reset', False):
         return
 
     def reset(self):
@@ -22,8 +22,8 @@ def install_checked_prefix_cache_reset(core_class=None):
             raise RuntimeError('Prefix cache reset failed: active KV blocks remain')
         return True
 
-    core_class.libra_reset_prefix_cache = reset
-    core_class._libra_checked_prefix_reset = True
+    core_class.monza_reset_prefix_cache = reset
+    core_class._monza_checked_prefix_reset = True
 
 
 async def reset_prefix_cache_verified(client, *, require_verified=False):
@@ -31,7 +31,7 @@ async def reset_prefix_cache_verified(client, *, require_verified=False):
         core_client = getattr(client, 'engine_core', None)
         if core_client is None or not hasattr(core_client, 'call_utility_async'):
             raise RuntimeError('Checked prefix reset requires the V1 utility client')
-        if await core_client.call_utility_async('libra_reset_prefix_cache') is not True:
+        if await core_client.call_utility_async('monza_reset_prefix_cache') is not True:
             raise RuntimeError('Prefix cache reset utility did not attest success')
         return True
     result = await client.reset_prefix_cache()

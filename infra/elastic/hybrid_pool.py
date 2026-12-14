@@ -1,6 +1,6 @@
 """Elastic Hybrid Pool and inter-replica gradient exchange.
 
-This module implements the Libra paper's elastic execution contract in a
+This module implements the Monza paper's elastic execution contract in a
 backend-neutral way:
 
 * the core TP/PP training topology stays fixed;

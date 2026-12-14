@@ -1,6 +1,6 @@
 """CPU asynchronous consensus control plane for decoupled inter-replica rings.
 
-Implements Appendix C.1 & C.2 of the Libra paper:
+Implements Appendix C.1 & C.2 of the Monza paper:
 * Maintains the active replica set via a lightweight consensus coordinator;
 * Detects crashed or stalled replicas via heartbeat timeouts;
 * Dynamically rewires the ring order on join/leave/failure in milliseconds;
@@ -180,12 +180,12 @@ class RingConsensusService:
 
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
-            name="libra-ring-consensus-rpc",
+            name="monza-ring-consensus-rpc",
             daemon=True,
         )
         self._sweep_thread = threading.Thread(
             target=self._sweep_loop,
-            name="libra-ring-consensus-heartbeat",
+            name="monza-ring-consensus-heartbeat",
             daemon=True,
         )
         self._accept_thread.start()
@@ -315,7 +315,7 @@ class RingConsensusService:
             th = threading.Thread(
                 target=self._serve_client,
                 args=(conn,),
-                name="libra-ring-consensus-conn",
+                name="monza-ring-consensus-conn",
                 daemon=True,
             )
             self._client_threads.add(th)
@@ -475,7 +475,7 @@ class ReplicaControlAgent:
         if self._thread is None:
             self._thread = threading.Thread(
                 target=self._heartbeat_loop,
-                name=f"libra-ctrl-agent-{self.member_id}",
+                name=f"monza-ctrl-agent-{self.member_id}",
                 daemon=True,
             )
             self._thread.start()

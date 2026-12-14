@@ -1,4 +1,4 @@
-"""CPU regression checks for Libra's V4 pipeline adapter."""
+"""CPU regression checks for Monza's V4 pipeline adapter."""
 
 from dataclasses import replace
 from pathlib import Path

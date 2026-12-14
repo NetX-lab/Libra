@@ -1,4 +1,4 @@
-"""Elastic execution primitives for Libra-style hybrid workers."""
+"""Elastic execution primitives for Monza-style hybrid workers."""
 
 try:
     from .hybrid_pool import (

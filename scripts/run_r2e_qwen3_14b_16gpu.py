@@ -332,7 +332,7 @@ def supervise(args):
                       VLLM_WORKER_MULTIPROC_METHOD="spawn", VLLM_USE_V1="1", NCCL_CUMEM_ENABLE="0",
                       VLLM_SERVER_MODULE="RL_Framework.scripts.vllm_hot_reload_api_server",
                       TOKENIZERS_PARALLELISM="false", MCORE_MOE_GROUPED_GEMM="0", OMP_NUM_THREADS="1",
-                      SLURM_EXPORT_ENV="ALL", LIBRA_HYBRID_RUN_ID=str(run_dir))
+                      SLURM_EXPORT_ENV="ALL", MONZA_HYBRID_RUN_ID=str(run_dir))
     allocated_gpus = os.environ.get("SLURM_GPUS_ON_NODE") or os.environ.get("SLURM_GPUS_PER_NODE")
     if not allocated_gpus:
         raise ValueError("Slurm must report the GPU count per allocated host")
@@ -416,7 +416,7 @@ def supervise(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, help="Shared Libra checkout")
+    parser.add_argument("--source", type=Path, help="Shared Monza checkout")
     parser.add_argument("--model", type=Path, help="Local Qwen3-14B weights and tokenizer")
     parser.add_argument("--tasks", type=Path, help="Compact R2E-Gym task index JSONL")
     parser.add_argument("--run-dir", type=Path, required=True, help="New writable shared run directory")

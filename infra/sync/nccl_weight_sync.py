@@ -200,7 +200,7 @@ def _communicator(spec: NcclReloadSpec):
 
 def _abort_communicator(communicator) -> None:
     """Release a local NCCL handle without waiting for an exited member."""
-    if getattr(communicator, "_libra_retired", False):
+    if getattr(communicator, "_monza_retired", False):
         return
     handle = getattr(communicator, "comm", None)
     if handle is not None:
@@ -221,7 +221,7 @@ def _abort_communicator(communicator) -> None:
     communicator.disabled = True
     communicator.available = False
     communicator.group = None
-    communicator._libra_retired = True
+    communicator._monza_retired = True
 
 
 def clear_communicator_cache(*, keys=None) -> None:

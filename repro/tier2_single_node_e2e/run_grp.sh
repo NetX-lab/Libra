@@ -7,6 +7,6 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 exec "${PYTHON_BIN}" "${SCRIPT_DIR}/benchmark_grp.py" \
   --model "${MODEL:-/mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B}" \
   --dataset "${DATASET:-${SCRIPT_DIR}/sample_data/dapo_math_mini.jsonl}" \
-  --output-dir "${OUTPUT_DIR:-/workspace/libra-tier2-eval/runs/h20_8gpu_grp}" \
+  --output-dir "${OUTPUT_DIR:-/workspace/monza-tier2-eval/runs/h20_8gpu_grp}" \
   --python-bin "${PYTHON_BIN}" \
   "$@"

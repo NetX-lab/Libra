@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tier 1 Libra scheduling replay and GRP offline benchmark.
+"""Tier 1 Monza scheduling replay and GRP offline benchmark.
 
 Supports two evaluation pathways:
 1. ``--eval-mode analytic`` (default, 0-GPU): Evaluates heterogeneous rollout
    scheduling policies and the Global Resource Planner (GRP) on CPU using
-   production schedulers and Libra's analytic ``CostModel``
+   production schedulers and Monza's analytic ``CostModel``
    (``evaluation_mode: "analytic_cost_model_replay"``).
 2. ``--eval-mode vllm`` (Real-GPU Live vLLM): Eliminates the CostModel simulator
    from evaluation by dispatching the exact same multi-turn trajectories and
@@ -312,7 +312,7 @@ class VLLMServerCluster:
         self.log_dir = (
             log_dir
             if log_dir is not None
-            else Path(tempfile.mkdtemp(prefix="libra_tier1_vllm_logs_"))
+            else Path(tempfile.mkdtemp(prefix="monza_tier1_vllm_logs_"))
         )
         self._procs: list[subprocess.Popen[Any]] = []
         self._log_handles: list[Any] = []
@@ -361,7 +361,7 @@ class VLLMServerCluster:
                 assigned = self.gpu_ids[cursor : cursor + tp]
                 cursor += tp
                 ep_host, ep_port = self.endpoints[idx]
-                cache_root = cache_base / f"libra_tier1_vllm_{run_tag}_inst{idx}"
+                cache_root = cache_base / f"monza_tier1_vllm_{run_tag}_inst{idx}"
                 for sub in ("vllm", "inductor", "triton"):
                     (cache_root / sub).mkdir(parents=True, exist_ok=True)
                 self._cache_dirs.append(cache_root)
@@ -1439,7 +1439,7 @@ def replay_policy(
     vllm_tokenizer: Any = None,
     vllm_concurrency: int = 0,
 ) -> PolicyReplayResult:
-    """Replay traces through a real Libra scheduler using analytic or live vLLM scoring."""
+    """Replay traces through a real Monza scheduler using analytic or live vLLM scoring."""
     if eval_mode not in SUPPORTED_EVAL_MODES:
         raise ValueError(
             f"Unsupported eval_mode {eval_mode!r}; choose from {SUPPORTED_EVAL_MODES}"
@@ -1789,7 +1789,7 @@ def format_markdown_report(
     is_vllm = eval_mode == "vllm"
 
     if is_vllm:
-        title = "# Libra Tier 1 — Live vLLM Real-GPU Scheduling Replay & GRP Benchmark"
+        title = "# Monza Tier 1 — Live vLLM Real-GPU Scheduling Replay & GRP Benchmark"
         eval_desc = (
             "`live_vllm_gpu_replay` (real vLLM engines + physical GPUs; "
             "zero `RolloutCostModel` simulator in evaluation)"
@@ -1812,7 +1812,7 @@ def format_markdown_report(
         )
         table_sep = "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |"
     else:
-        title = "# Libra Tier 1 — 0-GPU Scheduling Replay & GRP Offline Benchmark"
+        title = "# Monza Tier 1 — 0-GPU Scheduling Replay & GRP Offline Benchmark"
         eval_desc = (
             "`analytic_cost_model_replay` (water-filling continuous-batching "
             "`RolloutCostModel`; zero GPU compute)"
@@ -1897,7 +1897,7 @@ def format_markdown_report(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Libra Tier 1 heterogeneous scheduling replay (0-GPU analytic or live vLLM real-GPU)"
+        description="Monza Tier 1 heterogeneous scheduling replay (0-GPU analytic or live vLLM real-GPU)"
     )
     parser.add_argument(
         "--eval-mode",

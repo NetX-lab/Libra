@@ -35,7 +35,7 @@ def _materialize_gradient(parameter, state):
 
 def _stream_main_gradient_step(optimizer):
     """Materialize deferred gradients and release each copy after its Adam update."""
-    if getattr(optimizer, '_libra_streamed_main_gradient_step', False):
+    if getattr(optimizer, '_monza_streamed_main_gradient_step', False):
         return
     original_step = optimizer.step
 
@@ -44,7 +44,7 @@ def _stream_main_gradient_step(optimizer):
         # Closures, graph capture and custom hooks can observe the entire
         # optimizer call. Preserve their native behavior instead of splitting it.
         groups = optimizer.param_groups
-        state = getattr(optimizer, '_libra_bf16_gradient_state', None)
+        state = getattr(optimizer, '_monza_bf16_gradient_state', None)
         streaming = state is not None and state['active']
         has_gradient = streaming or any(p.grad is not None for g in groups for p in g['params'])
         eligible = not args and not kwargs and _native_streaming_eligible(optimizer)
@@ -78,7 +78,7 @@ def _stream_main_gradient_step(optimizer):
             optimizer.param_groups = groups
 
     optimizer.step = step
-    optimizer._libra_streamed_main_gradient_step = True
+    optimizer._monza_streamed_main_gradient_step = True
 
 
 def _install_mcore_bf16_streaming(root, wrappers):
@@ -118,7 +118,7 @@ def _install_mcore_bf16_streaming(root, wrappers):
 
     installed = []
     for wrapper in wrappers:
-        if supported(wrapper) and not getattr(wrapper, '_libra_streamed_bf16_norm', False):
+        if supported(wrapper) and not getattr(wrapper, '_monza_streamed_bf16_norm', False):
             _record_gradient_norm(wrapper)
             # MCore's eager clip method bypasses get_grad_norm. Reuse its same
             # norm and clip helpers, placing the scalar check between them.
@@ -135,7 +135,7 @@ def _install_mcore_bf16_streaming(root, wrappers):
                 return value
 
             wrapper.clip_grad_norm = guarded_clip
-        if eligible(wrapper) and not getattr(wrapper, '_libra_streamed_bf16_main_gradients', False):
+        if eligible(wrapper) and not getattr(wrapper, '_monza_streamed_bf16_main_gradients', False):
             _install_mcore_bf16_child(wrapper, eligible, clip_grads, mcore_optimizer)
             installed.append(wrapper)
     # ChainedOptimizer computes a common norm before clipping any child. Keep
@@ -143,7 +143,7 @@ def _install_mcore_bf16_streaming(root, wrappers):
     for wrapper in wrappers:
         if (any(supported(child) for child in wrappers)
                 and getattr(wrapper, 'chained_optimizers', None) is not None
-                and not getattr(wrapper, '_libra_streamed_bf16_norm', False)):
+                and not getattr(wrapper, '_monza_streamed_bf16_norm', False)):
             _record_gradient_norm(wrapper)
     if installed:
         print('MCORE_OPTIMIZER_MEMORY streamed_bf16_main_gradients_enabled '
@@ -151,7 +151,7 @@ def _install_mcore_bf16_streaming(root, wrappers):
 
 
 def _record_gradient_norm(wrapper):
-    if getattr(wrapper, '_libra_streamed_bf16_norm', False):
+    if getattr(wrapper, '_monza_streamed_bf16_norm', False):
         return
     original_norm = wrapper.get_grad_norm
 
@@ -167,7 +167,7 @@ def _record_gradient_norm(wrapper):
             if children is not None:
                 pending.extend(children)
                 continue
-            state = getattr(getattr(child, 'optimizer', None), '_libra_bf16_gradient_state', None)
+            state = getattr(getattr(child, 'optimizer', None), '_monza_bf16_gradient_state', None)
             if state is not None and state['active']:
                 state['coefficient'] = (
                     child.config.clip_grad / (value + 1.0e-6)
@@ -176,7 +176,7 @@ def _record_gradient_norm(wrapper):
         return value
 
     wrapper.get_grad_norm = norm
-    wrapper._libra_streamed_bf16_norm = True
+    wrapper._monza_streamed_bf16_norm = True
 
 
 def _install_mcore_bf16_child(wrapper, eligible, clip_grads, mcore_optimizer):
@@ -186,7 +186,7 @@ def _install_mcore_bf16_child(wrapper, eligible, clip_grads, mcore_optimizer):
     state = dict(active=False, sources={}, coefficient=None,
         scale=lambda flag, tensors, coefficient: clip_grads.multi_tensor_applier(
             clip_grads.multi_tensor_scale_impl, flag, tensors, coefficient))
-    wrapper.optimizer._libra_bf16_gradient_state = state
+    wrapper.optimizer._monza_bf16_gradient_state = state
 
     @torch.no_grad()
     def copy_views():
@@ -234,7 +234,7 @@ def _install_mcore_bf16_child(wrapper, eligible, clip_grads, mcore_optimizer):
     wrapper._copy_model_grads_to_main_grads = copy_views
     wrapper.get_main_grads_for_grad_norm = norm_grads
     wrapper.clip_grad_norm = clip
-    wrapper._libra_streamed_bf16_main_gradients = True
+    wrapper._monza_streamed_bf16_main_gradients = True
     _record_gradient_norm(wrapper)
 
 

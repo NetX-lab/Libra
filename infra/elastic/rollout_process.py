@@ -153,7 +153,7 @@ def launch_rollout_process(meta, env, stdout=None, control_dir=None):
                  job_id=env.get('SLURM_JOB_ID'), step_name='libroll-' + token[:16])
     command = meta.command
     if remote:
-        root = Path(control_dir or env.get('LIBRA_ROLLOUT_PROCESS_DIR') or '')
+        root = Path(control_dir or env.get('MONZA_ROLLOUT_PROCESS_DIR') or '')
         if not str(root) or str(root) == '.':
             raise ValueError('Remote rollout ownership requires a shared project control directory')
         path = root / 'process-owners' / (token + '.json')
@@ -163,7 +163,7 @@ def launch_rollout_process(meta, env, stdout=None, control_dir=None):
         command = slurm_command(shlex.join(argv), meta.host, meta.gpus, env, step_name=owner['step_name'])
     proc = subprocess.Popen(command, shell=True, env=env, stdout=stdout,
                             stderr=subprocess.STDOUT if stdout is not None else None, start_new_session=True)
-    proc._libra_rollout_owner = owner
+    proc._monza_rollout_owner = owner
     return proc
 
 
@@ -189,7 +189,7 @@ def _owned_remote_step(owner, env):
 
 
 def stop_rollout_process(proc, meta=None, timeout=30., control_dir=None):
-    owner = getattr(proc, '_libra_rollout_owner', None)
+    owner = getattr(proc, '_monza_rollout_owner', None)
     if not owner or not owner['remote']:
         return stop_owned_session(proc, timeout)
     env = os.environ.copy()

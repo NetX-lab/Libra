@@ -53,8 +53,8 @@ class Engine(VLLMRolloutEngine):
         if self.corrupt:
             self.corrupt(trace)
         revision = self.revisions[turn % len(self.revisions)]
-        headers = {} if revision is None else {"X-Libra-Optimizer-Revision": str(revision)}
-        body = json.dumps({"choices": [{"text": text, "libra_behavior": trace}]})
+        headers = {} if revision is None else {"X-Monza-Optimizer-Revision": str(revision)}
+        body = json.dumps({"choices": [{"text": text, "monza_behavior": trace}]})
         async with httpx.AsyncClient(transport=httpx.MockTransport(
             lambda request: httpx.Response(200, content=body, headers=headers)
         )) as client:
@@ -192,14 +192,14 @@ def test_transport_capture_receives_actual_revision_with_sampler_fields():
         payload = json.loads(request.content)
         requests.append((request, payload))
         choice = dict(text="native", logprobs={"tokens": ["string token"], "token_logprobs": [-99.]})
-        if request.headers.get("x-libra-capture-behavior") == "1":
-            choice["libra_behavior"] = dict(
+        if request.headers.get("x-monza-capture-behavior") == "1":
+            choice["monza_behavior"] = dict(
                 logprob_kind="sampler", prompt_token_ids=payload["prompt"],
                 output_token_ids=[21], logprobs=[-0.2],
                 sampling_parameters={key: payload[key] for key in ("seed", "temperature", "top_p")},
             )
         return httpx.Response(200, json={"choices": [choice]},
-            headers={"X-Libra-Optimizer-Revision": "7"})
+            headers={"X-Monza-Optimizer-Revision": "7"})
 
     async def run():
         engine = VLLMRolloutEngine()
@@ -220,7 +220,7 @@ def test_transport_capture_receives_actual_revision_with_sampler_fields():
     assert ordinary["tokens"] == ["string token"]
     assert requests[0][1]["prompt"] == [10, 11]
     assert requests[0][1]["include_stop_str_in_output"]
-    assert "x-libra-capture-behavior" not in requests[1][0].headers
+    assert "x-monza-capture-behavior" not in requests[1][0].headers
     assert requests[1][1]["include_stop_str_in_output"] and requests[1][1]["ignore_eos"]
 
 

@@ -704,7 +704,7 @@ def test_runtime_executor_adopts_prewarmed_training_worker_before_pause(tmp_path
             # capture of every configured core DP lane without real workers.
             import json
             path = tmp_path / "capture.json"
-            path.write_text(json.dumps({"format": "libra-ehp-lanes-v1", "optimizer_revision": 3,
+            path.write_text(json.dumps({"format": "monza-ehp-lanes-v1", "optimizer_revision": 3,
                                         "snapshot_id": "simulated-collective",
                                         "lanes": {f"dp{i}": {"0": f"ehp://fake/dp{i}"}
                                                   for i in range(self.config.train_dp_size)}}))

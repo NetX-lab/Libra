@@ -11,9 +11,9 @@ import math
 from contextvars import ContextVar
 
 
-_SAMPLING_CAPTURE = ContextVar('libra_behavior_sampling', default=None)
-CAPTURE_HEADER = 'x-libra-capture-behavior'
-CAPTURE_EXTRA_ARG = 'libra_capture_behavior'
+_SAMPLING_CAPTURE = ContextVar('monza_behavior_sampling', default=None)
+CAPTURE_HEADER = 'x-monza-capture-behavior'
+CAPTURE_EXTRA_ARG = 'monza_capture_behavior'
 
 
 class BehaviorEvidenceError(ValueError):
@@ -43,14 +43,14 @@ def install_behavior_sampler(sampler_class=None, apply_masks=None):
         from vllm.v1.sample.sampler import Sampler
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
         sampler_class, apply_masks = Sampler, apply_top_k_top_p
-    if getattr(sampler_class, '_libra_behavior_installed', False):
+    if getattr(sampler_class, '_monza_behavior_installed', False):
         return
     if apply_masks is None:
         raise ValueError('An exact native top-k/top-p filter is required')
     original_forward = sampler_class.forward
 
     def forward(self, logits, sampling_metadata):
-        rows = tuple(getattr(sampling_metadata, 'libra_behavior_rows', ()))
+        rows = tuple(getattr(sampling_metadata, 'monza_behavior_rows', ()))
         if not rows:
             return original_forward(self, logits, sampling_metadata)
         if (len(rows) != len(set(rows)) or any(type(row) is not int
@@ -62,7 +62,7 @@ def install_behavior_sampler(sampler_class=None, apply_masks=None):
             raise BehaviorEvidenceError('Behavior capture requires seeded stochastic request rows')
         import torch
         row_index = torch.tensor(rows, dtype=torch.long, device=logits.device)
-        if not getattr(sampling_metadata, 'libra_behavior_rows_validated', False):
+        if not getattr(sampling_metadata, 'monza_behavior_rows_validated', False):
             selected_temperature = temperature.index_select(0, row_index)
             if (not torch.isfinite(selected_temperature).all()
                     or (selected_temperature < 1e-5).any()):
@@ -104,7 +104,7 @@ def install_behavior_sampler(sampler_class=None, apply_masks=None):
         return result
 
     sampler_class.forward = forward
-    sampler_class._libra_behavior_installed = True
+    sampler_class._monza_behavior_installed = True
 
 
 def install_behavior_batch_metadata(batch_class=None):
@@ -112,7 +112,7 @@ def install_behavior_batch_metadata(batch_class=None):
     if batch_class is None:
         from vllm.v1.worker.gpu_input_batch import InputBatch
         batch_class = InputBatch
-    if getattr(batch_class, '_libra_behavior_metadata_installed', False):
+    if getattr(batch_class, '_monza_behavior_metadata_installed', False):
         return
     original_add = batch_class.add_request
     original_remove = batch_class.remove_request
@@ -126,9 +126,9 @@ def install_behavior_batch_metadata(batch_class=None):
         if marked:
             _validate_capture_parameters(params)
         index = original_add(self, request, *args, **kwargs)
-        requests = getattr(self, '_libra_behavior_requests', None)
+        requests = getattr(self, '_monza_behavior_requests', None)
         if requests is None:
-            requests = self._libra_behavior_requests = set()
+            requests = self._monza_behavior_requests = set()
         if marked:
             requests.add(request.req_id)
         else:
@@ -137,23 +137,23 @@ def install_behavior_batch_metadata(batch_class=None):
 
     def remove(self, req_id, *args, **kwargs):
         result = original_remove(self, req_id, *args, **kwargs)
-        getattr(self, '_libra_behavior_requests', set()).discard(req_id)
+        getattr(self, '_monza_behavior_requests', set()).discard(req_id)
         return result
 
     def metadata(self, *args, **kwargs):
         result = original_metadata(self, *args, **kwargs)
-        requests = getattr(self, '_libra_behavior_requests', ())
-        result.libra_behavior_rows = tuple(sorted(self.req_id_to_index[req_id]
+        requests = getattr(self, '_monza_behavior_requests', ())
+        result.monza_behavior_rows = tuple(sorted(self.req_id_to_index[req_id]
             for req_id in requests if req_id in self.req_id_to_index))
         # Parameters were validated on CPU at admission. Avoid a CUDA scalar
         # synchronization to recheck temperatures on every decode iteration.
-        result.libra_behavior_rows_validated = True
+        result.monza_behavior_rows_validated = True
         return result
 
     batch_class.add_request = add
     batch_class.remove_request = remove
     batch_class._make_sampling_metadata = metadata
-    batch_class._libra_behavior_metadata_installed = True
+    batch_class._monza_behavior_metadata_installed = True
 
 
 def _sampling_parameters(params):
@@ -180,7 +180,7 @@ def install_behavior_response(serving_class=None, request_class=None):
     if request_class is None:
         from vllm.entrypoints.openai.protocol import CompletionRequest
         request_class = CompletionRequest
-    if getattr(serving_class, '_libra_behavior_response_installed', False):
+    if getattr(serving_class, '_monza_behavior_response_installed', False):
         return
     original = serving_class.request_output_to_completion_response
     original_create = serving_class.create_completion
@@ -259,10 +259,10 @@ def install_behavior_response(serving_class=None, request_class=None):
                      top_p=capture['parameters'][0]['top_p'])
         if len(result.choices) != 1:
             raise ValueError('Behavior trace count differs from completion count')
-        result.choices[0].libra_behavior = trace
+        result.choices[0].monza_behavior = trace
         return result
 
     serving_class.request_output_to_completion_response = response
     serving_class.create_completion = create
     request_class.to_sampling_params = parameters
-    serving_class._libra_behavior_response_installed = True
+    serving_class._monza_behavior_response_installed = True

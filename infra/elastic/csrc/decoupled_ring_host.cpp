@@ -1,4 +1,4 @@
-// Portable C++17 host-stream implementation of Libra's 2-SM Decoupled Ring
+// Portable C++17 host-stream implementation of Monza's 2-SM Decoupled Ring
 // AllReduce kernel (Appendix C).
 //
 // Executes the exact same ReduceScatter + AllGather state machine and
@@ -102,7 +102,7 @@ void copy_range_2lane(
     size_t shard_elems
 ) {
     const size_t total_bytes = shard_elems * elem_bytes;
-    const size_t split_bytes = total_bytes / LIBRA_RING_NUM_SMS;
+    const size_t split_bytes = total_bytes / MONZA_RING_NUM_SMS;
     char* dst = static_cast<char*>(dst_raw);
     const char* src = static_cast<const char*>(src_raw);
 
@@ -125,11 +125,11 @@ void reduce_range_lane(
     int dtype,
     float post_scale
 ) {
-    if (dtype == LIBRA_RING_DTYPE_FLOAT32) {
+    if (dtype == MONZA_RING_DTYPE_FLOAT32) {
         float* dst = static_cast<float*>(dst_raw);
         const float* src = static_cast<const float*>(src_raw);
         size_t i = begin_idx;
-        for (; i + (LIBRA_RING_ILP_UNROLL - 1) < end_idx; i += LIBRA_RING_ILP_UNROLL) {
+        for (; i + (MONZA_RING_ILP_UNROLL - 1) < end_idx; i += MONZA_RING_ILP_UNROLL) {
             float a0 = dst[i + 0], a1 = dst[i + 1], a2 = dst[i + 2], a3 = dst[i + 3];
             float b0 = src[i + 0], b1 = src[i + 1], b2 = src[i + 2], b3 = src[i + 3];
             dst[i + 0] = (a0 + b0) * post_scale;
@@ -140,7 +140,7 @@ void reduce_range_lane(
         for (; i < end_idx; ++i) {
             dst[i] = (dst[i] + src[i]) * post_scale;
         }
-    } else if (dtype == LIBRA_RING_DTYPE_FLOAT16) {
+    } else if (dtype == MONZA_RING_DTYPE_FLOAT16) {
         uint16_t* dst = static_cast<uint16_t*>(dst_raw);
         const uint16_t* src = static_cast<const uint16_t*>(src_raw);
         for (size_t i = begin_idx; i < end_idx; ++i) {
@@ -164,7 +164,7 @@ void reduce_range_2lane(
     int dtype,
     float post_scale
 ) {
-    const size_t mid = shard_elems / LIBRA_RING_NUM_SMS;
+    const size_t mid = shard_elems / MONZA_RING_NUM_SMS;
     std::thread worker([=]() {
         if (mid > 0) {
             reduce_range_lane(dst_raw, src_raw, 0, mid, dtype, post_scale);
@@ -187,26 +187,26 @@ int execute_ring_allreduce_host(
     uint64_t timeout_ns
 ) {
     if (!data_buf || !tx_staging_buf || !rx_staging_buf || !host_ctrl) {
-        return LIBRA_RING_STATUS_INVALID;
+        return MONZA_RING_STATUS_INVALID;
     }
-    const size_t elem_bytes = (dtype == LIBRA_RING_DTYPE_FLOAT32) ? 4 : 2;
-    const int32_t ring_size = atomic_load_slot(&host_ctrl[LIBRA_CTRL_RING_SIZE]);
-    const int32_t ring_idx = atomic_load_slot(&host_ctrl[LIBRA_CTRL_RING_INDEX]);
+    const size_t elem_bytes = (dtype == MONZA_RING_DTYPE_FLOAT32) ? 4 : 2;
+    const int32_t ring_size = atomic_load_slot(&host_ctrl[MONZA_CTRL_RING_SIZE]);
+    const int32_t ring_idx = atomic_load_slot(&host_ctrl[MONZA_CTRL_RING_INDEX]);
 
     if (ring_size <= 0 || ring_idx < 0 || ring_idx >= ring_size) {
-        atomic_store_slot(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_INVALID);
-        return LIBRA_RING_STATUS_INVALID;
+        atomic_store_slot(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_INVALID);
+        return MONZA_RING_STATUS_INVALID;
     }
 
     if (ring_size == 1) {
-        if (final_scale != 1.0f && dtype == LIBRA_RING_DTYPE_FLOAT32) {
+        if (final_scale != 1.0f && dtype == MONZA_RING_DTYPE_FLOAT32) {
             float* fdata = static_cast<float*>(data_buf);
             for (size_t i = 0; i < shard_elems; ++i) {
                 fdata[i] *= final_scale;
             }
         }
-        atomic_store_slot(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_OK);
-        return LIBRA_RING_STATUS_OK;
+        atomic_store_slot(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_OK);
+        return MONZA_RING_STATUS_OK;
     }
 
     const int32_t rs_steps = ring_size - 1;
@@ -232,15 +232,15 @@ int execute_ring_allreduce_host(
         copy_range_2lane(tx_staging_buf, send_ptr, elem_bytes, shard_elems);
 
         // 2. Publish tx_ready_seq and busy-poll rx_ready_seq with timeout.
-        atomic_store_slot(&host_ctrl[LIBRA_CTRL_TX_READY_SEQ], seq);
+        atomic_store_slot(&host_ctrl[MONZA_CTRL_TX_READY_SEQ], seq);
         const auto start_tp = std::chrono::steady_clock::now();
         uint32_t spin = 0;
         while (true) {
-            if (atomic_load_slot(&host_ctrl[LIBRA_CTRL_ABORT_FLAG]) != 0) {
-                atomic_store_slot(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_ABORTED);
-                return LIBRA_RING_STATUS_ABORTED;
+            if (atomic_load_slot(&host_ctrl[MONZA_CTRL_ABORT_FLAG]) != 0) {
+                atomic_store_slot(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_ABORTED);
+                return MONZA_RING_STATUS_ABORTED;
             }
-            if (atomic_load_slot(&host_ctrl[LIBRA_CTRL_RX_READY_SEQ]) >= seq) {
+            if (atomic_load_slot(&host_ctrl[MONZA_CTRL_RX_READY_SEQ]) >= seq) {
                 break;
             }
             if (timeout_ns > 0) {
@@ -248,8 +248,8 @@ int execute_ring_allreduce_host(
                     std::chrono::steady_clock::now() - start_tp
                 ).count();
                 if (static_cast<uint64_t>(elapsed) > timeout_ns) {
-                    atomic_store_slot(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_TIMEOUT);
-                    return LIBRA_RING_STATUS_TIMEOUT;
+                    atomic_store_slot(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_TIMEOUT);
+                    return MONZA_RING_STATUS_TIMEOUT;
                 }
             }
             if ((++spin & 0x3FFu) == 0) {
@@ -265,11 +265,11 @@ int execute_ring_allreduce_host(
             copy_range_2lane(recv_ptr, rx_staging_buf, elem_bytes, shard_elems);
         }
 
-        atomic_store_slot(&host_ctrl[LIBRA_CTRL_COMPLETED_STEP], seq);
+        atomic_store_slot(&host_ctrl[MONZA_CTRL_COMPLETED_STEP], seq);
     }
 
-    atomic_store_slot(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_OK);
-    return LIBRA_RING_STATUS_OK;
+    atomic_store_slot(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_OK);
+    return MONZA_RING_STATUS_OK;
 }
 
 struct AsyncHostRingStreamHandle {
@@ -280,7 +280,7 @@ struct AsyncHostRingStreamHandle {
 
 extern "C" {
 
-void* libra_launch_2sm_ring_allreduce_host_async(
+void* monza_launch_2sm_ring_allreduce_host_async(
     void* data_buf,
     void* tx_staging_buf,
     const void* rx_staging_buf,
@@ -306,9 +306,9 @@ void* libra_launch_2sm_ring_allreduce_host_async(
     return handle;
 }
 
-int libra_wait_ring_allreduce_host(void* raw_handle) {
+int monza_wait_ring_allreduce_host(void* raw_handle) {
     if (!raw_handle) {
-        return LIBRA_RING_STATUS_INVALID;
+        return MONZA_RING_STATUS_INVALID;
     }
     auto* handle = static_cast<AsyncHostRingStreamHandle*>(raw_handle);
     int rc = handle->future.get();

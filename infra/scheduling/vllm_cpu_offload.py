@@ -45,7 +45,7 @@ class OffloadMetadata(KVConnectorMetadata):
     loads: list[dict] = field(default_factory=list)
 
 
-class LibraCPUOffloadConnector(KVConnectorBase_V1):
+class MonzaCPUOffloadConnector(KVConnectorBase_V1):
     def __init__(self, vllm_config, role, kv_cache_config=None):
         if kv_cache_config is None:
             super().__init__(vllm_config, role)
@@ -56,7 +56,7 @@ class LibraCPUOffloadConnector(KVConnectorBase_V1):
             raise ValueError("CPU offload requires exactly one KV cache group")
         extra = vllm_config.kv_transfer_config
         self.verify_reload = bool(extra.get_from_extra_config("verify_reload", False))
-        self.root = extra.get_from_extra_config("storage_path", "/dev/shm/libra-kv")
+        self.root = extra.get_from_extra_config("storage_path", "/dev/shm/monza-kv")
         Path(self.root).mkdir(parents=True, exist_ok=True)
         self.block_size = vllm_config.cache_config.block_size
         self.tp = vllm_config.parallel_config.tensor_parallel_size
@@ -70,7 +70,7 @@ class LibraCPUOffloadConnector(KVConnectorBase_V1):
         self.imported = {}
         self.pending = {}
         self.completed_ids = set()
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="libra-kv-store")
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monza-kv-store")
         self.stream = None
 
     def register_kv_caches(self, kv_caches):
@@ -172,7 +172,7 @@ class LibraCPUOffloadConnector(KVConnectorBase_V1):
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params or {}
-        key = params.get("libra_offload_key")
+        key = params.get("monza_offload_key")
         loaded = self.imported.pop(request.request_id, 0)
         self.matches.pop(request.request_id, None)
         if not key or request.status.name not in {"FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED"}:
@@ -181,19 +181,19 @@ class LibraCPUOffloadConnector(KVConnectorBase_V1):
         n = min(request.num_computed_tokens, len(request.all_token_ids))
         n = n // self.block_size * self.block_size
         if not n:
-            return False, {"libra_imported_tokens": loaded}
+            return False, {"monza_imported_tokens": loaded}
         directory.mkdir(parents=True, exist_ok=True)
         self.saves.append({
             "request_id": request.request_id, "key": key,
             "block_ids": list(block_ids)[:n // self.block_size],
             "tokens": list(request.all_token_ids[:n]), "source_tp": self.tp,
         })
-        return True, {"libra_offload_key": key, "source_tp": self.tp,
-                      "cached_tokens": n, "libra_imported_tokens": loaded}
+        return True, {"monza_offload_key": key, "source_tp": self.tp,
+                      "cached_tokens": n, "monza_imported_tokens": loaded}
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         params = request.kv_transfer_params or {}
-        key = params.get("libra_load_key")
+        key = params.get("monza_load_key")
         if not key:
             return 0, False
         directory = cache_directory(self.root, key)

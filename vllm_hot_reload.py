@@ -1,4 +1,4 @@
-"""In-place vLLM weight reload support for Libra rollout workers."""
+"""In-place vLLM weight reload support for Monza rollout workers."""
 
 from __future__ import annotations
 
@@ -126,8 +126,8 @@ class InplaceReloadWorkerExtension:
         return self._attest_reload(result)
 
     def _attest_reload(self, result):
-        self._libra_service_generation = getattr(self, '_libra_service_generation', 0) + 1
-        return dict(result, service_generation=self._libra_service_generation)
+        self._monza_service_generation = getattr(self, '_monza_service_generation', 0) + 1
+        return dict(result, service_generation=self._monza_service_generation)
 
     def dependency_enable_behavior_capture(self):
         from vllm.distributed import get_tensor_model_parallel_rank

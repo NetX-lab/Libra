@@ -1,11 +1,11 @@
-# Libra Cluster Manual
+# Monza Cluster Manual
 
-This manual describes the main switches used when running Libra on a cluster.
+This manual describes the main switches used when running Monza on a cluster.
 Most options can be set either in YAML files under `configs/` or as environment
 variables consumed by the Slurm launchers. Commands below assume the repository
 root is the current directory.
 
-Libra defaults to the Megatron-Core training backend for cluster launches.
+Monza defaults to the Megatron-Core training backend for cluster launches.
 Recommended stability settings for large Qwen-style models are:
 
 ```bash
@@ -25,7 +25,7 @@ export R2E_MAX_TURNS=2
 
 ## 1. Configure the Rollout Cluster
 
-Libra can run a homogeneous rollout pool or a heterogeneous pool. For C-MLFQ,
+Monza can run a homogeneous rollout pool or a heterogeneous pool. For C-MLFQ,
 heterogeneous rollout is the common setup.
 
 ```bash
@@ -72,7 +72,7 @@ Common C-MLFQ controls:
 | `cmlfq_default_bucket` | Initial bucket when no prefix-tree match exists |
 
 Runtime prefix-tree files are written under the job log directory when enabled.
-For multi-rank jobs, Libra may write both rank-local files and a merged tree.
+For multi-rank jobs, Monza may write both rank-local files and a merged tree.
 
 ## 3. Enable the Global Resource Planner
 
@@ -127,7 +127,7 @@ export GRP_ROLLOUT_RECONFIGURE_STRATEGY=cluster_swap
 export GRP_DRAIN_BEFORE_RECONFIGURE=0
 ```
 
-With decoupled communication domains, Libra receives hybrid-worker gradient
+With decoupled communication domains, Monza receives hybrid-worker gradient
 payloads through the configured elastic side channel while leaving the core
 training backend's DP/TP/PP process groups untouched. Set
 `GRP_DECOUPLE_COMMUNICATION_DOMAINS=0` only when elastic gradient reduction
@@ -151,7 +151,7 @@ export GRP_INITIAL_ROLLOUT_TP_LIST=4:2:2
 export GRP_TRAINING_POOL_TARGET_GPUS=12
 ```
 
-When `GRP_DRAIN_BEFORE_RECONFIGURE=0`, Libra skips dispatcher and peer-rank
+When `GRP_DRAIN_BEFORE_RECONFIGURE=0`, Monza skips dispatcher and peer-rank
 drain before applying the cluster-swap plan. This is useful for validating
 runtime control paths without waiting for long-tail rollout tasks.
 
@@ -165,7 +165,7 @@ export GRP_BATCH_COLLECTION_TIMEOUT_S=300
 export GRP_BATCH_COLLECTION_MAX_RETRIES=2
 ```
 
-If a batch collection timeout occurs, Libra resets dispatcher-side rollout
+If a batch collection timeout occurs, Monza resets dispatcher-side rollout
 state and retries. Increase the timeout for long-context experiments.
 
 ## 6. Configure Weight Synchronization

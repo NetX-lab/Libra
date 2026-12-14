@@ -107,14 +107,14 @@ def test_generation_headers_attest_completion_without_changing_request_body():
         async def send(message):
             sent.append(message)
         scope = dict(type='http', method='POST', path='/v1/completions',
-                     headers=[(b'x-libra-request-id', b'actual-request')])
+                     headers=[(b'x-monza-request-id', b'actual-request')])
         await middleware(scope, receive, send)
         headers = dict(sent[0]['headers'])
-        assert headers[b'x-libra-request-id'] == b'actual-request'
-        assert headers[b'x-libra-service-generation'] == b'0'
-        assert headers[b'x-libra-optimizer-revision'] == b'0'
-        assert headers[b'x-libra-service-generation-verified'] == b'1'
-        assert headers[b'x-libra-reload-overlap'] == b'0'
+        assert headers[b'x-monza-request-id'] == b'actual-request'
+        assert headers[b'x-monza-service-generation'] == b'0'
+        assert headers[b'x-monza-optimizer-revision'] == b'0'
+        assert headers[b'x-monza-service-generation-verified'] == b'1'
+        assert headers[b'x-monza-reload-overlap'] == b'0'
         assert state.active_requests == 0
         assert received_payload == [payload]
     asyncio.run(run())
@@ -139,7 +139,7 @@ def test_worker_attests_actual_source_tensor_count_and_done_marker(monkeypatch, 
     if not consume_all:
         with pytest.raises(RuntimeError, match='done marker'):
             worker.reload_weights_nccl('host', 1, 3, 0)
-        assert getattr(worker, '_libra_service_generation', 0) == 0
+        assert getattr(worker, '_monza_service_generation', 0) == 0
     else:
         result = worker.reload_weights_nccl('host', 1, 3, 0, expected_tensor_count=3)
         assert result['receive_complete'] and result['received_tensors'] == 3
@@ -218,7 +218,7 @@ def load_serving_app(monkeypatch, tp=4, invalid_ack=False, request_started=None,
             return JSONResponse(dict(choices=[dict(text='ok')], received=await request.json()))
         return app
     async def utility(name):
-        assert name == 'libra_reset_prefix_cache'
+        assert name == 'monza_reset_prefix_cache'
         return True
     async def rpc(name, timeout, args=()):
         assert timeout is None or timeout == 120
@@ -242,7 +242,7 @@ def load_serving_app(monkeypatch, tp=4, invalid_ack=False, request_started=None,
     api.build_app = build
     api.engine_client = lambda request: request.app.state.client
     path = Path(__file__).resolve().parents[1] / 'scripts/vllm_hot_reload_api_server.py'
-    spec = importlib.util.spec_from_file_location('libra_serving_routes_test', path)
+    spec = importlib.util.spec_from_file_location('monza_serving_routes_test', path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
@@ -268,7 +268,7 @@ def test_level2_sleep_waits_for_real_requests_and_requires_all_lanes(monkeypatch
             await started.wait()
             body = dict(owner='return-transaction', server_instance_id=status['server_instance_id'],
                         server_generation=0, timeout_seconds=120)
-            sleep = asyncio.create_task(client.post('/libra/loan/sleep', json=body))
+            sleep = asyncio.create_task(client.post('/monza/loan/sleep', json=body))
             await asyncio.sleep(0)
             assert sleep_events == []
             release.set()
@@ -302,9 +302,9 @@ def test_woken_service_only_accepts_its_return_owner(monkeypatch, staged):
             status = (await client.get('/publication/status')).json()
             body = dict(owner='current-return', server_instance_id=status['server_instance_id'],
                         server_generation=0, timeout_seconds=120)
-            assert (await client.post('/libra/loan/sleep', json=body)).status_code == 200
-            assert (await client.post('/libra/loan/wake', json=dict(body, owner='stale'))).status_code == 409
-            assert (await client.post('/libra/loan/wake', json=body)).status_code == 200
+            assert (await client.post('/monza/loan/sleep', json=body)).status_code == 200
+            assert (await client.post('/monza/loan/wake', json=dict(body, owner='stale'))).status_code == 409
+            assert (await client.post('/monza/loan/wake', json=body)).status_code == 200
             assert sleep_events == [2, 'wake']
             assert (await client.post('/v1/completions', json={})).status_code == 409
             reload = dict(host='training', port=29620, world_size=3, rank_offset=0,
@@ -327,8 +327,8 @@ def test_woken_service_only_accepts_its_return_owner(monkeypatch, staged):
             assert result.json()['return_owner'] == body['owner']
             generated = await client.post('/v1/completions', json={})
             assert generated.status_code == 200
-            assert generated.headers['x-libra-optimizer-revision'] == '1'
-            assert generated.headers['x-libra-service-instance'] == body['server_instance_id']
+            assert generated.headers['x-monza-optimizer-revision'] == '1'
+            assert generated.headers['x-monza-service-instance'] == body['server_instance_id']
 
     asyncio.run(run())
 
@@ -342,7 +342,7 @@ def test_real_http_routes_drain_requests_and_attest_physical_workers(monkeypatch
             initial = (await client.get('/publication/status')).json()
             assert initial['server_generation_verified'] and initial['tp_size'] == 4
             generating = asyncio.create_task(client.post('/v1/completions',
-                headers={'X-Libra-Request-Id': 'old-request'}, json=dict(prompt=[1])))
+                headers={'X-Monza-Request-Id': 'old-request'}, json=dict(prompt=[1])))
             await started.wait()
             publishing = asyncio.create_task(client.post('/reload_weights_nccl', json=dict(
                 host='training', port=29620, world_size=5, rank_offset=0,
@@ -350,12 +350,12 @@ def test_real_http_routes_drain_requests_and_attest_physical_workers(monkeypatch
             await asyncio.sleep(0)
             assert not publishing.done()
             waiting = asyncio.create_task(client.post('/v1/completions',
-                headers={'X-Libra-Request-Id': 'new-request'}, json=dict(prompt=[1, 2], seed=42)))
+                headers={'X-Monza-Request-Id': 'new-request'}, json=dict(prompt=[1, 2], seed=42)))
             await asyncio.sleep(0)
             assert not waiting.done()
             release.set()
             old = await generating
-            assert old.headers['x-libra-service-generation'] == '0'
+            assert old.headers['x-monza-service-generation'] == '0'
             reply = await publishing
             assert reply.status_code == 200
             assert reply.json()['prefix_cache_cleared']
@@ -365,8 +365,8 @@ def test_real_http_routes_drain_requests_and_attest_physical_workers(monkeypatch
             assert live['server_generation'] == 1 and live['server_generation_verified']
             assert live['workers'] == reply.json()['workers']
             response = await waiting
-            assert response.headers['x-libra-service-generation-verified'] == '1'
-            assert response.headers['x-libra-service-generation'] == '1'
+            assert response.headers['x-monza-service-generation-verified'] == '1'
+            assert response.headers['x-monza-service-generation'] == '1'
             assert response.json()['received'] == dict(prompt=[1, 2], seed=42)
     asyncio.run(run())
 
@@ -556,7 +556,7 @@ def test_http_capture_is_opt_in_and_prepares_each_tp_worker_once(monkeypatch):
     import httpx
     from RL_Framework.scripts import behavior_sampling
 
-    monkeypatch.setenv('LIBRA_CAPTURE_BEHAVIOR', '1')
+    monkeypatch.setenv('MONZA_CAPTURE_BEHAVIOR', '1')
     app = load_serving_app(monkeypatch, tp=2)
     installs = []
 
@@ -577,9 +577,9 @@ def test_http_capture_is_opt_in_and_prepares_each_tp_worker_once(monkeypatch):
             assert not installs
             for _ in range(2):
                 captured = await client.post('/v1/completions', json=prompt,
-                    headers={'X-Libra-Capture-Behavior': '1'})
+                    headers={'X-Monza-Capture-Behavior': '1'})
                 assert captured.status_code == 200
-                assert captured.headers['x-libra-optimizer-revision'] == '0'
+                assert captured.headers['x-monza-optimizer-revision'] == '0'
             assert installs == ['workers', 'api']
             assert app.state.serving_state.active_requests == 0
 

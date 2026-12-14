@@ -21,7 +21,7 @@ Usage:
   # Real 8x H20 GPU benchmark:
   python repro/tier2_single_node_e2e/benchmark_grp.py \\
       --model /mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B \\
-      --output-dir /workspace/libra-tier2-eval/runs/h20_8gpu_grp
+      --output-dir /workspace/monza-tier2-eval/runs/h20_8gpu_grp
 """
 
 from __future__ import annotations
@@ -259,7 +259,7 @@ def build_grp_allocation_plan(
     cfg["history_experiment_name"] = f"tier2_8gpu_{spec.name}"
     shm_root = Path("/dev/shm")
     cfg["sync_path"] = (
-        str(shm_root / "libra_tier2_8gpu" / f"{spec.name}_{seed}" / "weights")
+        str(shm_root / "monza_tier2_8gpu" / f"{spec.name}_{seed}" / "weights")
         if shm_root.exists()
         else str(run_dir / "weights")
     )
@@ -555,7 +555,7 @@ def main() -> None:
     parser.add_argument("--dataset", default=str(launch_single_node.DEFAULT_DATASET))
     parser.add_argument(
         "--output-dir",
-        default="/workspace/libra-tier2-eval/runs/h20_8gpu_grp",
+        default="/workspace/monza-tier2-eval/runs/h20_8gpu_grp",
     )
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)

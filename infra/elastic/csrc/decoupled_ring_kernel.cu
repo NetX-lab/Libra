@@ -1,11 +1,11 @@
-// Libra 2-SM Decoupled Ring AllReduce CUDA Data-Plane Kernel (§6, Appendix C).
+// Monza 2-SM Decoupled Ring AllReduce CUDA Data-Plane Kernel (§6, Appendix C).
 //
 // Key design properties:
 // 1. Launches strictly on 2 SMs (<<<2, 256, 0, stream>>>) so inter-replica
 //    gradient aggregation never starves concurrent forward/backward compute.
 // 2. Exploits 128-bit vectorized loads/stores (float4 / uint4) and 4-way
 //    instruction-level parallelism (ILP) with register accumulation.
-// 3. Busy-polls a host-pinned ready flag (`LIBRA_CTRL_RX_READY_SEQ`) using
+// 3. Busy-polls a host-pinned ready flag (`MONZA_CTRL_RX_READY_SEQ`) using
 //    hardware `%%globaltimer` nanosecond deadlines so a dead or slow RDMA peer
 //    triggers a clean software timeout instead of hanging the GPU stream.
 // 4. Derives ring topology (`ring_size`, `ring_index`) from CPU-managed
@@ -37,7 +37,7 @@ __device__ __forceinline__ void store_host_flag(volatile int32_t* slot, int32_t 
 }
 
 // Sense-reversing 2-SM grid barrier with abort detection.
-// Safe against deadlock because exactly LIBRA_RING_NUM_SMS (2) blocks of 256
+// Safe against deadlock because exactly MONZA_RING_NUM_SMS (2) blocks of 256
 // threads are resident simultaneously on any CUDA GPU (>= 2 SMs).
 struct GridBarrierState {
     uint32_t count;
@@ -57,7 +57,7 @@ __device__ __forceinline__ bool sync_2sm_grid(
         }
         uint32_t next_sense = *local_sense ^ 1u;
         uint32_t arrived = atomicAdd(&barrier->count, 1u) + 1u;
-        if (arrived == LIBRA_RING_NUM_SMS) {
+        if (arrived == MONZA_RING_NUM_SMS) {
             barrier->count = 0u;
             __threadfence();
             atomicExch(&barrier->sense, next_sense);
@@ -113,15 +113,15 @@ __device__ __forceinline__ void copy_f32_ilp(
     size_t n_elems
 ) {
     const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stride = LIBRA_RING_NUM_SMS * LIBRA_RING_THREADS_PER_SM;
+    const size_t stride = MONZA_RING_NUM_SMS * MONZA_RING_THREADS_PER_SM;
     const size_t n_vec = n_elems / 4;
-    const size_t step = stride * LIBRA_RING_ILP_UNROLL;
+    const size_t step = stride * MONZA_RING_ILP_UNROLL;
     const size_t full_vec = (n_vec / step) * step;
     float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst);
     const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
 
     for (size_t base = 0; base < full_vec; base += step) {
-        const size_t idx = base + tid * LIBRA_RING_ILP_UNROLL;
+        const size_t idx = base + tid * MONZA_RING_ILP_UNROLL;
         float4 r0 = load_cv_float4(&src4[idx + 0]);
         float4 r1 = load_cv_float4(&src4[idx + 1]);
         float4 r2 = load_cv_float4(&src4[idx + 2]);
@@ -147,15 +147,15 @@ __device__ __forceinline__ void reduce_add_f32_ilp(
     float post_scale
 ) {
     const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stride = LIBRA_RING_NUM_SMS * LIBRA_RING_THREADS_PER_SM;
+    const size_t stride = MONZA_RING_NUM_SMS * MONZA_RING_THREADS_PER_SM;
     const size_t n_vec = n_elems / 4;
-    const size_t step = stride * LIBRA_RING_ILP_UNROLL;
+    const size_t step = stride * MONZA_RING_ILP_UNROLL;
     const size_t full_vec = (n_vec / step) * step;
     float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst);
     const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
 
     for (size_t base = 0; base < full_vec; base += step) {
-        const size_t idx = base + tid * LIBRA_RING_ILP_UNROLL;
+        const size_t idx = base + tid * MONZA_RING_ILP_UNROLL;
         float4 a0 = dst4[idx + 0];
         float4 a1 = dst4[idx + 1];
         float4 a2 = dst4[idx + 2];
@@ -238,7 +238,7 @@ __device__ __forceinline__ void copy_16b_ilp(
     size_t n_elems
 ) {
     const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stride = LIBRA_RING_NUM_SMS * LIBRA_RING_THREADS_PER_SM;
+    const size_t stride = MONZA_RING_NUM_SMS * MONZA_RING_THREADS_PER_SM;
     const size_t n_vec = n_elems / 8;  // 8 * 2B = 16B uint4
     uint4* __restrict__ dst8 = reinterpret_cast<uint4*>(dst);
     const uint4* __restrict__ src8 = reinterpret_cast<const uint4*>(src);
@@ -259,13 +259,13 @@ __device__ __forceinline__ void reduce_add_16b_ilp(
     float post_scale
 ) {
     const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stride = LIBRA_RING_NUM_SMS * LIBRA_RING_THREADS_PER_SM;
-    const size_t step = stride * LIBRA_RING_ILP_UNROLL;
+    const size_t stride = MONZA_RING_NUM_SMS * MONZA_RING_THREADS_PER_SM;
+    const size_t step = stride * MONZA_RING_ILP_UNROLL;
     const size_t full_elems = (n_elems / step) * step;
     for (size_t base = 0; base < full_elems; base += step) {
-        const size_t i = base + tid * LIBRA_RING_ILP_UNROLL;
+        const size_t i = base + tid * MONZA_RING_ILP_UNROLL;
         #pragma unroll
-        for (int u = 0; u < LIBRA_RING_ILP_UNROLL; ++u) {
+        for (int u = 0; u < MONZA_RING_ILP_UNROLL; ++u) {
             uint16_t raw_s = load_cv_u16(&src[i + u]);
             HalfT s_val = *reinterpret_cast<const HalfT*>(&raw_s);
             float acc = (to_f32(dst[i + u]) + to_f32(s_val)) * post_scale;
@@ -282,8 +282,8 @@ __device__ __forceinline__ void reduce_add_16b_ilp(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(LIBRA_RING_THREADS_PER_SM, 1)
-void libra_2sm_ring_allreduce_kernel(
+extern "C" __global__ __launch_bounds__(MONZA_RING_THREADS_PER_SM, 1)
+void monza_2sm_ring_allreduce_kernel(
     void* __restrict__ data_buf,
     void* __restrict__ tx_staging_buf,
     const void* __restrict__ rx_staging_buf,
@@ -295,33 +295,33 @@ void libra_2sm_ring_allreduce_kernel(
     uint64_t timeout_ns
 ) {
     uint32_t local_sense = 0u;
-    const int32_t ring_size = load_host_flag(&host_ctrl[LIBRA_CTRL_RING_SIZE]);
-    const int32_t ring_idx = load_host_flag(&host_ctrl[LIBRA_CTRL_RING_INDEX]);
+    const int32_t ring_size = load_host_flag(&host_ctrl[MONZA_CTRL_RING_SIZE]);
+    const int32_t ring_idx = load_host_flag(&host_ctrl[MONZA_CTRL_RING_INDEX]);
 
     if (ring_size <= 0 || ring_idx < 0 || ring_idx >= ring_size) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            store_host_flag(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_INVALID);
+            store_host_flag(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_INVALID);
         }
         return;
     }
 
     if (ring_size == 1) {
-        if (final_scale != 1.0f && dtype == LIBRA_RING_DTYPE_FLOAT32) {
+        if (final_scale != 1.0f && dtype == MONZA_RING_DTYPE_FLOAT32) {
             float* fdata = reinterpret_cast<float*>(data_buf);
             const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-            const size_t stride = LIBRA_RING_NUM_SMS * LIBRA_RING_THREADS_PER_SM;
+            const size_t stride = MONZA_RING_NUM_SMS * MONZA_RING_THREADS_PER_SM;
             for (size_t i = tid; i < shard_elems; i += stride) {
                 fdata[i] *= final_scale;
             }
         }
         // Flush PCIe writes from all threads across both SMs to host-pinned
-        // `tx_staging_buf` before publishing `LIBRA_CTRL_TX_READY_SEQ`.
+        // `tx_staging_buf` before publishing `MONZA_CTRL_TX_READY_SEQ`.
         __threadfence_system();
         if (!sync_2sm_grid(barrier, &local_sense, false)) {
             return;
         }
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            store_host_flag(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_OK);
+            store_host_flag(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_OK);
         }
         return;
     }
@@ -342,11 +342,11 @@ void libra_2sm_ring_allreduce_kernel(
             : ((ring_idx - phase_k + ring_size) % ring_size);
 
         // 1. Copy outgoing shard into tx_staging_buf using 2 SMs.
-        if (dtype == LIBRA_RING_DTYPE_FLOAT32) {
+        if (dtype == MONZA_RING_DTYPE_FLOAT32) {
             const float* src = reinterpret_cast<const float*>(data_buf) + static_cast<size_t>(send_shard) * shard_elems;
             float* dst = reinterpret_cast<float*>(tx_staging_buf);
             copy_f32_ilp(dst, src, shard_elems);
-        } else if (dtype == LIBRA_RING_DTYPE_FLOAT16) {
+        } else if (dtype == MONZA_RING_DTYPE_FLOAT16) {
             const __half* src = reinterpret_cast<const __half*>(data_buf) + static_cast<size_t>(send_shard) * shard_elems;
             __half* dst = reinterpret_cast<__half*>(tx_staging_buf);
             copy_16b_ilp(dst, src, shard_elems);
@@ -357,7 +357,7 @@ void libra_2sm_ring_allreduce_kernel(
         }
 
         // Flush PCIe writes from all threads across both SMs to host-pinned
-        // `tx_staging_buf` before publishing `LIBRA_CTRL_TX_READY_SEQ`.
+        // `tx_staging_buf` before publishing `MONZA_CTRL_TX_READY_SEQ`.
         __threadfence_system();
         if (!sync_2sm_grid(barrier, &local_sense, false)) {
             return;
@@ -367,20 +367,20 @@ void libra_2sm_ring_allreduce_kernel(
         //    host-pinned rx_ready flag with software nanosecond timeout.
         bool step_failed = false;
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            store_host_flag(&host_ctrl[LIBRA_CTRL_TX_READY_SEQ], seq);
+            store_host_flag(&host_ctrl[MONZA_CTRL_TX_READY_SEQ], seq);
             const uint64_t start_ns = read_globaltimer_ns();
             while (true) {
-                if (load_host_flag(&host_ctrl[LIBRA_CTRL_ABORT_FLAG]) != 0) {
-                    store_host_flag(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_ABORTED);
+                if (load_host_flag(&host_ctrl[MONZA_CTRL_ABORT_FLAG]) != 0) {
+                    store_host_flag(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_ABORTED);
                     step_failed = true;
                     break;
                 }
-                if (load_host_flag(&host_ctrl[LIBRA_CTRL_RX_READY_SEQ]) >= seq) {
+                if (load_host_flag(&host_ctrl[MONZA_CTRL_RX_READY_SEQ]) >= seq) {
                     __threadfence_system();
                     break;
                 }
                 if (timeout_ns > 0 && (read_globaltimer_ns() - start_ns) > timeout_ns) {
-                    store_host_flag(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_TIMEOUT);
+                    store_host_flag(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_TIMEOUT);
                     step_failed = true;
                     break;
                 }
@@ -394,7 +394,7 @@ void libra_2sm_ring_allreduce_kernel(
         // 3. Perform in-GPU vectorized register reduction (ReduceScatter) or
         //    vectorized shard placement (AllGather).
         const float step_scale = (is_reduce_scatter && phase_k == rs_steps - 1) ? final_scale : 1.0f;
-        if (dtype == LIBRA_RING_DTYPE_FLOAT32) {
+        if (dtype == MONZA_RING_DTYPE_FLOAT32) {
             float* dst = reinterpret_cast<float*>(data_buf) + static_cast<size_t>(recv_shard) * shard_elems;
             const float* rx = reinterpret_cast<const float*>(rx_staging_buf);
             if (is_reduce_scatter) {
@@ -402,7 +402,7 @@ void libra_2sm_ring_allreduce_kernel(
             } else {
                 copy_f32_ilp(dst, rx, shard_elems);
             }
-        } else if (dtype == LIBRA_RING_DTYPE_FLOAT16) {
+        } else if (dtype == MONZA_RING_DTYPE_FLOAT16) {
             __half* dst = reinterpret_cast<__half*>(data_buf) + static_cast<size_t>(recv_shard) * shard_elems;
             const __half* rx = reinterpret_cast<const __half*>(rx_staging_buf);
             if (is_reduce_scatter) {
@@ -421,24 +421,24 @@ void libra_2sm_ring_allreduce_kernel(
         }
 
         // Flush PCIe writes from all threads across both SMs to host-pinned
-        // `tx_staging_buf` before publishing `LIBRA_CTRL_TX_READY_SEQ`.
+        // `tx_staging_buf` before publishing `MONZA_CTRL_TX_READY_SEQ`.
         __threadfence_system();
         if (!sync_2sm_grid(barrier, &local_sense, false)) {
             return;
         }
         if (blockIdx.x == 0 && threadIdx.x == 0) {
-            store_host_flag(&host_ctrl[LIBRA_CTRL_COMPLETED_STEP], seq);
+            store_host_flag(&host_ctrl[MONZA_CTRL_COMPLETED_STEP], seq);
         }
     }
 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        store_host_flag(&host_ctrl[LIBRA_CTRL_STATUS], LIBRA_RING_STATUS_OK);
+        store_host_flag(&host_ctrl[MONZA_CTRL_STATUS], MONZA_RING_STATUS_OK);
     }
 }
 
 extern "C" {
 
-size_t libra_ring_barrier_bytes() {
+size_t monza_ring_barrier_bytes() {
     return sizeof(GridBarrierState);
 }
 
@@ -452,7 +452,7 @@ static void* resolve_uva_or_device_ptr(void* ptr) {
     return ptr;
 }
 
-int libra_launch_2sm_ring_allreduce_cuda(
+int monza_launch_2sm_ring_allreduce_cuda(
     void* data_buf,
     void* tx_staging_buf,
     const void* rx_staging_buf,
@@ -465,7 +465,7 @@ int libra_launch_2sm_ring_allreduce_cuda(
     void* cuda_stream
 ) {
     if (!data_buf || !tx_staging_buf || !rx_staging_buf || !host_pinned_ctrl || !device_barrier_buf) {
-        return LIBRA_RING_STATUS_INVALID;
+        return MONZA_RING_STATUS_INVALID;
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
     void* dev_tx = resolve_uva_or_device_ptr(tx_staging_buf);
@@ -476,7 +476,7 @@ int libra_launch_2sm_ring_allreduce_cuda(
     if (err != cudaSuccess) {
         return static_cast<int>(err);
     }
-    libra_2sm_ring_allreduce_kernel<<<LIBRA_RING_NUM_SMS, LIBRA_RING_THREADS_PER_SM, 0, stream>>>(
+    monza_2sm_ring_allreduce_kernel<<<MONZA_RING_NUM_SMS, MONZA_RING_THREADS_PER_SM, 0, stream>>>(
         data_buf,
         dev_tx,
         dev_rx,

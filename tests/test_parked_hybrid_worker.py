@@ -92,7 +92,7 @@ def test_node_parks_worker_then_installs_new_revision_in_same_process(tmp_path, 
                     "--gradient-only", "--parkable", "--poll-interval", ".025"]
             identity = dict(run_id="test", generation=generation, launch_owner=owner)
             for key, value in identity.items():
-                monkeypatch.setenv("LIBRA_HYBRID_" + key.upper(), str(value))
+                monkeypatch.setenv("MONZA_HYBRID_" + key.upper(), str(value))
             request = dict(**identity, worker_id=worker, gpus=[0], host=host, target_core_id="dp0",
                            worker_argv=argv, command=shlex.join(["exec", sys.executable, __file__, *argv]))
             _, started = controller.launch(worker, request)

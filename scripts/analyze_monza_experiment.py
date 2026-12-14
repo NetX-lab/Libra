@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize Libra RL and systems-performance experiment logs.
+"""Summarize Monza RL and systems-performance experiment logs.
 
 The analyzer is intentionally dependency-light so it can run on login nodes.
 It reads history JSONL files, runtime reconfiguration event logs, C-MLFQ tree
@@ -437,7 +437,7 @@ def _fmt(value: Any) -> str:
 def render_report(runs: list[RunSummary]) -> str:
     summaries = {run.name: summarize_run(run) for run in runs}
     lines = [
-        "# Libra Validation Report",
+        "# Monza Validation Report",
         "",
         "## Run Summary",
         "",

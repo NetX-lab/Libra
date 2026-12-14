@@ -72,7 +72,7 @@ def mixed_metadata():
         generators={0: torch.Generator().manual_seed(42)},
         max_num_logprobs=2, temperature=torch.tensor([.5, -1., .8]),
         top_k=torch.tensor([2, 3, 3]), top_p=torch.tensor([.95, 1., 1.]),
-        presence_penalties=torch.tensor([1., 0., .3]), libra_behavior_rows=(0,))
+        presence_penalties=torch.tensor([1., 0., .3]), monza_behavior_rows=(0,))
 
 
 def test_mixed_batch_keeps_native_ids_rng_and_unmarked_raw_probabilities():
@@ -132,13 +132,13 @@ def test_capture_rows_follow_request_identity_through_moves_and_removal():
     batch.add_request(NS(req_id='capture', sampling_params=NS(extra_args={CAPTURE_EXTRA_ARG: True},
         seed=42, logprobs=1, temperature=.8)))
     batch.add_request(NS(req_id='ordinary', sampling_params=NS(extra_args=None)))
-    assert batch._make_sampling_metadata().libra_behavior_rows == (0,)
+    assert batch._make_sampling_metadata().monza_behavior_rows == (0,)
     batch.req_id_to_index.update(capture=1, ordinary=0)
-    assert batch._make_sampling_metadata().libra_behavior_rows == (1,)
+    assert batch._make_sampling_metadata().monza_behavior_rows == (1,)
     batch.remove_request('capture')
-    assert batch._make_sampling_metadata().libra_behavior_rows == ()
+    assert batch._make_sampling_metadata().monza_behavior_rows == ()
     batch.add_request(NS(req_id='capture', sampling_params=NS(extra_args={})))
-    assert batch._make_sampling_metadata().libra_behavior_rows == ()
+    assert batch._make_sampling_metadata().monza_behavior_rows == ()
 
 
 def test_speculative_capture_is_rejected_before_batch_mutation():
@@ -187,13 +187,13 @@ def test_http_opt_in_is_request_local_and_preserves_other_extra_args():
     ordinary = request_cls()
     async def run():
         return await asyncio.gather(
-            serving().create_completion(capture, raw_request=NS(headers={'x-libra-capture-behavior': '1'})),
+            serving().create_completion(capture, raw_request=NS(headers={'x-monza-capture-behavior': '1'})),
             serving().create_completion(ordinary, raw_request=NS(headers={})))
     captured, normal = asyncio.run(run())
-    trace = captured.choices[0].libra_behavior
+    trace = captured.choices[0].monza_behavior
     assert trace['prompt_token_ids'] == [7, 8] and trace['output_token_ids'] == [9]
     assert trace['sampling_parameters']['seed'] == 42
-    assert not hasattr(normal.choices[0], 'libra_behavior')
+    assert not hasattr(normal.choices[0], 'monza_behavior')
     assert capture.resolved.extra_args == {'other_extension': 'preserved', CAPTURE_EXTRA_ARG: True}
     assert ordinary.resolved.extra_args == {'other_extension': 'preserved'}
 
@@ -205,7 +205,7 @@ def test_client_extra_args_cannot_enable_capture_without_header():
     ordinary.extra_args = {CAPTURE_EXTRA_ARG: True, 'other_extension': 'preserved'}
     result = asyncio.run(serving().create_completion(ordinary, raw_request=NS(headers={})))
     assert ordinary.resolved.extra_args == {'other_extension': 'preserved'}
-    assert not hasattr(result.choices[0], 'libra_behavior')
+    assert not hasattr(result.choices[0], 'monza_behavior')
 
 
 def test_resolved_seed_sentinel_is_rejected_before_engine_submission():
@@ -215,14 +215,14 @@ def test_resolved_seed_sentinel_is_rejected_before_engine_submission():
     capture = request_cls(seed=-1, prompt=[7, 8])
     with pytest.raises(BehaviorEvidenceError, match='parameters'):
         asyncio.run(serving.create_completion(capture,
-            raw_request=NS(headers={'x-libra-capture-behavior': '1'})))
+            raw_request=NS(headers={'x-monza-capture-behavior': '1'})))
     assert serving.engine_requests == []
     assert CAPTURE_EXTRA_ARG not in capture.resolved.extra_args
     normal = asyncio.run(serving.create_completion(request_cls(seed=-1),
         raw_request=NS(headers={})))
     assert len(serving.engine_requests) == 1
     assert serving.engine_requests[0].seed is None
-    assert not hasattr(normal.choices[0], 'libra_behavior')
+    assert not hasattr(normal.choices[0], 'monza_behavior')
 
 
 def test_invalid_capture_parameters_do_not_add_request_to_worker_batch():

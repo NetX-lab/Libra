@@ -1,6 +1,6 @@
 # Configuration Reference
 
-Libra loads its primary configuration from YAML files under `configs/` into the
+Monza loads its primary configuration from YAML files under `configs/` into the
 dataclasses defined in `config.py`. The tables below cover the options most
 commonly changed for experiments and cluster deployments.
 
@@ -62,7 +62,7 @@ phase names allow the same converter to compare baseline runs.
 | `train_ep_comm_compute_ratio_threshold` | Prune EP branches whose estimated All-to-All/compute ratio exceeds this value |
 | `train_pipeline_bubble_ratio_threshold` | Prune PP branches whose analytical bubble ratio exceeds this value |
 | `runtime_online_replanning` | Use online metrics in planner decisions |
-| `runtime_manage_rollout_processes` | Let Libra start, stop, and adopt rollout processes |
+| `runtime_manage_rollout_processes` | Let Monza start, stop, and adopt rollout processes |
 | `runtime_rollout_reconfigure_strategy` | `diff`, `restart_all`, `blue_green`, `prewarm`, or `cluster_swap` |
 | `runtime_cluster_swap_enabled` | Enable rollout/training pool exchange without spare GPUs |
 | `runtime_reconfigure_training` | Enable training-side pool changes |

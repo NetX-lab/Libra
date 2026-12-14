@@ -96,7 +96,7 @@ def run_rank(directory, config_path, host):
     request = json.loads(activation.read_text(encoding="utf-8"))
     args = worker.parse_args(request["worker_argv"])
 
-    os.environ.update({"LIBRA_HYBRID_" + key.upper(): str(value) for key, value in request["identity"].items()})
+    os.environ.update({"MONZA_HYBRID_" + key.upper(): str(value) for key, value in request["identity"].items()})
     with open(request["log_path"], "a", encoding="utf-8") as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)

@@ -171,14 +171,14 @@ def generation_headers(state, request_id, generation, status, streaming=False):
     verified = bool(state.failed is None and generation == state.server_generation
                     and 200 <= status < 300 and not streaming)
     values = {
-        'x-libra-request-id': request_id,
-        'x-libra-optimizer-revision': str(state.optimizer_revision),
-        'x-libra-service-instance': state.server_instance_id,
-        'x-libra-service-generation': str(state.server_generation),
-        'x-libra-service-generation-start': str(generation),
-        'x-libra-service-generation-end': str(state.server_generation),
-        'x-libra-service-generation-verified': '1' if verified else '0',
-        'x-libra-reload-overlap': '0' if generation == state.server_generation else '1',
+        'x-monza-request-id': request_id,
+        'x-monza-optimizer-revision': str(state.optimizer_revision),
+        'x-monza-service-instance': state.server_instance_id,
+        'x-monza-service-generation': str(state.server_generation),
+        'x-monza-service-generation-start': str(generation),
+        'x-monza-service-generation-end': str(state.server_generation),
+        'x-monza-service-generation-verified': '1' if verified else '0',
+        'x-monza-reload-overlap': '0' if generation == state.server_generation else '1',
     }
     return [(key.encode(), value.encode()) for key, value in values.items()]
 
@@ -193,8 +193,8 @@ class GenerationMiddleware:
                 or scope.get('path') not in {'/v1/completions', '/v1/chat/completions'}):
             return await self.app(scope, receive, send)
         headers = dict(scope.get('headers', []))
-        request_id = headers.get(b'x-libra-request-id', uuid.uuid4().hex.encode()).decode()
-        lease = headers.get(b'x-libra-kv-lease')
+        request_id = headers.get(b'x-monza-request-id', uuid.uuid4().hex.encode()).decode()
+        lease = headers.get(b'x-monza-kv-lease')
         try:
             generation = await self.state.enter(lease.decode() if lease else None)
         except RuntimeError as exc:

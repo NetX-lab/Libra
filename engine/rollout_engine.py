@@ -197,7 +197,7 @@ class VLLMRolloutEngine:
             if capture_behavior:
                 raise SamplingEvidenceError("Behavior capture client initialization failed") from exc
             raise
-        request_options = {"headers": {"X-Libra-Capture-Behavior": "1"}} if capture_behavior else {}
+        request_options = {"headers": {"X-Monza-Capture-Behavior": "1"}} if capture_behavior else {}
 
         payload = {
             "model": self.model_path,
@@ -259,7 +259,7 @@ class VLLMRolloutEngine:
 
             result = response.json()
             parsed = self._parse_response(result)
-            revision = response.headers.get("x-libra-optimizer-revision")
+            revision = response.headers.get("x-monza-optimizer-revision")
             if revision is not None:
                 try:
                     parsed["sample_revision"] = int(revision)
@@ -271,7 +271,7 @@ class VLLMRolloutEngine:
                 raise SamplingEvidenceError("Server omitted actual sampling revision")
             if capture_behavior:
                 choices = result.get("choices")
-                trace = choices[0].get("libra_behavior") if isinstance(choices, list) and len(choices) == 1 else None
+                trace = choices[0].get("monza_behavior") if isinstance(choices, list) and len(choices) == 1 else None
                 if not isinstance(trace, dict):
                     raise SamplingEvidenceError("Server omitted sampler token evidence")
                 parsed["behavior_trace"] = trace
@@ -337,7 +337,7 @@ class VLLMRolloutEngine:
         deadline = time.monotonic() + timeout
         while True:
             response = await self.http_client.get(
-                f"{self.base_url}/libra/kv/{key}", params={"source_tp": source_tp},
+                f"{self.base_url}/monza/kv/{key}", params={"source_tp": source_tp},
             )
             response.raise_for_status()
             status = response.json()
@@ -349,7 +349,7 @@ class VLLMRolloutEngine:
 
     async def release_cpu_offload(self, key: str):
         await self._ensure_client()
-        response = await self.http_client.delete(f"{self.base_url}/libra/kv/{key}")
+        response = await self.http_client.delete(f"{self.base_url}/monza/kv/{key}")
         response.raise_for_status()
 
     # ------------------------------------------------------------------

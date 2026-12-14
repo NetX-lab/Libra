@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=libra-r2e-14b
+#SBATCH --job-name=monza-r2e-14b
 #SBATCH --nodes=4
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:4

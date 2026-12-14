@@ -448,7 +448,7 @@ def _vllm_supervisor_command(
                 "--kv-transfer-config",
                 json.dumps(
                     {
-                        "kv_connector": "LibraCPUOffloadConnector",
+                        "kv_connector": "MonzaCPUOffloadConnector",
                         "kv_role": "kv_both",
                         "kv_connector_module_path": "RL_Framework.infra.scheduling.vllm_cpu_offload",
                         "kv_connector_extra_config": {
@@ -650,7 +650,7 @@ def build_run_plan(
             effective_dataset = dataset_path.resolve()
         kv_base = Path("/dev/shm") if Path("/dev/shm").is_dir() else run_dir
         kv_storage_dir = (
-            kv_base / f"libra-tier2-{os.getpid()}-{policy}-s{seed}"
+            kv_base / f"monza-tier2-{os.getpid()}-{policy}-s{seed}"
             if (kv_backend == "cpu_offload" and policy in ("cmlfq", "cmlfq_cost"))
             else None
         )
@@ -720,7 +720,7 @@ def build_run_plan(
             effective_dataset = dataset_path.resolve()
         kv_base = Path("/dev/shm") if Path("/dev/shm").is_dir() else run_dir
         kv_storage_dir = (
-            kv_base / f"libra-tier2-{os.getpid()}-{policy}-s{seed}"
+            kv_base / f"monza-tier2-{os.getpid()}-{policy}-s{seed}"
             if (kv_backend == "cpu_offload" and policy in ("cmlfq", "cmlfq_cost"))
             else None
         )
@@ -842,9 +842,9 @@ def build_run_plan(
     }
     if is_32b_longtail:
         env_overrides["FSDP_ACTIVATION_CHECKPOINTING"] = "1"
-        env_overrides["LIBRA_SINGLE_ROLLOUT_SOURCE"] = "1"
+        env_overrides["MONZA_SINGLE_ROLLOUT_SOURCE"] = "1"
     if kv_storage_dir is not None:
-        env_overrides["LIBRA_KV_STORAGE_PATH"] = str(kv_storage_dir)
+        env_overrides["MONZA_KV_STORAGE_PATH"] = str(kv_storage_dir)
         env_overrides["VLLM_ATTENTION_BACKEND"] = os.environ.get(
             "VLLM_ATTENTION_BACKEND", "FLASH_ATTN"
         )
@@ -1272,7 +1272,7 @@ def execute_run_plan(
 
 
 def _print_dry_run_summary(plans: list[dict[str, Any]]) -> None:
-    print("# Libra Tier 2 — Dry-Run Launch Plan (Slurm-Free)")
+    print("# Monza Tier 2 — Dry-Run Launch Plan (Slurm-Free)")
     for plan in plans:
         preset = plan.get("preset", "qwen3-4b")
         print(

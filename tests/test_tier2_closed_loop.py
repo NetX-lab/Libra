@@ -155,14 +155,14 @@ def test_launch_single_node_dry_run_slurm_free(tmp_path: Path):
         kv_backend="cpu_offload",
     )
     materialize_run_plan(offload_plan)
-    assert "LIBRA_KV_STORAGE_PATH" in offload_plan["env_overrides"]
+    assert "MONZA_KV_STORAGE_PATH" in offload_plan["env_overrides"]
     assert offload_plan["train_spec"]["cuda_visible_devices"] == "4"
     assert [s["cuda_visible_devices"] for s in offload_plan["rollout_specs"]] == [
         "5",
         "6,7",
     ]
     assert "--kv-transfer-config" in offload_plan["rollout_specs"][0]["command"]
-    assert "LibraCPUOffloadConnector" in " ".join(
+    assert "MonzaCPUOffloadConnector" in " ".join(
         offload_plan["rollout_specs"][0]["command"]
     )
 
@@ -225,7 +225,7 @@ def test_colab_notebook_structure():
     assert "code" in cell_types
 
     all_text = "\n".join("".join(c["source"]) for c in nb["cells"])
-    assert "colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_single_node_e2e/colab_quickstart.ipynb" in all_text
+    assert "colab.research.google.com/github/NetX-lab/Monza/blob/main/repro/tier2_single_node_e2e/colab_quickstart.ipynb" in all_text
     assert "repro/tier2_single_node_e2e/launch_single_node.py" in all_text
     assert "--mode colab-1gpu" in all_text
     assert "repro/tier1_zero_gpu_replay/run_replay.py" in all_text

@@ -26,7 +26,7 @@ def _loan_status(meta):
 
 
 def _loan_service(meta, action, grant, timeout):
-    request = urllib.request.Request(_loan_endpoint(meta) + '/libra/loan/' + action,
+    request = urllib.request.Request(_loan_endpoint(meta) + '/monza/loan/' + action,
         data=json.dumps(dict(grant, timeout_seconds=timeout)).encode(), method='POST',
         headers={'Content-Type': 'application/json'})
     with urllib.request.urlopen(request, timeout=timeout + 5 if timeout > 0 else None) as reply:
