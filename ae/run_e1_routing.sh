@@ -11,6 +11,7 @@ MODEL="${MODEL:-Qwen/Qwen3-14B}"
 TOKENIZER="${TOKENIZER:-$MODEL}"
 GPUS="${GPUS:-0,1,2,3,4,5,6,7}"
 TP_LAYOUT="${TP_LAYOUT:-1,1,2,4}"
+POLICIES="${POLICIES:-round_robin least_connections length_aware la_mlfq cmlfq_cost}"
 HARDWARE="${HARDWARE:-configs/hardware_config/h20_3e_141g.yaml}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/ae/outputs/e1}"
 SKIP_GRP=1
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --tokenizer) TOKENIZER="$2"; shift 2 ;;
     --gpus) GPUS="$2"; shift 2 ;;
     --tp-layout) TP_LAYOUT="$2"; shift 2 ;;
+    --policies) POLICIES="$2"; shift 2 ;;
     --hardware) HARDWARE="$2"; shift 2 ;;
     --output-dir) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -33,9 +35,12 @@ done
 mkdir -p "$OUT_DIR"
 OUT_JSON="$OUT_DIR/e1_routing_results.json"
 
+read -r -a POLICY_ARR <<< "$POLICIES"
+
 CMD=(
   "$PYTHON_BIN" "$REPO_ROOT/repro/tier1_zero_gpu_replay/run_replay.py"
   --eval-mode "$EVAL_MODE"
+  --policies "${POLICY_ARR[@]}"
   --tp-layout "$TP_LAYOUT"
   --hardware "$HARDWARE"
   --output "$OUT_JSON"
@@ -53,7 +58,7 @@ if [[ "$EVAL_MODE" == "vllm" ]]; then
   fi
 fi
 
-echo "[E1] Running Tier 1 routing benchmark (eval_mode=${EVAL_MODE}, tp_layout=${TP_LAYOUT})..."
+echo "[E1] Running Tier 1 routing benchmark (eval_mode=${EVAL_MODE}, tp_layout=${TP_LAYOUT}, policies=${POLICIES})..."
 "${CMD[@]}"
 
 echo "[E1] Generating Table 2 & Fig. 8 plots..."

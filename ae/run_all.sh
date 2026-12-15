@@ -59,7 +59,12 @@ else
 fi
 
 echo "=== Step 2 (E2): Global Resource Planner & Cost Evaluator ==="
-PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" --output-dir "$OUT_DIR/e2"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" --output-dir "$OUT_DIR/e2"
+else
+  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" \
+    --live-gpu-calibrate --model "$MODEL" --output-dir "$OUT_DIR/e2"
+fi
 
 echo "=== Step 3 (E3): Elastic Hybrid Pool & Non-Blocking Join ==="
 if [[ "$DRY_RUN" -eq 1 ]]; then

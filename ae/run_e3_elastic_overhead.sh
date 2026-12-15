@@ -31,21 +31,33 @@ CMD=(
   --steps "$STEPS"
   --output-dir "$OUT_DIR"
 )
+KV_CMD=(
+  "$PYTHON_BIN" "$REPO_ROOT/ae/bench_e3_kv_migration.py"
+  --output "$OUT_DIR/kv_migration.json"
+)
 if [[ "$DRY_RUN" -eq 1 ]]; then
   CMD+=(--dry-run)
+  KV_CMD+=(--dry-run)
 fi
 
 echo "[E3] Running Elastic Hybrid Pool (EHP) benchmark (dry_run=${DRY_RUN})..."
 "${CMD[@]}"
 
-# Also run KV migration cost-crossover analytical/profiled curve
+echo "[E3] Running KV-cache TP-resharding migration vs. recomputation microbenchmark (dry_run=${DRY_RUN})..."
+"${KV_CMD[@]}"
+
 echo "[E3] Generating Table 3, Fig. 10(a), and Fig. 12 outputs..."
+PLOT_ARGS=(
+  --input "$OUT_DIR/ehp_summary.json"
+  --kv-json "$OUT_DIR/kv_migration.json"
+  --output-dir "$OUT_DIR"
+)
 if "$PLOT_PYTHON_BIN" -c "import matplotlib" >/dev/null 2>&1; then
-  "$PLOT_PYTHON_BIN" "$REPO_ROOT/ae/plot_e3_elastic_overhead.py" --input "$OUT_DIR/ehp_summary.json" --output-dir "$OUT_DIR"
+  "$PLOT_PYTHON_BIN" "$REPO_ROOT/ae/plot_e3_elastic_overhead.py" "${PLOT_ARGS[@]}"
 elif command -v python3 >/dev/null 2>&1 && python3 -c "import matplotlib" >/dev/null 2>&1; then
-  python3 "$REPO_ROOT/ae/plot_e3_elastic_overhead.py" --input "$OUT_DIR/ehp_summary.json" --output-dir "$OUT_DIR"
+  python3 "$REPO_ROOT/ae/plot_e3_elastic_overhead.py" "${PLOT_ARGS[@]}"
 else
-  "$PYTHON_BIN" "$REPO_ROOT/ae/plot_e3_elastic_overhead.py" --input "$OUT_DIR/ehp_summary.json" --output-dir "$OUT_DIR" --no-plot
+  "$PYTHON_BIN" "$REPO_ROOT/ae/plot_e3_elastic_overhead.py" "${PLOT_ARGS[@]}" --no-plot
 fi
 
 echo "[PASS] E3 finished. Outputs in $OUT_DIR"

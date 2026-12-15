@@ -127,45 +127,43 @@ Benchmarks `TwoLevelNestedOptimizer` search latency with vs. without rollout DP 
 # Option A: Fast 0-GPU Planner scaling + analytical CE self-check (~1 min)
 bash ae/run_e2_planner_ce.sh
 
-# Option B: Validate Cost Evaluator against real GPU calibration measurements
-python scripts/calibrate_cost_model.py measure-rollout --model /path/to/Qwen3-14B --tp 1 --output ae/outputs/e2/rollout_tp1.json
-python scripts/calibrate_cost_model.py measure-training --model /path/to/Qwen3-14B --tp 4 --dp 1 --output ae/outputs/e2/train_tp4.json
+# Option B: One-shot live GPU calibration + CE fidelity validation (~10 mins)
 bash ae/run_e2_planner_ce.sh \
-  --rollout-calib-json ae/outputs/e2/rollout_tp1.json \
-  --train-calib-json ae/outputs/e2/train_tp4.json
+  --live-gpu-calibrate \
+  --model /path/to/Qwen3-14B
 ```
 
 * **Outputs**:
-  * `ae/outputs/e2/e2_metrics.json`
+  * `ae/outputs/e2/e2_metrics.json` & `ae/outputs/e2/e2_summary.md`
   * `ae/outputs/e2/fig10b_planner_search_time.png` / `.pdf`
   * `ae/outputs/e2/fig11_ce_fidelity.png` / `.pdf`
 
-### E3: Elastic Hybrid Pool Overhead & Non-Blocking Joining (Table 3, Fig. 10a & Fig. 12) — ~30 mins, 8 GPUs
+### E3: Elastic Hybrid Pool Overhead & KV Migration (Table 3, Fig. 10a & Fig. 12) — ~15 mins, 8 GPUs
 
-Measures Elastic Hybrid Pool activation, RDMA/IPC gradient equivalence, and non-blocking vs. synchronous join overhead:
+Measures Elastic Hybrid Pool activation, RDMA/IPC gradient equivalence, non-blocking vs. synchronous join overhead, and live CUDA KV-cache migration (`D2H + CPU head resharding + H2D`) vs. prefill recomputation across `1K..32K` tokens:
 
 ```bash
 # Dry-run (CPU phase-1/2 + gradient parity verification)
 bash ae/run_e3_elastic_overhead.sh --dry-run
 
-# Full 8-GPU execution (with Qwen3-4B or Qwen3-14B)
+# Full 8-GPU execution + CUDA KV-migration benchmark
 bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B
 ```
 
 * **Outputs**:
-  * `ae/outputs/e3/ehp_benchmark.json`
+  * `ae/outputs/e3/ehp_summary.json` & `ae/outputs/e3/kv_migration.json`
   * `ae/outputs/e3/table3_ehp_breakdown.md`
-  * `ae/outputs/e3/fig10a_kv_migration.png` & `ae/outputs/e3/fig12_nonblocking_join.png`
+  * `ae/outputs/e3/fig10a_kv_migration.png` / `.pdf` & `ae/outputs/e3/fig12_nonblocking_join.png` / `.pdf`
 
-### E4: 16-GPU `Qwen3-14B` End-to-End & Component Ablation (Fig. 7 & Fig. 9) — ~2.5 hours, 16 GPUs
+### E4: End-to-End & 4-Stage Progressive Ablation (Fig. 7 & Fig. 9) — ~35 mins (8 GPUs) / ~2.5 hours (16 GPUs)
 
-Evaluates the 16-GPU `Qwen3-14B` configuration (`4` Core Train `TP=4` + `12` Rollout `TP=[4, 2, 1]` + `2` Elastic Hybrid `TP=4` replicas) on R2E-Gym, plus 8-GPU GRP closed-loop ablation:
+Evaluates the 8-GPU 4-stage progressive ablation (`Static-Uniform 4T+4R` -> `+Planner Homo 2T+6R, TP=2` -> `+Planner Hetero 1T+7R, TP=[1,2,4]` -> `Libra Full +Bucket Sched`) in closed-loop RL, and supports full 16-GPU `Qwen3-14B` (`4` Core Train `TP=4` + `12` Rollout `TP=[4, 2, 1]`) Slurm execution:
 
 ```bash
 # Dry-run 16-GPU placement & ablation configs (0 GPUs)
 bash ae/run_e4_ablation_e2e.sh --mode 16gpu --dry-run
 
-# Run 8-GPU GRP closed-loop ablation (Single node, ~30 mins)
+# Run 8-GPU 4-stage GRP closed-loop progressive ablation (Single node, ~35 mins)
 bash ae/run_e4_ablation_e2e.sh --mode 8gpu-grp --model /path/to/Qwen3-4B
 
 # Run 16-GPU Qwen3-14B end-to-end R2E-Gym (Slurm 4x4 or 2x8 cluster)
@@ -174,25 +172,28 @@ bash ae/run_e4_ablation_e2e.sh --mode 16gpu-slurm \
   --tasks /path/to/r2e-tasks.jsonl \
   --run-dir /shared/runs/ae_e4_16gpu
 
-# Re-plot Fig. 7 directly from a live run directory (reads logs/eval/heldout-step-*.json, steps 0..100)
+# Re-plot Fig. 7 & Fig. 9 directly from a live run directory
 python3 ae/plot_e4_ablation_e2e.py \
+  --grp-json ae/outputs/e4/grp_summary.json \
   --run-dir /shared/runs/ae_e4_16gpu \
   --output-dir ae/outputs/e4
 ```
 
-* **Note on Data Sources**: `plot_e4_ablation_e2e.py` prioritizes live `<run-dir>/logs/eval/heldout-step-*.json` checkpoints (including Step 0); only when `--run-dir` has no live eval logs (e.g., `--dry-run`) does it fall back to `examples/r2e_qwen3_14b_waterlevel/reference-updates.csv`.
+* **Note on Data Sources**: `plot_e4_ablation_e2e.py` reads live closed-loop metrics from `grp_summary.json` (plus `steps.jsonl` per-step curves) and live held-out evaluations from `<run-dir>/logs/eval/heldout-step-*.json`; when no 16-GPU `--run-dir` eval logs exist (e.g., single-node 8-GPU mode), the 16-GPU reward subplot renders the pre-recorded reference trace `examples/r2e_qwen3_14b_waterlevel/reference-updates.csv`.
 
 ---
 
-## Verified Reference Results (8× NVIDIA H20-3e)
+## Verified Reference Results (8× NVIDIA H20-3e, Live Suite)
 
-- **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`)**: `Bucket Scheduler (cmlfq_cost)` achieves **103.46 s** makespan (**926.8 tok/s**, **1.97×** speedup vs. `round_robin` at 203.82 s / 470.5 tok/s, **100%** long-tail high-TP rate).
-- **E3 (`Qwen3-4B`, Elastic Hybrid Pool CUDA)**: `ehp_borrow_3gpus` reduces steady step time from **8.3474 s** to **2.4973 s** (**3.343×** speedup, 0.6739 s activation) with `ZERO_SYNC` safety guard verified and bit-identical gradient norms across 1/2/4 GPUs.
+- **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`, 5 policies)**: `Bucket Scheduler (cmlfq_cost)` finishes in **101.36 s** (**946.0 tok/s**, **2.00×** speedup vs. `round_robin` at 203.04 s / 472.3 tok/s), outperforming `least_connections` (187.94 s / 510.2 tok/s, `1.08×`), `length_aware` (175.64 s / 545.9 tok/s, `1.16×`), and `la_mlfq` (140.80 s / 681.0 tok/s, `1.44×`) with **100.0%** long-tail high-TP routing rate.
+- **E2 (`Qwen3-14B`, Real GPU Calibration + Planner Scaling)**: Rollout DP memoization achieves **19.45× / 17.45× / 18.85× / 13.26×** speedup across `16 / 32 / 64 / 128` GPUs (`165.367 s -> 12.467 s` at 128 GPUs); Cost Evaluator achieves **2.36% Mean MAPE** across 39 live rollout points (`TP=1, 2, 4`) and **1.68% Mean MAPE** across 8 live FSDP (`DP=4`) training points.
+- **E3 (`Qwen3-4B` EHP + Live CUDA KV Migration)**: `ehp_borrow_3gpus` reduces steady step time from **8.3531 s** to **2.4683 s** (**3.384×** steady speedup, **0.5425 s** activation, `ZERO_SYNC` safety verified); CUDA KV migration (`D2H + CPU Reshard + H2D`) outperforms prefill recomputation by **13.20×** at `1K` (`4.64 ms` vs `61.19 ms`) up to **20.44×** at `32K` (`146.64 ms` vs `2996.88 ms`).
+- **E4 (8-GPU Live Closed-Loop Progressive Ablation)**: Strictly monotonic progression from `Static-Uniform (4T+4R, TP=1)` (**266.8 tok/s, 1.00×**, 262.07 s) -> `+Planner Homo (2T+6R, TP=2)` (**484.7 tok/s, 1.81×**, 144.39 s) -> `+Planner Hetero (1T+7R, TP=[1,2,4])` (**557.3 tok/s, 2.08×**, 125.78 s) -> `Libra Full (+Bucket Sched)` (**560.3 tok/s, 2.11×**, 124.11 s).
 
 * **Outputs**:
+  * `ae/outputs/e4/grp_summary.json` & `ae/outputs/e4/e4_summary.md`
   * `ae/outputs/e4/fig7_e2e_convergence.png` / `.pdf`
   * `ae/outputs/e4/fig9_ablation_waterfall.png` / `.pdf`
-  * `ae/outputs/e4/e4_summary.md`
 
 ---
 

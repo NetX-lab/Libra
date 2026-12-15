@@ -8,6 +8,8 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
 HARDWARE="${HARDWARE:-configs/hardware_config/h20_3e_141g.yaml}"
 MODEL_ARCH="${MODEL_ARCH:-configs/model_arch_config/qwen3-14b.yaml}"
+MODEL="${MODEL:-Qwen/Qwen3-14B}"
+LIVE_CALIBRATE=0
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/ae/outputs/e2}"
 ROLLOUT_CALIBS=()
 TRAIN_CALIBS=()
@@ -18,6 +20,8 @@ while [[ $# -gt 0 ]]; do
     --plot-python) PLOT_PYTHON_BIN="$2"; shift 2 ;;
     --hardware) HARDWARE="$2"; shift 2 ;;
     --model-arch) MODEL_ARCH="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --live-gpu-calibrate) LIVE_CALIBRATE=1; shift ;;
     --rollout-calib-json) ROLLOUT_CALIBS+=("$2"); shift 2 ;;
     --train-calib-json) TRAIN_CALIBS+=("$2"); shift 2 ;;
     --output-dir) OUT_DIR="$2"; shift 2 ;;
@@ -32,8 +36,12 @@ CMD=(
   "$PYTHON_BIN" "$REPO_ROOT/ae/bench_e2_planner_ce.py"
   --hardware "$HARDWARE"
   --model-arch "$MODEL_ARCH"
+  --model "$MODEL"
   --output "$OUT_JSON"
 )
+if [[ "$LIVE_CALIBRATE" -eq 1 ]]; then
+  CMD+=(--live-gpu-calibrate)
+fi
 if [[ "${#ROLLOUT_CALIBS[@]}" -gt 0 ]]; then
   CMD+=(--rollout-calib-json "${ROLLOUT_CALIBS[@]}")
 fi
@@ -41,7 +49,7 @@ if [[ "${#TRAIN_CALIBS[@]}" -gt 0 ]]; then
   CMD+=(--train-calib-json "${TRAIN_CALIBS[@]}")
 fi
 
-echo "[E2] Running Planner memoization scaling & Cost Evaluator fidelity benchmark..."
+echo "[E2] Running Planner memoization scaling & Cost Evaluator fidelity benchmark (live_calib=${LIVE_CALIBRATE})..."
 "${CMD[@]}"
 
 if "$PLOT_PYTHON_BIN" -c "import matplotlib" >/dev/null 2>&1; then

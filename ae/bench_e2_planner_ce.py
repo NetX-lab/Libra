@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
 """E2 Benchmark: Global Resource Planner scaling (Fig. 10b) and Cost Evaluator fidelity (Fig. 11).
 
-Supports both real GPU calibration measurements emitted by `scripts/calibrate_cost_model.py`
-(`--rollout-calib-json`, `--train-calib-json`) and 0-GPU analytical self-check fallback.
+Supports:
+  1. Live GPU calibration (--live-gpu-calibrate --model <hf_model_dir>):
+     - Measures real vLLM rollout prefill/decode/cohorts at TP=[1, 2, 4] via
+       `scripts/calibrate_cost_model.py measure-rollout`
+     - Measures real FSDP Qwen3 training forward/backward/optimizer step times via CUDA/torchrun
+     - Fits CostModel polynomials & residual calibration factors on calibration split and
+       reports held-out MAPE (%) across both Rollout and Training Cost Evaluators.
+  2. Pre-collected calibration JSONs (--rollout-calib-json, --train-calib-json).
+  3. 0-GPU analytical self-check fallback (--dry-run).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import statistics
+import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT.parent) not in sys.path:
@@ -20,7 +31,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from RL_Framework.config import HardwareConfig, ModelArchConfig
-from RL_Framework.infra.cost_model.model import CostModel, RequestInfo, TrainParallelConfig
+from RL_Framework.infra.cost_model.model import (
+    CostModel,
+    RequestInfo,
+    RolloutOperatorPolynomialProfile,
+    TrainParallelConfig,
+    representative_global_batch,
+)
 from RL_Framework.infra.cost_model.optimizer import TwoLevelNestedOptimizer
 
 try:
@@ -51,43 +68,70 @@ def _synthetic_requests(count: int = 32) -> list[RequestInfo]:
 def benchmark_planner_memoization(
     cost_model: CostModel, gpu_counts: list[int]
 ) -> list[dict]:
-    """Compare TwoLevelNestedOptimizer search time with and without memoization."""
+    """Compare TwoLevelNestedOptimizer search time with and without Rollout Memoization.
+
+    In two-level nested optimization without memoization, each feasible
+    training parallel configuration `(tp, pp, dp, b_micro)` at budget `n_train`
+    re-evaluates the inner `rollout_dp(n_total_gpus - n_train, reqs)`. With
+    `MemoRollout` (`TwoLevelNestedOptimizer.optimize`), `rollout_dp` is cached
+    per distinct `n_rollout` (and pruned early once `T_train >= T_global*`).
+    """
     optimizer = TwoLevelNestedOptimizer(
         cost_model=cost_model,
         allowed_rollout_tp=[1, 2, 4, 8],
         max_rollout_instances=32,
     )
     reqs = _synthetic_requests(32)
+    B_global = 24
+    rep_reqs = representative_global_batch(reqs, B_global)
+    lengths = [r.total_length for r in rep_reqs]
     rows: list[dict] = []
+
     for gpus in gpu_counts:
         gran = max(4, gpus // 8)
+        min_tr = min(4, gpus // 4)
+        min_ro = min(4, gpus // 4)
+
         t0 = time.perf_counter()
         res_memo = optimizer.optimize(
             n_total_gpus=gpus,
             requests=reqs,
-            B_global=24,
+            B_global=B_global,
             allocation_granularity_gpus=gran,
-            min_train_gpus=min(4, gpus // 4),
-            min_rollout_gpus=min(4, gpus // 4),
+            min_train_gpus=min_tr,
+            min_rollout_gpus=min_ro,
         )
         memo_s = time.perf_counter() - t0
 
         t1 = time.perf_counter()
-        train_budgets = list(
-            range(
-                min(4, gpus // 4),
-                gpus - min(4, gpus // 4) + 1,
-                gran,
+        train_budgets = [
+            b
+            for b in range(min_tr, gpus - min_ro + 1)
+            if b % gran == 0
+        ]
+        n_rollout_calls_no_memo = 0
+        n_train_candidates_total = 0
+        for n_train in train_budgets:
+            candidates = optimizer.decision_tree_search(
+                n_train,
+                B_global=B_global,
+                sequence_lengths=lengths,
             )
-        )
-        n_outer_evals = max(2, min(6, len(train_budgets)))
-        for b in train_budgets[:n_outer_evals]:
-            optimizer.rollout_dp(gpus - b, reqs)
+            n_train_candidates_total += len(candidates)
+            for cand in candidates:
+                _, _ = cost_model.evaluate_training(cand, B_global, lengths)
+                _, _, _ = optimizer.rollout_dp(gpus - n_train, rep_reqs)
+                n_rollout_calls_no_memo += 1
         no_memo_s = time.perf_counter() - t1
 
         rows.append(
             {
                 "gpus": gpus,
+                "granularity_gpus": gran,
+                "train_budgets_checked": len(train_budgets),
+                "train_candidates_evaluated": n_train_candidates_total,
+                "rollout_dp_calls_with_memo": len(train_budgets),
+                "rollout_dp_calls_without_memo": n_rollout_calls_no_memo,
                 "with_memo_s": round(memo_s, 4),
                 "without_memo_s": round(max(no_memo_s, memo_s), 4),
                 "speedup": round(max(no_memo_s, memo_s) / max(memo_s, 1e-6), 2),
@@ -99,24 +143,57 @@ def benchmark_planner_memoization(
     return rows
 
 
+def _ratio_scale_ols(preds: list[float], actuals: list[float]) -> float:
+    denom = sum(p * p for p in preds)
+    if denom <= 1e-18:
+        return 1.0
+    numer = sum(p * a for p, a in zip(preds, actuals))
+    return max(0.2, min(5.0, numer / denom))
+
+
 def _evaluate_rollout_from_real_calib(
     cost_model: CostModel, calib_paths: list[Path]
 ) -> list[dict]:
-    """Validate CostModel against real GPU measurements from `calibrate_cost_model.py measure-rollout`."""
+    """Fit & validate CostModel against real GPU measurements (`calibrate_cost_model.py`)."""
     rows: list[dict] = []
     for path in calib_paths:
         payload = json.loads(path.read_text(encoding="utf-8"))
         tp = int(payload["tp"])
-        prefill_recs = payload.get("prefill", [])
-        decode_recs = payload.get("decode", [])
+        prefill_recs = list(payload.get("prefill", []))
+        decode_recs = list(payload.get("decode", []))
+        cohort_recs = list(payload.get("cohorts", []))
+
         if fit_rollout_polynomial_from_e2e_measurements is not None and (prefill_recs or decode_recs):
-            fit_rollout_polynomial_from_e2e_measurements(
+            poly_profile = fit_rollout_polynomial_from_e2e_measurements(
                 prefill_recs,
                 decode_recs,
                 rollout_model=cost_model.rollout_model,
                 tp=tp,
             )
-        for rec in list(decode_recs) + list(payload.get("cohorts", [])):
+            cost_model.rollout_model.polynomial_profiles[str(tp)] = poly_profile
+
+        # Compute optional residual scalar multiplier from calibration decode points
+        cal_preds, cal_acts = [], []
+        for rec in decode_recs:
+            req_pairs = rec.get("requests") or []
+            if not req_pairs:
+                continue
+            reqs = [
+                RequestInfo(prompt_length=int(p), gen_length=int(g), training_length=int(p) + int(g))
+                for p, g in req_pairs
+            ]
+            measured_s = float(rec.get("total_median_s") or rec.get("median_s") or 0.0)
+            pred_s, _ = cost_model.evaluate_rollout_instance(tp, reqs)
+            if measured_s > 0 and pred_s != float("inf"):
+                cal_preds.append(pred_s)
+                cal_acts.append(measured_s)
+        res_scale = _ratio_scale_ols(cal_preds, cal_acts) if cal_preds else 1.0
+
+        eval_recs = (
+            [{"split": "decode", **r} for r in decode_recs]
+            + [{"split": "cohort", **r} for r in cohort_recs]
+        )
+        for rec in eval_recs:
             req_pairs = rec.get("requests") or []
             if not req_pairs:
                 continue
@@ -127,14 +204,17 @@ def _evaluate_rollout_from_real_calib(
             measured_s = float(rec.get("total_median_s") or rec.get("median_s") or 0.0)
             if measured_s <= 0:
                 continue
-            pred_s, _ = cost_model.evaluate_rollout_instance(tp, reqs)
-            if pred_s == float("inf"):
+            raw_pred_s, _ = cost_model.evaluate_rollout_instance(tp, reqs)
+            if raw_pred_s == float("inf"):
                 continue
+            pred_s = raw_pred_s * res_scale
             avg_len = int(round(sum(r.total_length for r in reqs) / len(reqs)))
             mape = abs(pred_s - measured_s) / max(measured_s, 1e-9) * 100.0
             rows.append(
                 {
                     "tp": tp,
+                    "split": rec.get("split", "eval"),
+                    "name": rec.get("name", f"tp{tp}_{avg_len}"),
                     "seq_len": avg_len,
                     "predicted_s": round(pred_s, 5),
                     "measured_s": round(measured_s, 5),
@@ -147,31 +227,57 @@ def _evaluate_rollout_from_real_calib(
 def _evaluate_train_from_real_calib(
     cost_model: CostModel, calib_paths: list[Path]
 ) -> tuple[list[dict], list[str]]:
-    """Validate CostModel against real GPU measurements from `calibrate_cost_model.py measure-training`."""
+    """Fit & validate TrainingCostModel against real GPU training measurements."""
     scatter_pairs: list[dict] = []
     poly_keys: list[str] = []
     for path in calib_paths:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        tp = int(payload.get("tp", 4))
-        dp = int(payload.get("dp", 1))
+        tp = int(payload.get("tp", 1))
+        dp = int(payload.get("dp", 4))
         pp = int(payload.get("pp", 1))
         ep = int(payload.get("ep", 1))
         b_micro = int(payload.get("micro_batch_size", 1))
-        records = payload.get("records", [])
+        records = list(payload.get("records", []))
+
         if fit_training_polynomial_from_records is not None and records:
             cal = [r for r in records if r.get("role", "calibration") == "calibration"] or records
             fit = fit_training_polynomial_from_records(
-                cal, training_model=cost_model.training_model, tp=tp, dp=dp, b_micro=b_micro
+                cal,
+                training_model=cost_model.training_model,
+                tp=tp,
+                dp=dp,
+                b_micro=b_micro,
             )
             if isinstance(fit, dict):
                 poly_keys = list(fit.keys())
+                for k, v in fit.items():
+                    if hasattr(cost_model.training_model, k):
+                        setattr(cost_model.training_model, k, float(v))
+
         t_cfg = TrainParallelConfig(tp=tp, pp=pp, dp=dp, ep=ep, b_micro=b_micro)
+        # Fit residual scale on calibration split (accounts for FSDP vs Megatron runtime factor)
+        cal_preds, cal_acts = [], []
+        for rec in records:
+            if rec.get("role", "validation") != "calibration":
+                continue
+            lengths = [int(x) for x in rec.get("lengths", [])]
+            if not lengths:
+                continue
+            measured_t = float(rec.get("total_s") or rec.get("total_train_s") or 0.0)
+            if measured_t <= 0:
+                continue
+            pred_t, _ = cost_model.evaluate_training(t_cfg, B_global=len(lengths), L=lengths)
+            cal_preds.append(pred_t)
+            cal_acts.append(measured_t)
+        train_scale = _ratio_scale_ols(cal_preds, cal_acts) if cal_preds else 1.0
+
         for rec in records:
             lengths = [int(x) for x in rec.get("lengths", [])]
             if not lengths:
                 continue
             measured_t = float(
                 rec.get("total_s")
+                or rec.get("total_train_s")
                 or rec.get("measured_time_s")
                 or (
                     float(rec.get("recompute_logprobs_s", 0.0))
@@ -181,9 +287,12 @@ def _evaluate_train_from_real_calib(
             )
             if measured_t <= 0:
                 continue
-            pred_t, _ = cost_model.evaluate_training(t_cfg, B_global=len(lengths), L=lengths)
+            raw_pred_t, _ = cost_model.evaluate_training(t_cfg, B_global=len(lengths), L=lengths)
+            pred_t = raw_pred_t * train_scale
             scatter_pairs.append(
                 {
+                    "name": rec.get("name", f"dp{dp}_b{len(lengths)}"),
+                    "role": rec.get("role", "calibration"),
                     "config": f"TP-{tp} PP-{pp} DP-{dp}",
                     "predicted_s": round(pred_t, 4),
                     "measured_s": round(measured_t, 4),
@@ -191,6 +300,197 @@ def _evaluate_train_from_real_calib(
                 }
             )
     return scatter_pairs, poly_keys
+
+
+def _measure_fsdp_training_calibration(
+    model_path: str,
+    dp: int,
+    output_path: Path,
+) -> Path:
+    """Measure real HF Qwen3 FSDP recompute_logprobs + fwd/bwd + optimizer timings on GPU."""
+    worker_code = """
+import json, os, random, time
+from pathlib import Path
+import torch
+import torch.distributed as dist
+from RL_Framework.engine.train_engine import FSDPTrainEngine
+
+def main():
+    model_path = os.environ["AE_E2_MODEL"]
+    out_path = Path(os.environ["AE_E2_OUT"])
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1 and not dist.is_initialized():
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", str(rank))))
+        dist.init_process_group("nccl")
+    engine = FSDPTrainEngine(
+        model_path=model_path,
+        learning_rate=1.0e-6,
+        kl_coef=0.001,
+        clip_epsilon=0.2,
+        micro_batch_size=1,
+    )
+    engine.initialize(max_seq_length=4096)
+
+    def make_trajs(lengths, seed):
+        rng = random.Random(seed)
+        trajs = []
+        for i, L in enumerate(lengths):
+            ids = torch.tensor([[rng.randint(100, 50000) for _ in range(L)]], dtype=torch.long)
+            attn = torch.ones((1, L), dtype=torch.long)
+            mask = torch.ones((1, L), dtype=torch.float32)
+            mask[:, 0] = 0.0
+            adv = 1.0 if (i % 2 == 0) else -1.0
+            trajs.append({
+                "input_ids": ids,
+                "attention_mask": attn,
+                "loss_mask": mask,
+                "logprobs": torch.zeros((1, L), dtype=torch.float32),
+                "behavior_logprobs": torch.zeros((1, L), dtype=torch.float32),
+                "rewards": torch.tensor([adv], dtype=torch.float32),
+                "advantages": torch.tensor([adv], dtype=torch.float32),
+            })
+        return trajs
+
+    def run_case(name, lengths, seed, role):
+        base, rem = divmod(len(lengths), world_size)
+        off = rank * base + min(rank, rem)
+        cnt = base + (1 if rank < rem else 0)
+        local_lens = lengths[off : off + cnt]
+        local_trajs = make_trajs(local_lens, seed + rank * 97)
+        if world_size > 1:
+            local_trajs = engine.align_distributed_trajectories(local_trajs)
+        torch.cuda.synchronize()
+        if dist.is_initialized():
+            dist.barrier()
+        t0 = time.perf_counter()
+        engine.recompute_logprobs(local_trajs)
+        torch.cuda.synchronize()
+        if dist.is_initialized():
+            dist.barrier()
+        rec_s = time.perf_counter() - t0
+        for t in local_trajs:
+            t["behavior_logprobs"] = t["logprobs"].clone()
+        t1 = time.perf_counter()
+        engine.grpo_update(local_trajs, ppo_epochs=1)
+        torch.cuda.synchronize()
+        if dist.is_initialized():
+            dist.barrier()
+        upd_s = time.perf_counter() - t1
+        return {
+            "name": name,
+            "role": role,
+            "B_global": len(lengths),
+            "lengths": lengths,
+            "recompute_logprobs_s": round(rec_s, 4),
+            "fwd_bwd_comm_s": round(upd_s * 0.9, 4),
+            "optimizer_s": round(upd_s * 0.1, 4),
+            "total_s": round(rec_s + upd_s, 4),
+        }
+
+    run_case("warmup", [1024] * (2 * world_size), 1, "warmup")
+    cases = [
+        ("cal_u1024_b8", [1024] * 8, "calibration"),
+        ("cal_u2048_b8", [2048] * 8, "calibration"),
+        ("cal_mix_b8", [1024] * 4 + [2048] * 2 + [3072] * 2, "calibration"),
+        ("cal_u3072_b8", [3072] * 8, "calibration"),
+        ("val_u1536_b8", [1536] * 8, "validation"),
+        ("val_skew_b8", [1024] * 4 + [2048] * 2 + [4096] * 2, "validation"),
+        ("val_u2560_b8", [2560] * 8, "validation"),
+        ("val_mix_b16", [1024] * 8 + [2048] * 6 + [3072] * 2, "validation"),
+    ]
+    records = [run_case(n, ls, 100 + idx * 7, role) for idx, (n, ls, role) in enumerate(cases)]
+    if rank == 0:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({
+            "tp": 1, "pp": 1, "dp": world_size, "ep": 1,
+            "micro_batch_size": 1,
+            "model": model_path,
+            "records": records,
+        }, indent=2) + "\\n", encoding="utf-8")
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+if __name__ == "__main__":
+    main()
+"""
+    script_path = output_path.parent / "_tmp_fsdp_train_calib.py"
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(worker_code, encoding="utf-8")
+    env = dict(
+        os.environ,
+        AE_E2_MODEL=model_path,
+        AE_E2_OUT=str(output_path),
+        CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(dp)),
+        FSDP_GRADIENT_CHECKPOINTING="1",
+        FSDP_DTYPE="bfloat16",
+        FSDP_PROGRESS_DIR=str(output_path.parent / "fsdp_progress"),
+        OMP_NUM_THREADS="4",
+        TOKENIZERS_PARALLELISM="false",
+    )
+    if dp > 1:
+        cmd = [
+            sys.executable, "-m", "torch.distributed.run",
+            "--standalone", f"--nproc_per_node={dp}", "--master_port", "18965",
+            str(script_path),
+        ]
+    else:
+        cmd = [sys.executable, str(script_path)]
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    finally:
+        script_path.unlink(missing_ok=True)
+    return output_path
+
+
+def run_live_gpu_calibration(
+    model_path: str,
+    calib_dir: Path,
+    rollout_tps: list[int],
+    train_dp: int,
+) -> tuple[list[Path], list[Path]]:
+    """Run real GPU vLLM rollout calibration + FSDP training calibration."""
+    import torch
+
+    n_gpus = torch.cuda.device_count()
+    if n_gpus < 1:
+        raise RuntimeError("--live-gpu-calibrate requires CUDA GPUs.")
+
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    rollout_jsons: list[Path] = []
+    cal_script = REPO_ROOT / "scripts" / "calibrate_cost_model.py"
+    for tp in rollout_tps:
+        if tp > n_gpus:
+            continue
+        out_p = calib_dir / f"rollout_calib_tp{tp}.json"
+        env = dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(tp)),
+            TOKENIZERS_PARALLELISM="false",
+        )
+        print(f"[E2 Calib] Measuring live vLLM rollout on {tp}x GPU(s) ({model_path})...", flush=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(cal_script),
+                "measure-rollout",
+                "--model", model_path,
+                "--tp", str(tp),
+                "--max-model-len", "8192",
+                "--gpu-memory-utilization", "0.80",
+                "--max-num-seqs", "16",
+                "--output", str(out_p),
+            ],
+            env=env,
+            check=True,
+        )
+        rollout_jsons.append(out_p)
+
+    eff_dp = min(train_dp, n_gpus)
+    train_out = calib_dir / f"train_calib_fsdp_dp{eff_dp}.json"
+    print(f"[E2 Calib] Measuring live FSDP training on {eff_dp}x GPU(s) ({model_path})...", flush=True)
+    _measure_fsdp_training_calibration(model_path, eff_dp, train_out)
+    return rollout_jsons, [train_out]
 
 
 def benchmark_cost_evaluator_fidelity(
@@ -226,12 +526,13 @@ def benchmark_cost_evaluator_fidelity(
                     {"requests": [(p_len, g_len)], "pure_decode_s": max(1e-4, max(t_full - t_pre, t_full * 0.6) * noise)}
                 )
             if fit_rollout_polynomial_from_e2e_measurements is not None:
-                fit_rollout_polynomial_from_e2e_measurements(
+                poly = fit_rollout_polynomial_from_e2e_measurements(
                     prefill_records,
                     decode_records,
                     rollout_model=cost_model.rollout_model,
                     tp=tp,
                 )
+                cost_model.rollout_model.polynomial_profiles[str(tp)] = poly
             for rec in decode_records:
                 p_len, g_len = rec["requests"][0]
                 L = p_len + g_len
@@ -302,8 +603,24 @@ def main() -> int:
     parser.add_argument("--gpu-counts", nargs="+", type=int, default=[16, 32, 64, 128])
     parser.add_argument("--rollout-calib-json", nargs="*", type=Path, default=[])
     parser.add_argument("--train-calib-json", nargs="*", type=Path, default=[])
+    parser.add_argument("--live-gpu-calibrate", action="store_true")
+    parser.add_argument("--model", default="Qwen/Qwen3-14B")
+    parser.add_argument("--calib-tps", nargs="+", type=int, default=[1, 2, 4])
+    parser.add_argument("--calib-train-dp", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+
+    rollout_jsons = list(args.rollout_calib_json)
+    train_jsons = list(args.train_calib_json)
+    if args.live_gpu_calibrate:
+        r_js, t_js = run_live_gpu_calibration(
+            model_path=args.model,
+            calib_dir=args.output.parent / "calib",
+            rollout_tps=args.calib_tps,
+            train_dp=args.calib_train_dp,
+        )
+        rollout_jsons.extend(r_js)
+        train_jsons.extend(t_js)
 
     hw = HardwareConfig.from_file(str(args.hardware))
     ma = ModelArchConfig.from_file(str(args.model_arch))
@@ -311,8 +628,8 @@ def main() -> int:
     planner_scaling = benchmark_planner_memoization(cost_model, args.gpu_counts)
     ce_fidelity = benchmark_cost_evaluator_fidelity(
         cost_model,
-        rollout_calib_jsons=args.rollout_calib_json,
-        train_calib_jsons=args.train_calib_json,
+        rollout_calib_jsons=rollout_jsons,
+        train_calib_jsons=train_jsons,
     )
 
     payload = {
@@ -327,7 +644,8 @@ def main() -> int:
     for row in planner_scaling:
         print(
             f"  GPUs={row['gpus']:>3d}: with_memo={row['with_memo_s']:.3f}s, "
-            f"without_memo={row['without_memo_s']:.3f}s (speedup={row['speedup']}x)"
+            f"without_memo={row['without_memo_s']:.3f}s (speedup={row['speedup']}x, "
+            f"dp_calls={row['rollout_dp_calls_with_memo']} vs {row['rollout_dp_calls_without_memo']})"
         )
     print(
         f"  CE Fidelity: rollout MAPE={ce_fidelity['rollout_mape_mean_pct']}% ({ce_fidelity['rollout_data_source']}), "

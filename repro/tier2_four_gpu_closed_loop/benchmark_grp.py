@@ -66,6 +66,8 @@ class GRPAllocationSpec:
     policy: str
     prefix_affinity: bool
     description: str
+    load_metric: str = "requests"
+    kv_capacity_tokens_by_tp: tuple[tuple[int, int], ...] = ()
 
 
 GRP_ALLOCATIONS: tuple[GRPAllocationSpec, ...] = (
@@ -110,6 +112,69 @@ GRP_ALLOCATIONS: tuple[GRPAllocationSpec, ...] = (
         description="GRP optimal 1 train (GPU 0) / TP=[1,2,4] hetero rollout (GPUs 1-7) + cmlfq_cost",
     ),
 )
+
+ABLATION_4STAGE_ALLOCATIONS: tuple[GRPAllocationSpec, ...] = (
+    GRPAllocationSpec(
+        name="static_uniform_4t_4r_tp1",
+        reserved_train_gpus=4,
+        rollout_gpus=4,
+        rollout_instances=(
+            ("tp1_0", (4,)),
+            ("tp1_1", (5,)),
+            ("tp1_2", (6,)),
+            ("tp1_3", (7,)),
+        ),
+        policy="round_robin",
+        prefix_affinity=True,
+        description="Static-Uniform: 4 FSDP Train (GPUs 0-3) / 4x TP=1 Rollout (GPUs 4-7), round_robin",
+    ),
+    GRPAllocationSpec(
+        name="planner_homo_2t_6r_tp2",
+        reserved_train_gpus=2,
+        rollout_gpus=6,
+        rollout_instances=(
+            ("tp2_0", (2, 3)),
+            ("tp2_1", (4, 5)),
+            ("tp2_2", (6, 7)),
+        ),
+        policy="round_robin",
+        prefix_affinity=True,
+        description="+Planner (Homo): 2 FSDP Train (GPUs 0-1) / 3x TP=2 Rollout (GPUs 2-7), round_robin",
+    ),
+    GRPAllocationSpec(
+        name="planner_hetero_1t_7r_kv_lc",
+        reserved_train_gpus=1,
+        rollout_gpus=7,
+        rollout_instances=(
+            ("tp1", (1,)),
+            ("tp2", (2, 3)),
+            ("tp4", (4, 5, 6, 7)),
+        ),
+        policy="least_connections",
+        prefix_affinity=False,
+        description="+Planner (Hetero): 1 Train (GPU 0) / TP=[1,2,4] Rollout (GPUs 1-7), capacity-aware kv_tokens LC",
+        load_metric="kv_tokens",
+        kv_capacity_tokens_by_tp=((1, 6144), (2, 12288), (4, 49152)),
+    ),
+    GRPAllocationSpec(
+        name="libra_full_1t_7r_cmlfq_cost",
+        reserved_train_gpus=1,
+        rollout_gpus=7,
+        rollout_instances=(
+            ("tp1", (1,)),
+            ("tp2", (2, 3)),
+            ("tp4", (4, 5, 6, 7)),
+        ),
+        policy="cmlfq_cost",
+        prefix_affinity=False,
+        description="Libra (+Bucket Scheduler): 1 Train (GPU 0) / TP=[1,2,4] Rollout (GPUs 1-7), cmlfq_cost",
+    ),
+)
+
+SUITE_MAP: dict[str, tuple[GRPAllocationSpec, ...]] = {
+    "grp3": GRP_ALLOCATIONS,
+    "ablation4": ABLATION_4STAGE_ALLOCATIONS,
+}
 
 
 def run_phase1_preflight(config_path: Path = DEFAULT_CONFIG) -> dict[str, Any]:
@@ -207,6 +272,7 @@ def build_grp_allocation_plan(
     max_model_len: int | None,
     max_new_tokens: int | None,
     python_bin: str,
+    multi_gpu_train: bool = False,
 ) -> dict[str, Any]:
     """Build a launch_4gpu-compatible run plan for one 8-GPU GRP allocation."""
     # Start from launch_4gpu's verified 8-GPU base plan, then rewire topology & directory.
@@ -235,24 +301,27 @@ def build_grp_allocation_plan(
     config_path = run_dir / "config.yaml"
     control_dir = run_dir / "control"
     tree_path = run_dir / "tree.json"
-    kv_storage_dir = run_dir / "kv_cache"
+    kv_storage_dir = None
+
+    active_train_gpus = spec.reserved_train_gpus if (multi_gpu_train and spec.reserved_train_gpus > 1) else 1
+    train_gpus_list = list(range(active_train_gpus))
 
     plan["run_dir"] = str(run_dir)
     plan["config_path"] = str(config_path)
     plan["policy"] = spec.policy
-    plan["kv_storage_dir"] = str(kv_storage_dir)
+    plan["kv_storage_dir"] = None
     plan["grp_allocation"] = {
         "name": spec.name,
         "description": spec.description,
         "reserved_train_gpus": spec.reserved_train_gpus,
-        "active_train_gpus": 1,
+        "active_train_gpus": active_train_gpus,
         "rollout_gpus": spec.rollout_gpus,
         "prefix_affinity": spec.prefix_affinity,
     }
 
     cfg = plan["config"]
-    cfg["train_gpus"] = 1
-    cfg["train_dp_size"] = 1
+    cfg["train_gpus"] = active_train_gpus
+    cfg["train_dp_size"] = active_train_gpus
     cfg["rollout_gpus"] = spec.rollout_gpus
     cfg["log_dir"] = str(run_dir)
     cfg["history_output_dir"] = str(run_dir / "history")
@@ -267,7 +336,11 @@ def build_grp_allocation_plan(
 
     env_over = dict(plan.get("env_overrides") or {})
     env_over["BENCH_RUN_DIR"] = str(run_dir)
-    env_over["FSDP_PROGRESS_DIR"] = str(run_dir / "progress")
+    env_over["FSDP_PROGRESS_DIR"] = (
+        str(shm_root / "libra_tier2_8gpu" / f"{spec.name}_{seed}" / "progress")
+        if shm_root.exists()
+        else str(run_dir / "progress")
+    )
     existing_pp = [p for p in str(env_over.get("PYTHONPATH", "")).split(os.pathsep) if p]
     for extra in str(os.environ.get("PYTHONPATH", "")).split(os.pathsep):
         if extra and extra not in existing_pp:
@@ -286,6 +359,12 @@ def build_grp_allocation_plan(
         int(hetero.get("max_model_len", 6144)),
     )
     hetero["scheduling"]["prefix_affinity"] = spec.prefix_affinity
+    if spec.load_metric != "requests":
+        hetero["scheduling"]["load_metric"] = spec.load_metric
+    if spec.kv_capacity_tokens_by_tp:
+        hetero["scheduling"]["kv_capacity_tokens_by_tp"] = {
+            int(tp): int(cap) for tp, cap in spec.kv_capacity_tokens_by_tp
+        }
     hetero["scheduling"]["cmlfq_tree_path"] = str(tree_path)
 
     effective_model = model_path or str(plan.get("model") or cfg.get("model_name") or "Qwen/Qwen3-4B")
@@ -332,19 +411,37 @@ def build_grp_allocation_plan(
                     max_num_seqs=_max_num_seqs_for_tp(tp),
                     seed=seed,
                     kv_storage_dir=kv_storage_dir,
+                    enable_cuda_graphs=True,
                 ),
             }
         )
 
     hetero["instances"] = instances
     plan["rollout_specs"] = rollout_specs
+    plan["train_spec"]["gpus"] = train_gpus_list
+    plan["train_spec"]["cuda_visible_devices"] = ",".join(str(g) for g in train_gpus_list)
     plan["train_spec"]["log_path"] = str(run_dir / "train.log")
-    plan["train_spec"]["command"] = [
-        python_bin,
-        str(REPO_ROOT / "scripts" / "benchmark_scheduler_train.py"),
-        "--config",
-        str(config_path),
-    ]
+    if active_train_gpus > 1:
+        plan["train_spec"]["env_overrides"] = {}
+        plan["train_spec"]["command"] = [
+            python_bin,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc_per_node={active_train_gpus}",
+            "--master_port",
+            str(base_port + 50),
+            str(REPO_ROOT / "scripts" / "benchmark_scheduler_train.py"),
+            "--config",
+            str(config_path),
+        ]
+    else:
+        plan["train_spec"]["command"] = [
+            python_bin,
+            str(REPO_ROOT / "scripts" / "benchmark_scheduler_train.py"),
+            "--config",
+            str(config_path),
+        ]
     return plan
 
 
@@ -410,8 +507,28 @@ def _parse_run_metrics(run_dir: Path, spec: GRPAllocationSpec) -> dict[str, Any]
         if "inplace" in text.lower() or "reload" in text.lower():
             inplace_log_acks += 1
 
+    per_step = []
+    for i, r in enumerate(rows):
+        s_stats = stats_list[i]
+        st = float(step_times[i])
+        gt = int(r.get("generated_tokens", 0))
+        per_step.append(
+            {
+                "step": int(r.get("step", i)),
+                "step_time_s": round(st, 3),
+                "rollout_time_s": round(rollout_times[i], 3),
+                "train_time_s": round(train_times[i], 3),
+                "weight_sync_time_s": round(weight_sync_times[i], 3),
+                "generated_tokens": gt,
+                "tokens_per_s": round(gt / max(st, 1e-6), 2),
+                "reward_mean": round(float(s_stats.get("reward_mean", 0.0)), 4),
+            }
+        )
+
+    tok_per_s = round(total_generated_tokens / max(wall_s, 1e-6), 2)
     return {
         "name": spec.name,
+        "description": spec.description,
         "run_dir": str(run_dir),
         "reserved_train_gpus": spec.reserved_train_gpus,
         "rollout_gpus": spec.rollout_gpus,
@@ -430,7 +547,9 @@ def _parse_run_metrics(run_dir: Path, spec: GRPAllocationSpec) -> dict[str, Any]
         "throughput_rollouts_per_min": round(
             total_rollouts / max(wall_s / 60.0, 1e-6), 3
         ),
-        "tokens_per_s": round(total_generated_tokens / max(wall_s, 1e-6), 2),
+        "tokens_per_s": tok_per_s,
+        "throughput_tok_s": tok_per_s,
+        "per_step": per_step,
         "reload_ack_files": len(ack_files),
         "reload_ack_count": ack_count,
         "vllm_logs_with_reload": inplace_log_acks,
@@ -443,11 +562,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     dataset_path = Path(args.dataset)
     python_bin = args.python_bin or sys.executable
 
+    suite_name = getattr(args, "suite", "grp3")
+    suite_specs = SUITE_MAP[suite_name]
     phase1 = run_phase1_preflight(DEFAULT_CONFIG)
 
     selected_specs = [
         spec
-        for spec in GRP_ALLOCATIONS
+        for spec in suite_specs
         if not args.plans or spec.name in args.plans
     ]
     if not selected_specs:
@@ -472,6 +593,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             max_model_len=args.max_model_len,
             max_new_tokens=args.max_new_tokens,
             python_bin=python_bin,
+            multi_gpu_train=bool(getattr(args, "multi_gpu_train", False)),
         )
         run_dir = Path(plan["run_dir"])
         expected_steps = int(plan["config"].get("total_steps", 4))
@@ -526,7 +648,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         run_results[spec.name] = parsed
 
     if run_results:
-        base_wall = run_results.get("fixed_4train_4rollout_tp1", {}).get("wall_s")
+        first_name = selected_specs[0].name if selected_specs else ""
+        base_res = (
+            run_results.get("fixed_4train_4rollout_tp1")
+            or run_results.get("static_uniform_4t_4r_tp1")
+            or run_results.get(first_name, {})
+        )
+        base_wall = base_res.get("wall_s")
         for res in run_results.values():
             w = res.get("wall_s") or res.get("exec_wall_s")
             if base_wall and w:
@@ -567,6 +695,8 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument("--timeout-s", type=float, default=2400.0)
     parser.add_argument("--python-bin", default=None)
+    parser.add_argument("--suite", choices=("grp3", "ablation4"), default="grp3")
+    parser.add_argument("--multi-gpu-train", action="store_true")
     parser.add_argument("--plans", nargs="*", default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--plan-only", action="store_true")

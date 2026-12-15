@@ -12,6 +12,9 @@ MODEL="${MODEL:-Qwen/Qwen3-14B}"
 TASKS="${TASKS:-}"
 RUN_DIR="${RUN_DIR:-$REPO_ROOT/ae/outputs/e4/run}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/ae/outputs/e4}"
+STEPS="${STEPS:-4}"
+SYNC_INTERVAL="${SYNC_INTERVAL:-2}"
+SUITE="${SUITE:-ablation4}"
 DEFAULT_16GPU_CFG="$REPO_ROOT/configs/r2e_qwen3_14b_16gpu_waterlevel.yaml"
 if [[ ! -f "$DEFAULT_16GPU_CFG" ]]; then
   DEFAULT_16GPU_CFG="$REPO_ROOT/configs/r2e_qwen3_14b_16gpu.yaml"
@@ -30,6 +33,9 @@ while [[ $# -gt 0 ]]; do
     --run-dir) RUN_DIR="$2"; shift 2 ;;
     --output-dir) OUT_DIR="$2"; shift 2 ;;
     --config) CONFIG_16GPU="$2"; shift 2 ;;
+    --steps) STEPS="$2"; shift 2 ;;
+    --sync-interval) SYNC_INTERVAL="$2"; shift 2 ;;
+    --suite) SUITE="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -41,12 +47,16 @@ case "$MODE" in
     CMD=(
       "$PYTHON_BIN" "$REPO_ROOT/repro/tier2_four_gpu_closed_loop/benchmark_grp.py"
       --model "$MODEL"
+      --suite "$SUITE"
+      --multi-gpu-train
+      --steps "$STEPS"
+      --sync-interval "$SYNC_INTERVAL"
       --output-dir "$OUT_DIR"
     )
     if [[ "$DRY_RUN" -eq 1 ]]; then
       CMD+=(--dry-run)
     fi
-    echo "[E4] Running 8-GPU GRP closed-loop benchmark (dry_run=${DRY_RUN})..."
+    echo "[E4] Running 8-GPU ${SUITE} closed-loop benchmark (steps=${STEPS}, sync=${SYNC_INTERVAL}, dry_run=${DRY_RUN})..."
     "${CMD[@]}"
     ;;
   16gpu|16gpu-slurm)
