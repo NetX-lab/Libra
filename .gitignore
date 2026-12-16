@@ -99,3 +99,7 @@ data/r2e_gym_v1/manifest.json
 data/search_r1_train.jsonl
 search_r1_raw
 *.parquet
+
+# Never commit paper PDFs to public GitHub
+*.pdf
+*.PDF

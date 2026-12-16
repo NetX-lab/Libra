@@ -33,7 +33,7 @@ mkdir -p "$(dirname "$OUT_ARCHIVE")"
 
 echo "[package] Inspecting tracked archive contents for ref=${REF}..."
 FILE_LIST="$(git ls-tree -r --name-only "$REF")"
-FORBIDDEN_HITS="$(echo "$FILE_LIST" | grep -E '^(reports|logs|\.venv|__pycache__)/' || true)"
+FORBIDDEN_HITS="$(echo "$FILE_LIST" | grep -iE '^(reports|logs|\.venv|__pycache__)/|\.pdf$' || true)"
 
 if [[ -n "$FORBIDDEN_HITS" ]]; then
   echo "[ERROR] Refusing to package: sensitive/transient paths tracked in ${REF}:" >&2
