@@ -65,6 +65,11 @@ class LibIbverbsRuntime:
         compiler = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
         if compiler is None:
             return False
+        dev_ib = Path("/dev/infiniband")
+        if not dev_ib.is_dir() or not any(
+            os.access(u, os.R_OK | os.W_OK) for u in dev_ib.glob("uverbs*")
+        ):
+            return False
         ib_dir = Path("/sys/class/infiniband")
         if not ib_dir.exists():
             return False

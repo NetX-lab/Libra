@@ -128,8 +128,7 @@ class _PreparedSnapshot:
 
 
 def _list_active_rdma_nics() -> list[str]:
-    ib_dir = os.path.exists("/sys/class/infiniband")
-    if not ib_dir:
+    if not os.path.isdir("/dev/infiniband") or not os.path.exists("/sys/class/infiniband"):
         return []
     hca_env = os.environ.get("NCCL_IB_HCA", "").strip()
     prefixes = [p.strip() for p in hca_env.lstrip("^=").split(",") if p.strip()] if hca_env and not hca_env.startswith("^") else []

@@ -159,6 +159,7 @@ def _flash_attention_backend():
     raise AssertionError(f"FlashAttentionBackend import failed: {failures!r}")
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires active NVIDIA CUDA GPU")
 def test_real_flash_attention_backend_shape_probe_and_cuda_registration():
     backend = _flash_attention_backend()
     block_size, num_heads, head_size = 16, 8, 128
@@ -206,6 +207,7 @@ def _serving_app():
     return server.build_app_with_reload_routes(args, **kwargs)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires active NVIDIA CUDA GPU")
 def test_server_builds_private_routes_and_reports_publication_status():
     import httpx
 
@@ -241,6 +243,7 @@ def test_checked_prefix_reset_is_asserted_only_for_installed_092():
         assert getattr(engine_core.EngineCore, "_libra_checked_prefix_reset", False)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires active NVIDIA CUDA GPU")
 def test_server_cli_help_exits_successfully():
     script = PROJECT_ROOT / "scripts" / "vllm_hot_reload_api_server.py"
     result = subprocess.run(
