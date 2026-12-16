@@ -1400,8 +1400,9 @@ class MegatronCoreTrainEngine:
         if self.optimizer is not None and hasattr(self.optimizer, "finish_param_sync"):
             for index in range(len(self.model)):
                 self.optimizer.finish_param_sync(index)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize(self._device())
+        dev = torch.device(self._device())
+        if dev.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(dev)
 
     def restore_elastic_state(self, payload):
         weights_only = payload.get("state_kind") == "weights"

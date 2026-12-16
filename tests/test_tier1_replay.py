@@ -1,5 +1,6 @@
 """Unit and CLI tests for Tier 1 (0-GPU) replay and GRP offline benchmark."""
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -179,10 +180,16 @@ def _start_fake_vllm_cluster(tp_layout: list[int]):
     records_lock = threading.Lock()
     records: list[dict[str, object]] = []
 
+    class _FakeVLLMHTTPServer(ThreadingHTTPServer):
+        request_queue_size = 128
+        allow_reuse_address = True
+        daemon_threads = True
+
     for inst_idx, tp in enumerate(tp_layout):
         class _Handler(BaseHTTPRequestHandler):
             _inst_idx = inst_idx
             _tp = tp
+            protocol_version = "HTTP/1.1"
 
             def log_message(self, format: str, *args: object) -> None:
                 del format, args
@@ -194,14 +201,17 @@ def _start_fake_vllm_cluster(tp_layout: list[int]):
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        self.wfile.write(body)
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_POST(self) -> None:
                 if self.path != "/v1/completions":
                     self.send_response(404)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 length = int(self.headers.get("Content-Length", "0"))
@@ -235,9 +245,10 @@ def _start_fake_vllm_cluster(tp_layout: list[int]):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.wfile.write(body)
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        server = _FakeVLLMHTTPServer(("127.0.0.1", 0), _Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         servers.append(server)
@@ -321,7 +332,11 @@ def test_live_vllm_replay_pathway_eliminates_simulator(tmp_path: Path, monkeypat
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"run_replay CLI failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
         assert "live_vllm_gpu_replay" in proc.stdout
         assert "Makespan (s, Real-GPU Wall)" in proc.stdout

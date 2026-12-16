@@ -1247,9 +1247,13 @@ async def _run_vllm_batch(
     )
     sem = asyncio.Semaphore(max(1, eff_concurrency))
     timeout = httpx.Timeout(connect=30.0, read=1800.0, write=30.0, pool=30.0)
+    limits = httpx.Limits(
+        max_connections=max(64, eff_concurrency * 2),
+        max_keepalive_connections=max(32, eff_concurrency),
+    )
     deferred_completions: list[tuple[str, dict[str, Any], int, str, int]] = []
 
-    async with httpx.AsyncClient(timeout=timeout, trust_env=use_trust_env) as client:
+    async with httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=use_trust_env) as client:
         async def _run_one(seq_i: int, req: dict[str, Any]) -> tuple[int, bool, int, float, int]:
             async with sem:
                 t0 = time.perf_counter_ns()
