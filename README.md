@@ -32,13 +32,10 @@ In the paper (§7), full convergence trajectories were trained on a **48× NVIDI
 | :--- | :--- | :--- | ---: |
 | **Step 0** (`kick_the_tires.sh`) | Env sanity, CPU unit/integration suite (`pytest`), 0-GPU Tier-1 analytic replay | CPU only (`--strict-markers`) | **~2 min** |
 | **Step 1 (`E1`)** | Live `vLLM` heterogeneous serving (`TP=[1,1,2,4]`, `Qwen3-14B`), all 5 policies (Table 2, Fig. 8) | 64 multi-turn R2E traces on 8 GPUs | **~12 min** |
-| **Step 2 (`E2`)** | Planner DP memoization (`16..128` GPUs) + parallel live `Qwen3-14B` `vLLM` (`TP=1,2,4`) & training CE calibration (Fig. 10b, Fig. 11) | Parallel `TP=1,2,4` (`7 <= 8` GPUs) + `4`-GPU training | **~6 min** |
+| **Step 2 (`E2`)** | Planner DP memoization (`16..128` GPUs) + live `Qwen3-14B` rollout (`vLLM TP=1,2,4`) & training (`DP=4`) CE calibration (Fig. 10b, Fig. 11) | Parallel `TP=1,2,4` (`7 <= 8` GPUs) + `4`-GPU training | **~6 min** |
 | **Step 3 (`E3`)** | Live 8-GPU Elastic Hybrid Pool (`1->2->4` GPUs, `ZERO_SYNC`) + CUDA KV migration `1K..32K` (Table 3, Fig. 10a, Fig. 12) | `--steps 2` (`Qwen3-4B`) | **~3 min** |
 | **Step 4 (`E4`)** | Live 8-GPU 4-stage progressive closed-loop RL + in-place `vLLM` hot-reload (Fig. 7, Fig. 9) | `--mode 8gpu-grp --steps 2 --sync-interval 2` | **~15 min** |
 | **Total (`ae/run_all.sh`)** | **Complete live functional verification (`E1`–`E4` + tests)** | Single `8× H200 (141GB)` node | **~38 min (`< 1 h`)** |
-
-* **Multi-Node & Ascend 910B3 NPU Scope**: Multi-node `16× GPU` Slurm launchers (`scripts/submit_r2e_qwen3_14b_16gpu.slurm`, `--mode 16gpu-slurm`) and Ascend 910B3 NPU adaptation (`engine/device_utils.py`) remain included for completeness and research reuse; public access to the 48-GPU/160-NPU intranet clusters is not required to verify **`Artifacts Functional`**.
-* **Hardware Auto-Detection**: Launchers automatically detect `H200` (`configs/hardware_config/h200_141g.yaml`), `H100`, `H20`, or `A100/A800` at runtime. Absolute wall-clock seconds naturally depend on GPU SKU, while relative trends and functional correctness checks pass cleanly.
 
 ---
 
