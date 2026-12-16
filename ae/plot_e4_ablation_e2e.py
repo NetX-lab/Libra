@@ -228,7 +228,7 @@ def main() -> int:
                     ax1.plot(xs, ys, marker=mk, linewidth=lw, color=col, label=sl)
                 ax1.set_xlabel("Closed-Loop RL Update Step")
                 ax1.set_ylabel("Step Throughput (tokens/s)")
-                ax1.set_title("(a) Per-Step Closed-Loop Throughput (8x H20 Live)")
+                ax1.set_title("(a) Per-Step Closed-Loop Throughput (8-GPU Live)")
                 all_steps = sorted({int(p["step"]) + 1 for pts in per_step_map.values() for p in pts})
                 if all_steps:
                     ax1.set_xticks(all_steps)
@@ -246,7 +246,7 @@ def main() -> int:
             bar_ax.set_xticklabels(labels, rotation=12, ha="right", fontsize=8.3)
             bar_ax.set_ylabel("Average Throughput (tokens/s)")
             panel_prefix = "(b) " if has_per_step else ""
-            bar_ax.set_title(f"{panel_prefix}Progressive Ablation Waterfall (8x H20 Live)")
+            bar_ax.set_title(f"{panel_prefix}Progressive Ablation Waterfall (8-GPU Live)")
             bar_ax.grid(axis="y", linestyle="--", alpha=0.35)
             ymax = max(throughputs) if throughputs else 1.0
             bar_ax.set_ylim(0, ymax * 1.24)

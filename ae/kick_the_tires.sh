@@ -51,7 +51,7 @@ fi
 echo ""
 echo "[2/4] Running CPU unit & integration test suite (scripts/test_cpu_ci.sh)..."
 mkdir -p "$REPO_ROOT/reports"
-"$PYTHON_BIN" -m pytest -q --strict-markers tests/
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON_BIN" -m pytest -q --strict-markers tests/
 
 echo ""
 echo "[3/4] Running Tier 1 0-GPU analytic scheduling replay (Table 2 / Fig. 8 smoke)..."

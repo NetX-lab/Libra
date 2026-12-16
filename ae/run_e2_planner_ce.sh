@@ -6,7 +6,7 @@ cd "$REPO_ROOT"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
-HARDWARE="${HARDWARE:-configs/hardware_config/h20_3e_141g.yaml}"
+HARDWARE="${HARDWARE:-}"
 MODEL_ARCH="${MODEL_ARCH:-configs/model_arch_config/qwen3-14b.yaml}"
 MODEL="${MODEL:-Qwen/Qwen3-14B}"
 LIVE_CALIBRATE=0
@@ -28,6 +28,24 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -z "$HARDWARE" ]]; then
+  HARDWARE="$("$PYTHON_BIN" -c '
+try:
+    import torch
+    name = torch.cuda.get_device_name(0).upper() if torch.cuda.is_available() else ""
+except Exception:
+    name = ""
+for tok, p in [("H200", "configs/hardware_config/h200_141g.yaml"),
+               ("H100", "configs/hardware_config/h100_80g.yaml"),
+               ("H20", "configs/hardware_config/h20_3e_141g.yaml"),
+               ("A100", "configs/hardware_config/a100_80g.yaml")]:
+    if tok in name:
+        print(p); break
+else:
+    print("configs/hardware_config/h200_141g.yaml")
+' 2>/dev/null || echo "configs/hardware_config/h200_141g.yaml")"
+fi
 
 mkdir -p "$OUT_DIR"
 OUT_JSON="$OUT_DIR/e2_metrics.json"

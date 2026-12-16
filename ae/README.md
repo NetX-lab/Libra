@@ -8,26 +8,25 @@ This directory contains the self-contained Artifact Evaluation (AE) suite for th
 * **Paper PDF (Accepted Version)**: Placed alongside the release archive (`ae/Libra_NSDI27_accepted.pdf`, or see [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
 * **Badges Claimed**:
   1. **Artifacts Available** — Source code permanently archived via GitHub Release + Zenodo DOI (`MIT` License).
-  2. **Artifacts Functional** — Containerized environment (`docker/Dockerfile` & `docker/apptainer.def`), comprehensive documentation, and a <30-minute kick-the-tires suite covering all core components.
-  3. **Results Reproduced** — End-to-end automated scripts reproducing all main paper claims on **16 NVIDIA GPUs (`2×8` or `4×4` nodes) with `Qwen3-14B`** (plus 8-GPU single-node and 0-GPU CPU-only modes).
+  2. **Artifacts Functional** — Containerized environment (`docker/Dockerfile` & `docker/apptainer.def`), comprehensive documentation, a ~3-minute CPU/0-GPU kick-the-tires check (`bash ae/kick_the_tires.sh`), and a **< 1-hour (~38-minute) single-node `8× NVIDIA H200 (141GB)` live GPU suite** (`bash ae/run_all.sh`) exercising all core Libra modules end-to-end (`E1`–`E4`).
 
 ---
 
-## Artifact Claims & Scaling Rationale
+## Artifact Claims, Scope & `< 1 Hour` `8× H200` Time Budget
 
-In the paper (§7), full-scale training curves were measured on a **48× NVIDIA A800 (80GB)** cluster and a **160× Ascend 910B3 (64GB)** cluster over 16–74 hours per run. To make independent verification practical within the AE review window while preserving every system bottleneck and claim:
+In the paper (§7), full convergence trajectories were trained on a **48× NVIDIA A800 (80GB)** cluster and a **160× Ascend 910B3 (64GB)** cluster over 16–74 hours per run. For NSDI '27 Artifact Evaluation, we target **`Artifacts Available`** and **`Artifacts Functional`**: all scripts exercise Libra's real execution paths (vLLM heterogeneous serving, causality prefix-tree routing, FSDP/DP RL closed-loop training, DP resource planner + GPU Cost Evaluator calibration, Elastic Hybrid Pool non-blocking join, and CUDA KV-cache migration) within **< 1 hour on a single `8× NVIDIA H200 (141GB)` node**:
 
-1. **16-GPU `Qwen3-14B` Live Reproduction (Primary AE Target, ~3–4 hours total)**:
-   - Uses the exact **`Qwen3-14B`** model from the paper across **16 GPUs** (e.g., `2×8` GPUs or `4×4` GPUs: `4` Core Training GPUs with `TP=4, DP=1` + `12` Heterogeneous Rollout GPUs with `TP=[4, 2, 1]` + `2` Elastic Hybrid `TP=4` replicas).
-   - Evaluates steady-state throughput (20–30 steps) and 100-step R2E-Gym convergence (`configs/r2e_qwen3_14b_16gpu.yaml` / `examples/r2e_qwen3_14b_waterlevel/`), validating all four core claims:
-     - **Claim 1 (Table 2, Fig. 8)**: Causality-Guided Bucket Scheduler achieves higher per-decision routing accuracy, lower migration overhead, and ~1.8×–2.1× rollout speedup over static/reactive baselines.
-     - **Claim 2 (Fig. 10b, Fig. 11)**: Cost Evaluator polynomial fitting achieves <7% MAPE and Planner memoization reduces search time by ~6× across 16–128 GPUs.
-     - **Claim 3 (Table 3, Fig. 10a, Fig. 12)**: Elastic Hybrid Pool non-blocking joining eliminates ~150s synchronization spikes while preserving exact gradient/parameter equivalence.
-     - **Claim 4 (Fig. 7, Fig. 9)**: Progressive ablation and end-to-end closed-loop execution demonstrate significant throughput and convergence speedups over static-uniform partitioning.
-2. **Ascend 910B3 NPU Results**:
-   - Due to enterprise intranet security compliance, public SSH access to the 160× Ascend 910B3 NPU cluster cannot be exposed externally. We provide the complete NPU runtime/vLLM-Ascend adaptation code (`engine/device_utils.py`, `NPU_Support` branch history) in the repository and verify all core system claims independently on NVIDIA GPUs.
-3. **Acceptable Tolerance**:
-   - Due to stochastic LLM decoding, asynchronous rollout timing, and hardware differences (e.g., H20-3e / A100 / A800), absolute wall-clock seconds and exact token counts may vary within ±15–20%, while relative trends (e.g., `Causality-Guided Bucket Scheduler` > `MLFQ` > `Load Balancing`, non-blocking flat step times, and end-to-end speedup ordering) hold consistently.
+| Step | Script / Component Exercised | Configuration | Est. `8× H200` Time |
+| :--- | :--- | :--- | ---: |
+| **Step 0** (`kick_the_tires.sh`) | Env sanity, CPU unit/integration suite (`pytest`), 0-GPU Tier-1 analytic replay | CPU only (`--strict-markers`) | **~2 min** |
+| **Step 1 (`E1`)** | Live `vLLM` heterogeneous serving (`TP=[1,1,2,4]`, `Qwen3-14B`), all 5 policies (Table 2, Fig. 8) | 64 multi-turn R2E traces on 8 GPUs | **~12 min** |
+| **Step 2 (`E2`)** | Planner DP memoization (`16..128` GPUs) + parallel live `Qwen3-14B` `vLLM` (`TP=1,2,4`) & FSDP CE calibration (Fig. 10b, Fig. 11) | Parallel `TP=1,2,4` (`7 <= 8` GPUs) + `4`-GPU FSDP | **~6 min** |
+| **Step 3 (`E3`)** | Live 8-GPU Elastic Hybrid Pool (`1->2->4` GPUs, `ZERO_SYNC`) + CUDA KV migration `1K..32K` (Table 3, Fig. 10a, Fig. 12) | `--steps 2` (`Qwen3-4B`) | **~3 min** |
+| **Step 4 (`E4`)** | Live 8-GPU 4-stage progressive closed-loop RL + in-place `vLLM` hot-reload (Fig. 7, Fig. 9) | `--mode 8gpu-grp --steps 2 --sync-interval 2` | **~15 min** |
+| **Total (`ae/run_all.sh`)** | **Complete live functional verification (`E1`–`E4` + tests)** | Single `8× H200 (141GB)` node | **~38 min (`< 1 h`)** |
+
+* **Multi-Node & Ascend 910B3 NPU Scope**: Multi-node `16× GPU` Slurm launchers (`scripts/submit_r2e_qwen3_14b_16gpu.slurm`, `--mode 16gpu-slurm`) and Ascend 910B3 NPU adaptation (`engine/device_utils.py`) remain included for completeness and research reuse; public access to the 48-GPU/160-NPU intranet clusters is not required to verify **`Artifacts Functional`**.
+* **Hardware Auto-Detection**: Launchers automatically detect `H200` (`configs/hardware_config/h200_141g.yaml`), `H100`, `H20`, or `A100/A800` at runtime. Absolute wall-clock seconds naturally depend on GPU SKU, while relative trends and functional correctness checks pass cleanly.
 
 ---
 
@@ -89,19 +88,21 @@ bash ae/kick_the_tires.sh --with-dry-runs
 
 ---
 
-## 2. Detailed Instructions (Reproducing Paper Figures & Tables)
+## 2. Detailed Instructions (Single-Node `8× H200` Live Suite, `< 1 Hour`)
 
-You can run each experiment individually below, or use the master runner:
+You can run each experiment individually below, or execute the turnkey end-to-end master runner (~38 minutes total on `8× H200`):
 
 ```bash
 # Dry-run all AE pipelines (validates all scripts and configs without GPUs)
 bash ae/run_all.sh --dry-run
 
-# Run full AE suite (CPU + E1..E4)
-bash ae/run_all.sh --model /path/to/Qwen3-14B --gpus 0,1,2,3,4,5,6,7
+# Run full AE functional suite (< 1 hour on 8x H200)
+bash ae/run_all.sh --model /path/to/Qwen3-14B --small-model /path/to/Qwen3-4B --gpus 0,1,2,3,4,5,6,7
 ```
 
-### E1: Causality-Guided Bucket Scheduler (Table 2 & Fig. 8) — ~25 mins, 8 GPUs
+*(Pass `--e3-steps 3 --e4-steps 4` if you wish to extend E3/E4 step counts beyond the `< 1h` defaults.)*
+
+### E1: Causality-Guided Bucket Scheduler (Table 2 & Fig. 8) — ~12 mins on `8× H200`
 
 Launches heterogeneous `vLLM` servers (`TP=[1, 1, 2, 4]`) serving **`Qwen3-14B`** on 8 GPUs and replays the 64-trajectory multi-turn R2E trace across all scheduling policies:
 
@@ -119,15 +120,15 @@ bash ae/run_e1_routing.sh \
   * `ae/outputs/e1/table2_routing.md` & `table2_routing.csv`
   * `ae/outputs/e1/fig8_routing_comparison.png` / `.pdf`
 
-### E2: Global Resource Planner & Cost Evaluator Fidelity (Fig. 10b & Fig. 11) — ~2–15 mins
+### E2: Global Resource Planner & Cost Evaluator Fidelity (Fig. 10b & Fig. 11) — ~1–6 mins
 
-Benchmarks `TwoLevelNestedOptimizer` search latency with vs. without rollout DP memoization across 16, 32, 64, and 128 GPUs, and validates Cost Evaluator prediction MAPE.
+Benchmarks `TwoLevelNestedOptimizer` search latency with vs. without rollout DP memoization across 16, 32, 64, and 128 GPUs, and validates Cost Evaluator prediction MAPE (runs `TP=1, 2, 4` live `vLLM` calibrations in parallel when `7+` GPUs are available):
 
 ```bash
-# Option A: Fast 0-GPU Planner scaling + analytical CE self-check (~1 min)
+# Option A: Fast 0-GPU Planner scaling + analytical CE self-check (<1 min)
 bash ae/run_e2_planner_ce.sh
 
-# Option B: One-shot live GPU calibration + CE fidelity validation (~10 mins)
+# Option B: Parallel live GPU calibration + CE fidelity validation (~6 mins on 8x H200)
 bash ae/run_e2_planner_ce.sh \
   --live-gpu-calibrate \
   --model /path/to/Qwen3-14B
@@ -138,7 +139,7 @@ bash ae/run_e2_planner_ce.sh \
   * `ae/outputs/e2/fig10b_planner_search_time.png` / `.pdf`
   * `ae/outputs/e2/fig11_ce_fidelity.png` / `.pdf`
 
-### E3: Elastic Hybrid Pool Overhead & KV Migration (Table 3, Fig. 10a & Fig. 12) — ~15 mins, 8 GPUs
+### E3: Elastic Hybrid Pool Overhead & KV Migration (Table 3, Fig. 10a & Fig. 12) — ~3 mins on `8× H200`
 
 Measures Elastic Hybrid Pool activation, RDMA/IPC gradient equivalence, non-blocking vs. synchronous join overhead, and live CUDA KV-cache migration (`D2H + CPU head resharding + H2D`) vs. prefill recomputation across `1K..32K` tokens:
 
@@ -146,8 +147,8 @@ Measures Elastic Hybrid Pool activation, RDMA/IPC gradient equivalence, non-bloc
 # Dry-run (CPU phase-1/2 + gradient parity verification)
 bash ae/run_e3_elastic_overhead.sh --dry-run
 
-# Full 8-GPU execution + CUDA KV-migration benchmark
-bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B
+# Fast live 8-GPU functional run + CUDA KV-migration benchmark (~3 mins with --steps 2)
+bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B --steps 2
 ```
 
 * **Outputs**:
@@ -155,18 +156,18 @@ bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B
   * `ae/outputs/e3/table3_ehp_breakdown.md`
   * `ae/outputs/e3/fig10a_kv_migration.png` / `.pdf` & `ae/outputs/e3/fig12_nonblocking_join.png` / `.pdf`
 
-### E4: End-to-End & 4-Stage Progressive Ablation (Fig. 7 & Fig. 9) — ~35 mins (8 GPUs) / ~2.5 hours (16 GPUs)
+### E4: Closed-Loop RL & 4-Stage Progressive Ablation (Fig. 7 & Fig. 9) — ~15 mins (`8× H200`, 2 steps) / ~22 mins (4 steps)
 
-Evaluates the 8-GPU 4-stage progressive ablation (`Static-Uniform 4T+4R` -> `+Planner Homo 2T+6R, TP=2` -> `+Planner Hetero 1T+7R, TP=[1,2,4]` -> `Libra Full +Bucket Sched`) in closed-loop RL, and supports full 16-GPU `Qwen3-14B` (`4` Core Train `TP=4` + `12` Rollout `TP=[4, 2, 1]`) Slurm execution:
+Evaluates the 8-GPU 4-stage progressive ablation (`Static-Uniform 4T+4R` -> `+Planner Homo 2T+6R, TP=2` -> `+Planner Hetero 1T+7R, TP=[1,2,4]` -> `Libra Full +Bucket Sched`) in closed-loop RL (including in-place `/dev/shm` weight reload), and optionally includes multi-node 16-GPU `Qwen3-14B` Slurm scripts:
 
 ```bash
 # Dry-run 16-GPU placement & ablation configs (0 GPUs)
 bash ae/run_e4_ablation_e2e.sh --mode 16gpu --dry-run
 
-# Run 8-GPU 4-stage GRP closed-loop progressive ablation (Single node, ~35 mins)
-bash ae/run_e4_ablation_e2e.sh --mode 8gpu-grp --model /path/to/Qwen3-4B
+# Run 8-GPU 4-stage GRP closed-loop progressive ablation (~15 mins on 8x H200)
+bash ae/run_e4_ablation_e2e.sh --mode 8gpu-grp --model /path/to/Qwen3-4B --steps 2 --sync-interval 2
 
-# Run 16-GPU Qwen3-14B end-to-end R2E-Gym (Slurm 4x4 or 2x8 cluster)
+# Optional: Run 16-GPU Qwen3-14B end-to-end R2E-Gym (Slurm 4x4 or 2x8 cluster)
 bash ae/run_e4_ablation_e2e.sh --mode 16gpu-slurm \
   --model /path/to/Qwen3-14B \
   --tasks /path/to/r2e-tasks.jsonl \

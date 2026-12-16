@@ -128,6 +128,27 @@ COLAB_TIER_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def _detect_8gpu_hw_yaml() -> str:
+    """Detect optimal 8-GPU hardware config YAML from CUDA device 0 (fallback h20_3e_141g/a800)."""
+    candidates = [
+        ("H200", "h200_141g.yaml"),
+        ("H100", "h100_80g.yaml"),
+        ("H20", "h20_3e_141g.yaml"),
+        ("A100", "a100_80g.yaml"),
+        ("A800", "a800_80g.yaml"),
+    ]
+    if torch.cuda.is_available():
+        try:
+            dev_name = torch.cuda.get_device_name(0).upper()
+            for token, fname in candidates:
+                if token in dev_name and (REPO_ROOT / "configs/hardware_config" / fname).is_file():
+                    return fname
+        except Exception:
+            pass
+    h20_cfg = REPO_ROOT / "configs/hardware_config/h20_3e_141g.yaml"
+    return "h20_3e_141g.yaml" if h20_cfg.is_file() else "a800_80g.yaml"
+
+
 def detect_colab_tier() -> str:
     """Detect GPU tier from CUDA compute capability and VRAM (defaults to t4 on CPU/T4)."""
     if not torch.cuda.is_available():
@@ -399,8 +420,7 @@ def build_run_plan(
     elif mode == "8gpu":
         resolved_model = model_path or "Qwen/Qwen3-4B"
         arch_yaml = "qwen3-4b.yaml"
-        h20_cfg = REPO_ROOT / "configs/hardware_config/h20_3e_141g.yaml"
-        hw_yaml = "h20_3e_141g.yaml" if h20_cfg.is_file() else "a800_80g.yaml"
+        hw_yaml = _detect_8gpu_hw_yaml()
         vllm_dtype = "bfloat16"
         fsdp_dtype = "bfloat16"
         gpu_util = gpu_memory_utilization if gpu_memory_utilization is not None else 0.75

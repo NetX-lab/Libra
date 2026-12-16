@@ -82,7 +82,7 @@ def benchmark_planner_memoization(
         max_rollout_instances=32,
     )
     reqs = _synthetic_requests(32)
-    B_global = 24
+    B_global = 16
     rep_reqs = representative_global_batch(reqs, B_global)
     lengths = [r.total_length for r in rep_reqs]
     rows: list[dict] = []
@@ -459,32 +459,71 @@ def run_live_gpu_calibration(
     calib_dir.mkdir(parents=True, exist_ok=True)
     rollout_jsons: list[Path] = []
     cal_script = REPO_ROOT / "scripts" / "calibrate_cost_model.py"
-    for tp in rollout_tps:
-        if tp > n_gpus:
-            continue
-        out_p = calib_dir / f"rollout_calib_tp{tp}.json"
-        env = dict(
-            os.environ,
-            CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(tp)),
-            TOKENIZERS_PARALLELISM="false",
-        )
-        print(f"[E2 Calib] Measuring live vLLM rollout on {tp}x GPU(s) ({model_path})...", flush=True)
-        subprocess.run(
-            [
-                sys.executable,
-                str(cal_script),
-                "measure-rollout",
-                "--model", model_path,
-                "--tp", str(tp),
-                "--max-model-len", "8192",
-                "--gpu-memory-utilization", "0.80",
-                "--max-num-seqs", "16",
-                "--output", str(out_p),
-            ],
-            env=env,
-            check=True,
-        )
-        rollout_jsons.append(out_p)
+    valid_tps = [tp for tp in rollout_tps if tp <= n_gpus]
+    if len(valid_tps) > 1 and sum(valid_tps) <= n_gpus:
+        procs: list[tuple[int, Path, subprocess.Popen]] = []
+        gpu_cursor = 0
+        for idx, tp in enumerate(valid_tps):
+            out_p = calib_dir / f"rollout_calib_tp{tp}.json"
+            gpu_slice = ",".join(str(i) for i in range(gpu_cursor, gpu_cursor + tp))
+            gpu_cursor += tp
+            env = dict(
+                os.environ,
+                CUDA_VISIBLE_DEVICES=gpu_slice,
+                TOKENIZERS_PARALLELISM="false",
+                VLLM_PORT=str(29510 + idx * 20),
+                TORCHINDUCTOR_CACHE_DIR=str(calib_dir / f"inductor_tp{tp}"),
+            )
+            print(
+                f"[E2 Calib] Launching parallel vLLM rollout calibration TP={tp} "
+                f"(GPUs={gpu_slice}, model={model_path})...",
+                flush=True,
+            )
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(cal_script),
+                    "measure-rollout",
+                    "--model", model_path,
+                    "--tp", str(tp),
+                    "--max-model-len", "8192",
+                    "--gpu-memory-utilization", "0.80",
+                    "--max-num-seqs", "16",
+                    "--output", str(out_p),
+                ],
+                env=env,
+            )
+            procs.append((tp, out_p, proc))
+        for tp, out_p, proc in procs:
+            rc = proc.wait()
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, proc.args)
+            rollout_jsons.append(out_p)
+    else:
+        for tp in valid_tps:
+            out_p = calib_dir / f"rollout_calib_tp{tp}.json"
+            env = dict(
+                os.environ,
+                CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(tp)),
+                TOKENIZERS_PARALLELISM="false",
+            )
+            print(f"[E2 Calib] Measuring live vLLM rollout on {tp}x GPU(s) ({model_path})...", flush=True)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(cal_script),
+                    "measure-rollout",
+                    "--model", model_path,
+                    "--tp", str(tp),
+                    "--max-model-len", "8192",
+                    "--gpu-memory-utilization", "0.80",
+                    "--max-num-seqs", "16",
+                    "--output", str(out_p),
+                ],
+                env=env,
+                check=True,
+            )
+            rollout_jsons.append(out_p)
 
     eff_dp = min(train_dp, n_gpus)
     train_out = calib_dir / f"train_calib_fsdp_dp{eff_dp}.json"

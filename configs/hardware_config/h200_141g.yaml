@@ -1,0 +1,12 @@
+# ============================================================
+#   hardware_config: hardware_config/h200_141g.yaml
+#   NVIDIA H200 SXM (141 GB HBM3e, 132 SMs, NVLink 4.0)
+# ============================================================
+
+flops_peak: 9.89e+14          # 989 TFLOPS BF16 dense
+mem_bw: 4.8e+12               # 4.8 TB/s HBM3e
+mem_capacity: 1.501e+11       # 141 GiB / 150.1 GB HBM3e
+bw_intra_node: 9.0e+11        # NVLink 4.0 ~900 GB/s
+bw_inter_node: 4.0e+11        # InfiniBand NDR 400 Gb/s
+gpus_per_node: 8
+tp_comm_overhead: 3.0e-6      # ~3us
