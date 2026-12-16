@@ -18,6 +18,9 @@ export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
 export VLLM_USE_V1="${VLLM_USE_V1:-1}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/monza_triton_cache}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-/tmp/monza_inductor_cache}"
+mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" 2>/dev/null || true
 
 # Stage network/FUSE-mounted virtualenv into local exec-capable disk (/tmp by default)
 # once when sufficient free space headroom exists, avoiding remote metadata latency in
@@ -183,7 +186,7 @@ def mirror_tree(src_root: str, dst_dir: pathlib.Path, replacements: list[tuple[s
     def _copy(pair: tuple[pathlib.Path, pathlib.Path]) -> None:
         shutil.copy2(pair[0], pair[1])
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
         for _ in pool.map(_copy, files_to_copy):
             pass
 

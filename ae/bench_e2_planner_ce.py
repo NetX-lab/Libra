@@ -18,9 +18,11 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -487,72 +489,90 @@ def run_live_gpu_calibration(
     rollout_jsons: list[Path] = []
     cal_script = REPO_ROOT / "scripts" / "calibrate_cost_model.py"
     valid_tps = [tp for tp in rollout_tps if tp <= n_gpus]
-    if len(valid_tps) > 1 and sum(valid_tps) <= n_gpus:
-        procs: list[tuple[int, Path, subprocess.Popen]] = []
-        gpu_cursor = 0
-        for idx, tp in enumerate(valid_tps):
-            out_p = calib_dir / f"rollout_calib_tp{tp}.json"
-            gpu_slice = ",".join(str(i) for i in range(gpu_cursor, gpu_cursor + tp))
-            gpu_cursor += tp
-            env = dict(
-                os.environ,
-                PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
-                CUDA_VISIBLE_DEVICES=gpu_slice,
-                TOKENIZERS_PARALLELISM="false",
-                VLLM_PORT=str(29510 + idx * 20),
-                TORCHINDUCTOR_CACHE_DIR=str(calib_dir / f"inductor_tp{tp}"),
-            )
-            print(
-                f"[E2 Calib] Launching parallel vLLM rollout calibration TP={tp} "
-                f"(GPUs={gpu_slice}, model={model_path})...",
-                flush=True,
-            )
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(cal_script),
-                    "measure-rollout",
-                    "--model", model_path,
-                    "--tp", str(tp),
-                    "--max-model-len", "8192",
-                    "--gpu-memory-utilization", "0.80",
-                    "--max-num-seqs", "16",
-                    "--output", str(out_p),
-                ],
-                env=env,
-            )
-            procs.append((tp, out_p, proc))
-        for tp, out_p, proc in procs:
-            rc = proc.wait()
-            if rc != 0:
-                raise subprocess.CalledProcessError(rc, proc.args)
-            rollout_jsons.append(out_p)
-    else:
-        for tp in valid_tps:
-            out_p = calib_dir / f"rollout_calib_tp{tp}.json"
-            env = dict(
-                os.environ,
-                PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
-                CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(tp)),
-                TOKENIZERS_PARALLELISM="false",
-            )
-            print(f"[E2 Calib] Measuring live vLLM rollout on {tp}x GPU(s) ({model_path})...", flush=True)
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(cal_script),
-                    "measure-rollout",
-                    "--model", model_path,
-                    "--tp", str(tp),
-                    "--max-model-len", "8192",
-                    "--gpu-memory-utilization", "0.80",
-                    "--max-num-seqs", "16",
-                    "--output", str(out_p),
-                ],
-                env=env,
-                check=True,
-            )
-            rollout_jsons.append(out_p)
+    tmp_caches: list[Path] = []
+    try:
+        if len(valid_tps) > 1 and sum(valid_tps) <= n_gpus:
+            procs: list[tuple[int, Path, subprocess.Popen]] = []
+            gpu_cursor = 0
+            for idx, tp in enumerate(valid_tps):
+                out_p = calib_dir / f"rollout_calib_tp{tp}.json"
+                gpu_slice = ",".join(str(i) for i in range(gpu_cursor, gpu_cursor + tp))
+                gpu_cursor += tp
+                tmp_cache = Path(tempfile.gettempdir()) / f"monza_e2_calib_{os.getpid()}_tp{tp}"
+                for sub in ("vllm", "inductor", "triton"):
+                    (tmp_cache / sub).mkdir(parents=True, exist_ok=True)
+                tmp_caches.append(tmp_cache)
+                env = dict(
+                    os.environ,
+                    PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                    CUDA_VISIBLE_DEVICES=gpu_slice,
+                    TOKENIZERS_PARALLELISM="false",
+                    VLLM_PORT=str(29510 + idx * 20),
+                    VLLM_CACHE_ROOT=str(tmp_cache / "vllm"),
+                    TORCHINDUCTOR_CACHE_DIR=str(tmp_cache / "inductor"),
+                    TRITON_CACHE_DIR=str(tmp_cache / "triton"),
+                )
+                print(
+                    f"[E2 Calib] Launching parallel vLLM rollout calibration TP={tp} "
+                    f"(GPUs={gpu_slice}, model={model_path})...",
+                    flush=True,
+                )
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(cal_script),
+                        "measure-rollout",
+                        "--model", model_path,
+                        "--tp", str(tp),
+                        "--max-model-len", "8192",
+                        "--gpu-memory-utilization", "0.80",
+                        "--max-num-seqs", "16",
+                        "--output", str(out_p),
+                    ],
+                    env=env,
+                )
+                procs.append((tp, out_p, proc))
+            for tp, out_p, proc in procs:
+                rc = proc.wait()
+                if rc != 0:
+                    raise subprocess.CalledProcessError(rc, proc.args)
+                rollout_jsons.append(out_p)
+        else:
+            for tp in valid_tps:
+                out_p = calib_dir / f"rollout_calib_tp{tp}.json"
+                tmp_cache = Path(tempfile.gettempdir()) / f"monza_e2_calib_{os.getpid()}_tp{tp}"
+                for sub in ("vllm", "inductor", "triton"):
+                    (tmp_cache / sub).mkdir(parents=True, exist_ok=True)
+                tmp_caches.append(tmp_cache)
+                env = dict(
+                    os.environ,
+                    PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
+                    CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(tp)),
+                    TOKENIZERS_PARALLELISM="false",
+                    VLLM_CACHE_ROOT=str(tmp_cache / "vllm"),
+                    TORCHINDUCTOR_CACHE_DIR=str(tmp_cache / "inductor"),
+                    TRITON_CACHE_DIR=str(tmp_cache / "triton"),
+                )
+                print(f"[E2 Calib] Measuring live vLLM rollout on {tp}x GPU(s) ({model_path})...", flush=True)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(cal_script),
+                        "measure-rollout",
+                        "--model", model_path,
+                        "--tp", str(tp),
+                        "--max-model-len", "8192",
+                        "--gpu-memory-utilization", "0.80",
+                        "--max-num-seqs", "16",
+                        "--output", str(out_p),
+                    ],
+                    env=env,
+                    check=True,
+                )
+                rollout_jsons.append(out_p)
+    finally:
+        for d in tmp_caches:
+            shutil.rmtree(d, ignore_errors=True)
 
     eff_dp = min(train_dp, n_gpus)
     train_out = calib_dir / f"train_calib_fsdp_dp{eff_dp}.json"

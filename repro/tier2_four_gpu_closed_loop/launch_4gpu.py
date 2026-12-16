@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -815,7 +816,9 @@ def execute_run_plan(plan: dict[str, Any], timeout_s: float = 2400.0) -> None:
     try:
         health_urls = []
         for spec in plan["rollout_specs"]:
-            inst_cache = Path(plan["run_dir"]) / f"cache_{spec['instance_id']}"
+            inst_cache = Path(tempfile.gettempdir()) / (
+                f"monza_tier2_{os.getpid()}_{Path(plan['run_dir']).name}_{spec['instance_id']}"
+            )
             for sub in ("vllm", "inductor", "triton"):
                 (inst_cache / sub).mkdir(parents=True, exist_ok=True)
             cache_dirs.append(inst_cache)
@@ -845,10 +848,18 @@ def execute_run_plan(plan: dict[str, Any], timeout_s: float = 2400.0) -> None:
         train_spec = plan["train_spec"]
         train_log = Path(train_spec["log_path"]).open("w", encoding="utf-8")
         log_handles.append(train_log)
+        train_cache = Path(tempfile.gettempdir()) / (
+            f"monza_tier2_{os.getpid()}_{Path(plan['run_dir']).name}_train"
+        )
+        for sub in ("inductor", "triton"):
+            (train_cache / sub).mkdir(parents=True, exist_ok=True)
+        cache_dirs.append(train_cache)
         train_env = dict(
             env,
             **train_spec.get("env_overrides", {}),
             CUDA_VISIBLE_DEVICES=train_spec["cuda_visible_devices"],
+            TORCHINDUCTOR_CACHE_DIR=str(train_cache / "inductor"),
+            TRITON_CACHE_DIR=str(train_cache / "triton"),
         )
         for key in (
             "MASTER_ADDR",

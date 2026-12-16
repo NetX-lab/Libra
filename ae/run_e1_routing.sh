@@ -69,6 +69,7 @@ if [[ "$EVAL_MODE" == "vllm" ]]; then
   CMD+=(
     --launch-vllm
     --vllm-gpus "$GPUS"
+    --vllm-base-port "${VLLM_BASE_PORT:-18900}"
     --vllm-model "$MODEL"
     --vllm-tokenizer "$TOKENIZER"
   )

@@ -28,6 +28,7 @@ import inspect
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -268,6 +269,25 @@ def parse_vllm_endpoints(
     return endpoints
 
 
+def _pick_bindable_port(host: str, preferred_port: int, reserved: set[int]) -> int:
+    """Return ``preferred_port`` if bindable and unreserved, else an ephemeral free port."""
+    if preferred_port not in reserved and preferred_port > 0:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((host, preferred_port))
+                return preferred_port
+            except OSError:
+                pass
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((host, 0))
+            port = int(probe.getsockname()[1])
+        if port not in reserved:
+            return port
+
+
 class VLLMServerCluster:
     """Manage local heterogeneous ``vllm.entrypoints.openai.api_server`` processes."""
 
@@ -352,15 +372,18 @@ class VLLMServerCluster:
 
     def __enter__(self) -> VLLMServerCluster:
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        shm = Path("/dev/shm")
-        cache_base = shm if shm.is_dir() and os.access(shm, os.W_OK) else Path(tempfile.gettempdir())
+        cache_base = Path(tempfile.gettempdir())
         run_tag = f"{os.getpid()}_{int(time.time())}"
+        reserved_ports: set[int] = set()
         cursor = 0
         try:
             for idx, tp in enumerate(self.tp_layout):
                 assigned = self.gpu_ids[cursor : cursor + tp]
                 cursor += tp
                 ep_host, ep_port = self.endpoints[idx]
+                ep_port = _pick_bindable_port(ep_host, ep_port, reserved_ports)
+                reserved_ports.add(ep_port)
+                self.endpoints[idx] = (ep_host, ep_port)
                 cache_root = cache_base / f"libra_tier1_vllm_{run_tag}_inst{idx}"
                 for sub in ("vllm", "inductor", "triton"):
                     (cache_root / sub).mkdir(parents=True, exist_ok=True)
