@@ -26,13 +26,13 @@ bash ae/run_all.sh --model /path/to/Qwen3-14B --small-model /path/to/Qwen3-4B --
 
 ## Artifact Claims, Scope & `< 1 Hour` `8× H200` Time Budget
 
-In the paper (§7), full convergence trajectories were trained on a **48× NVIDIA A800 (80GB)** cluster and a **160× Ascend 910B3 (64GB)** cluster over 16–74 hours per run. For NSDI '27 Artifact Evaluation, we target **`Artifacts Available`** and **`Artifacts Functional`**: all scripts exercise Monza's real execution paths (vLLM heterogeneous serving, causality prefix-tree routing, FSDP/DP RL closed-loop training, DP resource planner + GPU Cost Evaluator calibration, Elastic Hybrid Pool non-blocking join, and CUDA KV-cache migration) within **< 1 hour on a single `8× NVIDIA H200 (141GB)` node**:
+In the paper (§7), full convergence trajectories were trained on a **48× NVIDIA A800 (80GB)** cluster and a **160× Ascend 910B3 (64GB)** cluster over 16–74 hours per run. For NSDI '27 Artifact Evaluation, we target **`Artifacts Available`** and **`Artifacts Functional`**: all scripts exercise Monza's real execution paths (vLLM heterogeneous serving, causality prefix-tree routing, distributed RL closed-loop training, DP resource planner + GPU Cost Evaluator calibration, Elastic Hybrid Pool non-blocking join, and CUDA KV-cache migration) within **< 1 hour on a single `8× NVIDIA H200 (141GB)` node**:
 
 | Step | Script / Component Exercised | Configuration | Est. `8× H200` Time |
 | :--- | :--- | :--- | ---: |
 | **Step 0** (`kick_the_tires.sh`) | Env sanity, CPU unit/integration suite (`pytest`), 0-GPU Tier-1 analytic replay | CPU only (`--strict-markers`) | **~2 min** |
 | **Step 1 (`E1`)** | Live `vLLM` heterogeneous serving (`TP=[1,1,2,4]`, `Qwen3-14B`), all 5 policies (Table 2, Fig. 8) | 64 multi-turn R2E traces on 8 GPUs | **~12 min** |
-| **Step 2 (`E2`)** | Planner DP memoization (`16..128` GPUs) + parallel live `Qwen3-14B` `vLLM` (`TP=1,2,4`) & FSDP CE calibration (Fig. 10b, Fig. 11) | Parallel `TP=1,2,4` (`7 <= 8` GPUs) + `4`-GPU FSDP | **~6 min** |
+| **Step 2 (`E2`)** | Planner DP memoization (`16..128` GPUs) + parallel live `Qwen3-14B` `vLLM` (`TP=1,2,4`) & training CE calibration (Fig. 10b, Fig. 11) | Parallel `TP=1,2,4` (`7 <= 8` GPUs) + `4`-GPU training | **~6 min** |
 | **Step 3 (`E3`)** | Live 8-GPU Elastic Hybrid Pool (`1->2->4` GPUs, `ZERO_SYNC`) + CUDA KV migration `1K..32K` (Table 3, Fig. 10a, Fig. 12) | `--steps 2` (`Qwen3-4B`) | **~3 min** |
 | **Step 4 (`E4`)** | Live 8-GPU 4-stage progressive closed-loop RL + in-place `vLLM` hot-reload (Fig. 7, Fig. 9) | `--mode 8gpu-grp --steps 2 --sync-interval 2` | **~15 min** |
 | **Total (`ae/run_all.sh`)** | **Complete live functional verification (`E1`–`E4` + tests)** | Single `8× H200 (141GB)` node | **~38 min (`< 1 h`)** |
@@ -204,7 +204,7 @@ python3 ae/plot_e4_ablation_e2e.py \
 ## Verified Reference Results (8× NVIDIA H20-3e, Live Suite)
 
 - **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`, 5 policies)**: `Bucket Scheduler (cmlfq_cost)` finishes in **101.36 s** (**946.0 tok/s**, **2.00×** speedup vs. `round_robin` at 203.04 s / 472.3 tok/s), outperforming `least_connections` (187.94 s / 510.2 tok/s, `1.08×`), `length_aware` (175.64 s / 545.9 tok/s, `1.16×`), and `la_mlfq` (140.80 s / 681.0 tok/s, `1.44×`) with **100.0%** long-tail high-TP routing rate.
-- **E2 (`Qwen3-14B`, Real GPU Calibration + Planner Scaling)**: Rollout DP memoization achieves **19.45× / 17.45× / 18.85× / 13.26×** speedup across `16 / 32 / 64 / 128` GPUs (`165.367 s -> 12.467 s` at 128 GPUs); Cost Evaluator achieves **2.36% Mean MAPE** across 39 live rollout points (`TP=1, 2, 4`) and **1.68% Mean MAPE** across 8 live FSDP (`DP=4`) training points.
+- **E2 (`Qwen3-14B`, Real GPU Calibration + Planner Scaling)**: Rollout DP memoization achieves **19.45× / 17.45× / 18.85× / 13.26×** speedup across `16 / 32 / 64 / 128` GPUs (`165.367 s -> 12.467 s` at 128 GPUs); Cost Evaluator achieves **2.36% Mean MAPE** across 39 live rollout points (`TP=1, 2, 4`) and **1.68% Mean MAPE** across 8 live `DP=4` training points.
 - **E3 (`Qwen3-4B` EHP + Live CUDA KV Migration)**: `ehp_borrow_3gpus` reduces steady step time from **8.3531 s** to **2.4683 s** (**3.384×** steady speedup, **0.5425 s** activation, `ZERO_SYNC` safety verified); CUDA KV migration (`D2H + CPU Reshard + H2D`) outperforms prefill recomputation by **13.20×** at `1K` (`4.64 ms` vs `61.19 ms`) up to **20.44×** at `32K` (`146.64 ms` vs `2996.88 ms`).
 - **E4 (8-GPU Live Closed-Loop Progressive Ablation)**: Strictly monotonic progression from `Static-Uniform (4T+4R, TP=1)` (**266.8 tok/s, 1.00×**, 262.07 s) -> `+Planner Homo (2T+6R, TP=2)` (**484.7 tok/s, 1.81×**, 144.39 s) -> `+Planner Hetero (1T+7R, TP=[1,2,4])` (**557.3 tok/s, 2.08×**, 125.78 s) -> `Monza Full (+Bucket Sched)` (**560.3 tok/s, 2.11×**, 124.11 s).
 
