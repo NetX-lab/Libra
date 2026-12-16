@@ -4,13 +4,10 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import re
 from pathlib import Path
 from typing import Any
-
-DEFAULT_REFERENCE_CSV = Path(__file__).resolve().parents[1] / "examples" / "r2e_qwen3_14b_waterlevel" / "reference-updates.csv"
 
 STAGE_LABELS = {
     "static_uniform_4t_4r_tp1": "Static-Uniform\n(4T+4R, TP=1)",
@@ -122,7 +119,7 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--grp-json", type=Path, default=None)
-    parser.add_argument("--reference-csv", type=Path, default=DEFAULT_REFERENCE_CSV)
+    parser.add_argument("--reference-csv", type=Path, default=None, help="Deprecated no-op flag retained for CLI compatibility.")
     parser.add_argument(
         "--include-intermediate",
         action="store_true",
@@ -188,20 +185,6 @@ def main() -> int:
     updates, rewards = _load_live_heldout_evals(args.run_dir)
     is_live_16gpu = bool(rewards)
     source_label = "Live 16-GPU Run (logs/eval/heldout-step-*.json)"
-
-    if not rewards and args.reference_csv and args.reference_csv.exists():
-        source_label = "16xA800 Reference Trace (Pre-recorded)"
-        with args.reference_csv.open("r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                upd = row.get("update") or row.get("step")
-                rew = row.get("heldout_reward_mean") or row.get("reward_mean") or row.get("reward")
-                if upd is not None and rew not in (None, "", "nan"):
-                    try:
-                        updates.append(int(float(upd)))
-                        rewards.append(float(rew))
-                    except ValueError:
-                        pass
 
     if rewards:
         summary_lines.append(
@@ -367,7 +350,11 @@ def main() -> int:
                 ax_l.set_xticks(sorted(all_wall_steps))
             ax_l.set_xlabel("Training Update Step")
             ax_l.set_ylabel("Cumulative Wall-Clock Time (s)")
-            ax_l.set_title("(a) 8-GPU Live Closed-Loop Time-to-Step")
+            ax_l.set_title(
+                "(a) 8-GPU Live Closed-Loop Time-to-Step"
+                if ax_r is not None
+                else "8-GPU Live Closed-Loop Time-to-Step"
+            )
             ax_l.grid(True, linestyle="--", alpha=0.35)
             ax_l.legend(fontsize=7.8, loc="best")
 

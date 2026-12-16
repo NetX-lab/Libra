@@ -190,7 +190,7 @@ python3 ae/plot_e4_ablation_e2e.py \
   --output-dir ae/outputs/e4
 ```
 
-* **Note on Data Sources**: `plot_e4_ablation_e2e.py` reads live closed-loop metrics from `grp_summary.json` (plus `steps.jsonl` per-step curves) and live held-out evaluations from `<run-dir>/logs/eval/heldout-step-*.json`; when no 16-GPU `--run-dir` eval logs exist (e.g., single-node 8-GPU mode), the 16-GPU reward subplot renders the pre-recorded reference trace `examples/r2e_qwen3_14b_waterlevel/reference-updates.csv`.
+* **Note on Data Sources**: `plot_e4_ablation_e2e.py` plots strictly live 8-GPU closed-loop metrics from `grp_summary.json` (plus `steps.jsonl` per-step curves), and renders the 16-GPU held-out reward curve only when a live 16-GPU `--run-dir` containing `logs/eval/heldout-step-*.json` is provided.
 * **Outputs**:
   * `ae/outputs/e4/grp_summary.json` & `ae/outputs/e4/e4_summary.md`
   * `ae/outputs/e4/fig7_e2e_convergence.png` / `.pdf`
