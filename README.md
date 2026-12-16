@@ -73,7 +73,7 @@ docker run --gpus all --ipc=host --net=host -it --rm \
 
 ```bash
 source /path/to/venv/bin/activate
-pip install --no-deps -e .
+pip install --no-build-isolation --no-deps -e .
 # Verify Python plotting & test dependencies:
 python -c "import torch, pytest, matplotlib; print('Env OK')"
 ```

@@ -20,7 +20,8 @@ export VLLM_USE_V1="${VLLM_USE_V1:-1}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/monza_triton_cache}"
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-/tmp/monza_inductor_cache}"
-mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" 2>/dev/null || true
+export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-/tmp/monza_pycache}"
+mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$PYTHONPYCACHEPREFIX" 2>/dev/null || true
 
 # Stage network/FUSE-mounted virtualenv into local exec-capable disk (/tmp by default)
 # once when sufficient free space headroom exists, avoiding remote metadata latency in
@@ -162,29 +163,32 @@ def _build_repls() -> list[tuple[str, str]]:
 repls = _build_repls()
 
 def mirror_tree(src_root: str, dst_dir: pathlib.Path, replacements: list[tuple[str, str]]) -> None:
-    src_path = pathlib.Path(src_root)
-    files_to_copy: list[tuple[pathlib.Path, pathlib.Path]] = []
+    files_to_copy: list[tuple[str, str, bool]] = []
     symlinks: list[tuple[pathlib.Path, str]] = []
 
-    for root, dirs, files in os.walk(src_root, followlinks=False):
-        rel = pathlib.Path(root).relative_to(src_path)
-        target_dir = dst_dir / rel
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for d in list(dirs):
-            dp = pathlib.Path(root) / d
-            if dp.is_symlink():
-                dirs.remove(d)
-                symlinks.append((target_dir / d, os.readlink(dp)))
-        for f in files:
-            sp = pathlib.Path(root) / f
-            tp = target_dir / f
-            if sp.is_symlink():
-                symlinks.append((tp, os.readlink(sp)))
-            else:
-                files_to_copy.append((sp, tp))
+    def _scan(cur_src: str, cur_dst: pathlib.Path) -> None:
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        in_bin = cur_dst.name == "bin"
+        with os.scandir(cur_src) as it:
+            for entry in it:
+                name = entry.name
+                tp = cur_dst / name
+                if entry.is_symlink():
+                    symlinks.append((tp, os.readlink(entry.path)))
+                elif entry.is_dir(follow_symlinks=False):
+                    if name == "__pycache__":
+                        continue
+                    _scan(entry.path, tp)
+                else:
+                    files_to_copy.append((entry.path, str(tp), in_bin))
 
-    def _copy(pair: tuple[pathlib.Path, pathlib.Path]) -> None:
-        shutil.copy2(pair[0], pair[1])
+    _scan(src_root, dst_dir)
+
+    def _copy(item: tuple[str, str, bool]) -> None:
+        sp, tp, is_bin = item
+        shutil.copyfile(sp, tp)
+        if is_bin:
+            os.chmod(tp, 0o755)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
         for _ in pool.map(_copy, files_to_copy):

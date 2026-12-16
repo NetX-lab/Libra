@@ -404,6 +404,8 @@ class TwoLevelNestedOptimizer:
         n_rollout_gpus: int,
         requests: list[RequestInfo],
         host_slots: list[int] | None = None,
+        *,
+        segment_cache: dict[tuple[int, int, int], tuple[float, dict]] | None = None,
     ) -> tuple[RolloutClusterConfig | None, float, dict]:
         """Solve Algorithm 1's sorted contiguous rollout partition exactly."""
         if n_rollout_gpus <= 0:
@@ -424,7 +426,8 @@ class TwoLevelNestedOptimizer:
         dp = [[{} for _ in range(length_count + 1)] for _ in range(n_rollout_gpus + 1)]
         back = {}
         dp[0][0][(0, 0, ())] = 0.0
-        segment_cache: dict[tuple[int, int, int], tuple[float, dict]] = {}
+        if segment_cache is None:
+            segment_cache = {}
         for gpus in range(1, n_rollout_gpus + 1):
             for served in range(length_count + 1):
                 for tp_index, tp in enumerate(tp_values):
@@ -493,10 +496,113 @@ class TwoLevelNestedOptimizer:
             "states": sum(len(masks) for row in dp for masks in row),
         }
 
+    def _rollout_dp_all_budgets(
+        self,
+        max_rollout_gpus: int,
+        requests: list[RequestInfo],
+        segment_cache: dict[tuple[int, int, int], tuple[float, dict]],
+    ) -> dict[int, tuple[RolloutClusterConfig | None, float, dict]]:
+        """Run unconstrained rollout DP up to ``max_rollout_gpus`` once for all prefix budgets."""
+        if max_rollout_gpus <= 0:
+            return {}
+        sorted_requests = sorted(requests, key=lambda request: request.total_length)
+        length_count = len(sorted_requests)
+        sorted_lengths = [request.total_length for request in sorted_requests]
+        tp_values = [tp for tp in self.allowed_rollout_tp if tp <= max_rollout_gpus]
+        if not tp_values:
+            return {
+                g: (None, float("inf"), {"reason": "no_feasible_tp"})
+                for g in range(1, max_rollout_gpus + 1)
+            }
+
+        dp = [[{} for _ in range(length_count + 1)] for _ in range(max_rollout_gpus + 1)]
+        back = {}
+        dp[0][0][(0, 0, ())] = 0.0
+        for gpus in range(1, max_rollout_gpus + 1):
+            for served in range(length_count + 1):
+                for tp_index, tp in enumerate(tp_values):
+                    if tp > gpus:
+                        continue
+                    for previous_served in range(served + 1):
+                        segment_key = (tp, previous_served, served)
+                        if segment_key not in segment_cache:
+                            segment_cache[segment_key] = self._instance_cost(
+                                tp, sorted_requests[previous_served:served],
+                            )
+                        instance_time = segment_cache[segment_key][0]
+                        if not math.isfinite(instance_time):
+                            continue
+                        for previous_state, previous_time in dp[gpus - tp][
+                            previous_served
+                        ].items():
+                            previous_mask, previous_count, _ = previous_state
+                            instance_count = previous_count + 1
+                            if instance_count > self.max_rollout_instances:
+                                continue
+                            mask = previous_mask | (1 << tp_index)
+                            candidate = max(previous_time, instance_time)
+                            state = (mask, instance_count, ())
+                            old = dp[gpus][served].get(state, float("inf"))
+                            if candidate < old:
+                                dp[gpus][served][state] = candidate
+                                back[(gpus, served, state)] = (
+                                    gpus - tp, previous_served, previous_state, tp,
+                                )
+
+        results_by_gpu: dict[int, tuple[RolloutClusterConfig | None, float, dict]] = {}
+        cumulative_states = len(dp[0][0])
+        for g in range(1, max_rollout_gpus + 1):
+            cumulative_states += sum(len(masks) for masks in dp[g])
+            if not any(tp <= g for tp in self.allowed_rollout_tp):
+                results_by_gpu[g] = (None, float("inf"), {"reason": "no_feasible_tp"})
+                continue
+            terminal = dp[g][length_count]
+            states = [
+                state for state in terminal
+                if not self.require_heterogeneous_rollout_tp or state[0].bit_count() > 1
+            ]
+            if not states:
+                results_by_gpu[g] = (None, float("inf"), {"reason": "no_feasible_partition"})
+                continue
+            best = min(states, key=lambda state: (terminal[state], state[1], state[0]))
+            makespan = terminal[best]
+            cursor = (g, length_count, best)
+            recovered: list[tuple[int, int, int]] = []
+            while cursor[0] > 0:
+                gpus_prev, start, previous, tp = back[cursor]
+                recovered.append((tp, start, cursor[1]))
+                cursor = (gpus_prev, start, previous)
+            recovered.reverse()
+            config = RolloutClusterConfig(
+                tp_list=sorted((tp for tp, _, _ in recovered), reverse=True)
+            )
+            results_by_gpu[g] = (
+                config,
+                makespan,
+                {
+                    "algorithm": "rollout_dp",
+                    "sorted_lengths": sorted_lengths,
+                    "segments": [
+                        {
+                            "tp": tp,
+                            "start": start,
+                            "end": end,
+                            "num_requests": end - start,
+                            "time": segment_cache[(tp, start, end)][0],
+                        }
+                        for tp, start, end in recovered
+                    ],
+                    "states": cumulative_states,
+                },
+            )
+        return results_by_gpu
+
     def evaluate_fixed_rollout_config(
         self,
         config: RolloutClusterConfig,
         requests: list[RequestInfo],
+        *,
+        segment_cost_cache: dict[tuple[int, int, int], float] | None = None,
     ) -> tuple[float, dict]:
         """Optimally assign contiguous length ranges to a fixed TP multiset."""
         tp_list = sorted(int(tp) for tp in config.tp_list)
@@ -506,7 +612,9 @@ class TwoLevelNestedOptimizer:
         request_count = len(ordered)
         dp = [[float("inf")] * (request_count + 1) for _ in range(len(tp_list) + 1)]
         back: dict[tuple[int, int], int] = {}
-        cache: dict[tuple[int, int, int], float] = {}
+        cache: dict[tuple[int, int, int], float] = (
+            {} if segment_cost_cache is None else segment_cost_cache
+        )
         dp[0][0] = 0.0
         for instance_count, tp in enumerate(tp_list, start=1):
             for served in range(request_count + 1):
@@ -584,10 +692,15 @@ class TwoLevelNestedOptimizer:
         if fixed_train_gpus > 0:
             train_budgets = [int(fixed_train_gpus)]
 
-        rollout_memo: dict[int, tuple[RolloutClusterConfig | None, float, dict]] = {}
-        for n_train in train_budgets:
-            if n_train % granularity:
-                continue
+        rollout_memo: dict[Any, tuple[RolloutClusterConfig | None, float, dict]] = {}
+        shared_segment_cache: dict[tuple[int, int, int], tuple[float, dict]] = {}
+        shared_fixed_cache: dict[tuple[int, int, int], float] = {}
+        unconstrained_dp_table: dict[int, tuple[RolloutClusterConfig | None, float, dict]] | None = None
+        train_budget_list = [b for b in train_budgets if b % granularity == 0]
+        max_unconstrained_rollout = max(
+            (n_total_gpus - b for b in train_budget_list), default=0
+        )
+        for n_train in train_budget_list:
             slots = rollout_host_slots
             if allocation_host_gpus:
                 per_node = allocation_host_gpus[0]
@@ -646,12 +759,21 @@ class TwoLevelNestedOptimizer:
                 if slots is not None and not fits_rollout_hosts(rollout_config.tp_list, slots):
                     continue
                 rollout_time, rollout_details = self.evaluate_fixed_rollout_config(
-                    rollout_config, requests
+                    rollout_config, requests, segment_cost_cache=shared_fixed_cache
                 )
+            elif slots is None:
+                if unconstrained_dp_table is None:
+                    unconstrained_dp_table = self._rollout_dp_all_budgets(
+                        max_unconstrained_rollout, requests, shared_segment_cache
+                    )
+                rollout_config, rollout_time, rollout_details = unconstrained_dp_table[n_rollout]
             else:
-                if n_rollout not in rollout_memo:
-                    rollout_memo[n_rollout] = self.rollout_dp(n_rollout, requests, slots)
-                rollout_config, rollout_time, rollout_details = rollout_memo[n_rollout]
+                memo_key = (n_rollout, tuple(slots))
+                if memo_key not in rollout_memo:
+                    rollout_memo[memo_key] = self.rollout_dp(
+                        n_rollout, requests, slots, segment_cache=shared_segment_cache
+                    )
+                rollout_config, rollout_time, rollout_details = rollout_memo[memo_key]
             if (
                 rollout_config is not None
                 and getattr(self.cost_model, "rollout_backend", "analytic")
