@@ -93,20 +93,19 @@ Both experiments evaluate Monza's production schedulers (`SchedulerFactory`, `Ca
 ### Experiment 2: Pathway 2 — Real-GPU Live vLLM Judge (`--eval-mode vllm`)
 
 - **Experimental Setup**:
-  - **Cluster Hardware**: Single-node `8 × NVIDIA H20-3e (141GB HBM3e)`.
+  - **Cluster Hardware**: Single-node `8 × NVIDIA H200 SXM (141GB HBM3e)`.
   - **Live Serving Pool**: 4 independent `vLLM 0.9.2` OpenAI API servers across `TP=[1, 1, 2, 4]`, serving `Qwen/Qwen3-14B` (`bfloat16`, `--enable-prefix-caching`, `--max-model-len 32768`, `--gpu-memory-utilization 0.85`, `--no-enable-chunked-prefill`).
   - **Judgement Protocol**: Each rollout uses session-isolated prompt tokens (`ignore_eos=True`, exact per-turn `max_tokens`); `recompute` migrations re-send accumulated context to the target TP engine. End-to-end batch makespan (`wall_makespan_s`), token throughput (`95,890` eval generated tokens / `wall_makespan_s`), migration wall time, and controller Avg/P99 latency are measured directly via wall-clock timing with **zero `RolloutCostModel` simulator in evaluation**.
 
-- **Verified Real-GPU Results**:
+- **Verified Real-GPU Results (`8 × NVIDIA H200 SXM`)**:
 
 | Policy | KV Backend | Makespan (s, Real-GPU Wall) | Speedup vs RR | Throughput (tok/s) | Long-Tail Max-TP Rate | Final TP Dist (1/2/4) | Migrations | Mig Wall (s) | Ctrl Avg/P99 (us) |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
-| `round_robin` | `recompute` | 203.266 | 1.00x | 471.8 | 0.0% | `20/10/10` | 0 | 0.000 | 40.9 / 67.4 |
-| `least_connections` | `recompute` | 188.620 | 1.08x | 508.4 | 0.0% | `10/15/15` | 0 | 0.000 | 52.0 / 69.9 |
-| `length_aware` | `recompute` | 176.131 | 1.15x | 544.4 | 50.0% | `4/20/16` | 0 | 0.000 | 49.0 / 78.4 |
-| `la_mlfq` | `recompute` | 138.577 | 1.47x | 692.0 | 100.0% | `35/0/5` | 5 | 228.442 | 29.6 / 71.9 |
-| **`cmlfq`** | `recompute` | **110.835** | **1.83x** (+83.4%) | **865.2** | 100.0% | `35/3/2` | 5 | 114.337 | 34.7 / 77.3 |
-| **`cmlfq_cost`** | `recompute` | **98.272** | **2.07x** (+106.8%) | **975.8** | 100.0% | `33/3/4` | 7 | 129.690 | 91.3 / 273.9 |
+| `round_robin` | `recompute` | 159.254 | 1.00x | 602.1 | 0.0% | `20/10/10` | 0 | 0.000 | 65.1 / 132.3 |
+| `least_connections` | `recompute` | 152.509 | 1.04x | 628.8 | 0.0% | `10/15/15` | 0 | 0.000 | 101.6 / 127.6 |
+| `length_aware` | `recompute` | 148.978 | 1.07x | 643.6 | 50.0% | `4/20/16` | 0 | 0.000 | 102.6 / 131.6 |
+| `la_mlfq` | `recompute` | 105.687 | 1.51x | 907.3 | 100.0% | `35/0/5` | 5 | 190.298 | 49.3 / 248.9 |
+| **`cmlfq_cost`** | `recompute` | **82.122** | **1.94x** (+93.9%) | **1167.7** | 100.0% | `33/3/4` | 7 | 112.558 | 571.8 / 1733.8 |
 
 ---
 

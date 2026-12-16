@@ -18,7 +18,7 @@ bash ae/kick_the_tires.sh
 # 2. Dry-run all AE pipelines & figure generation without GPUs (~2 mins)
 bash ae/run_all.sh --dry-run
 
-# 3. Full live 8× H200 functional verification suite (~38 mins, < 1 hour)
+# 3. Full live 8× H200 functional verification suite (~35 mins, < 1 hour)
 bash ae/run_all.sh --model /path/to/Qwen3-14B --small-model /path/to/Qwen3-4B --gpus 0,1,2,3,4,5,6,7
 ```
 
@@ -101,7 +101,7 @@ bash ae/kick_the_tires.sh --with-dry-runs
 
 ## 2. Detailed Instructions (Single-Node `8× H200` Live Suite, `< 1 Hour`)
 
-You can run each experiment individually below, or execute the turnkey end-to-end master runner (~38 minutes total on `8× H200`):
+You can run each experiment individually below, or execute the turnkey end-to-end master runner (~35 minutes total on `8× H200`):
 
 ```bash
 # Dry-run all AE pipelines (validates all scripts and configs without GPUs)
