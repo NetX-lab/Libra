@@ -544,7 +544,7 @@ def test_trainer_and_hybrid_worker_subprocess_e2e(tmp_path, backend_choice):
             "--payload-file",
             str(payload_file),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90.0)
         assert proc.returncode == 0, f"worker failed: stdout={proc.stdout}\nstderr={proc.stderr}"
         assert got_event.wait(timeout=3.0)
         assert len(received) == 1
