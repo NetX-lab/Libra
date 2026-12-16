@@ -119,7 +119,7 @@ def _still_owned(record):
 def stop_owned_session(proc, timeout=30.):
     """Include owned descendant sessions; a supervisor may start a new session."""
     real = any(base.__module__ == 'subprocess' and base.__name__ == 'Popen' for base in type(proc).__mro__)
-    if not real:
+    if not real or not Path('/proc').is_dir():
         from .process_lifecycle import stop_local_worker
         return stop_local_worker(proc, timeout=timeout)
     records = _owned_descendants(proc.pid)

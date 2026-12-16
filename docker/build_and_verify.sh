@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE_TAG="${IMAGE_TAG:-libra-nsdi27-ae:latest}"
+IMAGE_TAG="${IMAGE_TAG:-monza-nsdi27-ae:latest}"
 VERIFY_ONLY=0
 
 while [[ $# -gt 0 ]]; do

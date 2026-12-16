@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -24,8 +25,8 @@ def test_slurm_wrapper_passes_bound_preset_to_formal_trainer(tmp_path, monkeypat
     scontrol = tmp_path / "scontrol"
     scontrol.write_text("#!/bin/sh\nprintf '%s\\n' core tp4 tp2 tp1\n")
     scontrol.chmod(0o755)
-    srun = tmp_path / "srun"
-    srun.write_text(f"#!{sys.executable}\n" + """
+    srun_py = tmp_path / "srun.py"
+    srun_py.write_text("""
 import json, sys, time
 from pathlib import Path
 args = sys.argv[1:]
@@ -37,6 +38,8 @@ if "--node" in args:
 else:
     Path("train-argv.json").write_text(json.dumps(args))
 """)
+    srun = tmp_path / "srun"
+    srun.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(srun_py))} \"$@\"\n")
     srun.chmod(0o755)
 
     run, model, tasks = tmp_path / "run", tmp_path / "model", tmp_path / "tasks.jsonl"

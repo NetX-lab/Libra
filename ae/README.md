@@ -1,20 +1,20 @@
-# Libra — NSDI '27 Artifact Evaluation Guide
+# Monza — NSDI '27 Artifact Evaluation Guide
 
 This directory contains the self-contained Artifact Evaluation (AE) suite for the NSDI '27 paper:
 
-> **Libra: Efficient Resource Management for Agentic RL Post-Training**  
+> **Monza: Efficient Resource Management for Agentic RL Post-Training**  
 > Kaiwen Chen, Xin Tan, Jingzong Li, Zhi Zhou, Cen Li, Jiang Liu, Jie Meng, Jiazhi Jiang, Hong Xu
 
-* **Paper PDF (Accepted Version)**: Placed alongside the release archive (`ae/Libra_NSDI27_accepted.pdf`, or see [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
+* **Paper PDF (Accepted Version)**: Placed alongside the release archive (`ae/Monza_NSDI27_accepted.pdf`, or see [arXiv:2606.03077](https://arxiv.org/abs/2606.03077)).
 * **Badges Claimed**:
   1. **Artifacts Available** — Source code permanently archived via GitHub Release + Zenodo DOI (`MIT` License).
-  2. **Artifacts Functional** — Containerized environment (`docker/Dockerfile` & `docker/apptainer.def`), comprehensive documentation, a ~3-minute CPU/0-GPU kick-the-tires check (`bash ae/kick_the_tires.sh`), and a **< 1-hour (~38-minute) single-node `8× NVIDIA H200 (141GB)` live GPU suite** (`bash ae/run_all.sh`) exercising all core Libra modules end-to-end (`E1`–`E4`).
+  2. **Artifacts Functional** — Containerized environment (`docker/Dockerfile` & `docker/apptainer.def`), comprehensive documentation, a ~3-minute CPU/0-GPU kick-the-tires check (`bash ae/kick_the_tires.sh`), and a **< 1-hour (~38-minute) single-node `8× NVIDIA H200 (141GB)` live GPU suite** (`bash ae/run_all.sh`) exercising all core Monza modules end-to-end (`E1`–`E4`).
 
 ---
 
 ## Artifact Claims, Scope & `< 1 Hour` `8× H200` Time Budget
 
-In the paper (§7), full convergence trajectories were trained on a **48× NVIDIA A800 (80GB)** cluster and a **160× Ascend 910B3 (64GB)** cluster over 16–74 hours per run. For NSDI '27 Artifact Evaluation, we target **`Artifacts Available`** and **`Artifacts Functional`**: all scripts exercise Libra's real execution paths (vLLM heterogeneous serving, causality prefix-tree routing, FSDP/DP RL closed-loop training, DP resource planner + GPU Cost Evaluator calibration, Elastic Hybrid Pool non-blocking join, and CUDA KV-cache migration) within **< 1 hour on a single `8× NVIDIA H200 (141GB)` node**:
+In the paper (§7), full convergence trajectories were trained on a **48× NVIDIA A800 (80GB)** cluster and a **160× Ascend 910B3 (64GB)** cluster over 16–74 hours per run. For NSDI '27 Artifact Evaluation, we target **`Artifacts Available`** and **`Artifacts Functional`**: all scripts exercise Monza's real execution paths (vLLM heterogeneous serving, causality prefix-tree routing, FSDP/DP RL closed-loop training, DP resource planner + GPU Cost Evaluator calibration, Elastic Hybrid Pool non-blocking join, and CUDA KV-cache migration) within **< 1 hour on a single `8× NVIDIA H200 (141GB)` node**:
 
 | Step | Script / Component Exercised | Configuration | Est. `8× H200` Time |
 | :--- | :--- | :--- | ---: |
@@ -52,12 +52,12 @@ In the paper (§7), full convergence trajectories were trained on a **48× NVIDI
 
 ```bash
 # Build (or pull) the AE Docker image
-bash docker/build_and_verify.sh --tag libra-nsdi27-ae:latest
+bash docker/build_and_verify.sh --tag monza-nsdi27-ae:latest
 
 # Start an interactive GPU container
 docker run --gpus all --ipc=host --net=host -it --rm \
   -v /path/to/models:/models \
-  libra-nsdi27-ae:latest
+  monza-nsdi27-ae:latest
 ```
 
 **Option B — Existing Conda / Virtual Environment:**
@@ -65,6 +65,8 @@ docker run --gpus all --ipc=host --net=host -it --rm \
 ```bash
 source /path/to/venv/bin/activate
 pip install --no-deps -e .
+# Verify Python plotting & test dependencies:
+python -c "import torch, pytest, matplotlib; print('Env OK')"
 ```
 
 ### Step 1.2: Kick-the-Tires Smoke Test (5–20 Minutes)
@@ -84,7 +86,7 @@ bash ae/kick_the_tires.sh --with-dry-runs
 **Expected Output:**
 - All tests in `scripts/test_cpu_ci.sh` pass.
 - Tier 1 analytic replay completes in ~2s and writes `ae/outputs/kick_the_tires/tier1_analytic.json` showing `cmlfq_cost` achieving ~3.1× speedup over `round_robin`.
-- Terminal ends with `[PASS] Libra Kick-the-Tires completed successfully.`
+- Terminal ends with `[PASS] Monza Kick-the-Tires completed successfully.`
 
 ---
 
@@ -158,7 +160,7 @@ bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B --steps 2
 
 ### E4: Closed-Loop RL & 4-Stage Progressive Ablation (Fig. 7 & Fig. 9) — ~15 mins (`8× H200`, 2 steps) / ~22 mins (4 steps)
 
-Evaluates the 8-GPU 4-stage progressive ablation (`Static-Uniform 4T+4R` -> `+Planner Homo 2T+6R, TP=2` -> `+Planner Hetero 1T+7R, TP=[1,2,4]` -> `Libra Full +Bucket Sched`) in closed-loop RL (including in-place `/dev/shm` weight reload), and optionally includes multi-node 16-GPU `Qwen3-14B` Slurm scripts:
+Evaluates the 8-GPU 4-stage progressive ablation (`Static-Uniform 4T+4R` -> `+Planner Homo 2T+6R, TP=2` -> `+Planner Hetero 1T+7R, TP=[1,2,4]` -> `Monza Full +Bucket Sched`) in closed-loop RL (including in-place `/dev/shm` weight reload), and optionally includes multi-node 16-GPU `Qwen3-14B` Slurm scripts:
 
 ```bash
 # Dry-run 16-GPU placement & ablation configs (0 GPUs)
@@ -173,10 +175,9 @@ bash ae/run_e4_ablation_e2e.sh --mode 16gpu-slurm \
   --tasks /path/to/r2e-tasks.jsonl \
   --run-dir /shared/runs/ae_e4_16gpu
 
-# Re-plot Fig. 7 & Fig. 9 directly from a live run directory
+# Re-plot Fig. 7 & Fig. 9 directly from the 8-GPU outputs (and optional 16-GPU eval dir)
 python3 ae/plot_e4_ablation_e2e.py \
   --grp-json ae/outputs/e4/grp_summary.json \
-  --run-dir /shared/runs/ae_e4_16gpu \
   --output-dir ae/outputs/e4
 ```
 
@@ -189,7 +190,7 @@ python3 ae/plot_e4_ablation_e2e.py \
 - **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`, 5 policies)**: `Bucket Scheduler (cmlfq_cost)` finishes in **101.36 s** (**946.0 tok/s**, **2.00×** speedup vs. `round_robin` at 203.04 s / 472.3 tok/s), outperforming `least_connections` (187.94 s / 510.2 tok/s, `1.08×`), `length_aware` (175.64 s / 545.9 tok/s, `1.16×`), and `la_mlfq` (140.80 s / 681.0 tok/s, `1.44×`) with **100.0%** long-tail high-TP routing rate.
 - **E2 (`Qwen3-14B`, Real GPU Calibration + Planner Scaling)**: Rollout DP memoization achieves **19.45× / 17.45× / 18.85× / 13.26×** speedup across `16 / 32 / 64 / 128` GPUs (`165.367 s -> 12.467 s` at 128 GPUs); Cost Evaluator achieves **2.36% Mean MAPE** across 39 live rollout points (`TP=1, 2, 4`) and **1.68% Mean MAPE** across 8 live FSDP (`DP=4`) training points.
 - **E3 (`Qwen3-4B` EHP + Live CUDA KV Migration)**: `ehp_borrow_3gpus` reduces steady step time from **8.3531 s** to **2.4683 s** (**3.384×** steady speedup, **0.5425 s** activation, `ZERO_SYNC` safety verified); CUDA KV migration (`D2H + CPU Reshard + H2D`) outperforms prefill recomputation by **13.20×** at `1K` (`4.64 ms` vs `61.19 ms`) up to **20.44×** at `32K` (`146.64 ms` vs `2996.88 ms`).
-- **E4 (8-GPU Live Closed-Loop Progressive Ablation)**: Strictly monotonic progression from `Static-Uniform (4T+4R, TP=1)` (**266.8 tok/s, 1.00×**, 262.07 s) -> `+Planner Homo (2T+6R, TP=2)` (**484.7 tok/s, 1.81×**, 144.39 s) -> `+Planner Hetero (1T+7R, TP=[1,2,4])` (**557.3 tok/s, 2.08×**, 125.78 s) -> `Libra Full (+Bucket Sched)` (**560.3 tok/s, 2.11×**, 124.11 s).
+- **E4 (8-GPU Live Closed-Loop Progressive Ablation)**: Strictly monotonic progression from `Static-Uniform (4T+4R, TP=1)` (**266.8 tok/s, 1.00×**, 262.07 s) -> `+Planner Homo (2T+6R, TP=2)` (**484.7 tok/s, 1.81×**, 144.39 s) -> `+Planner Hetero (1T+7R, TP=[1,2,4])` (**557.3 tok/s, 2.08×**, 125.78 s) -> `Monza Full (+Bucket Sched)` (**560.3 tok/s, 2.11×**, 124.11 s).
 
 * **Outputs**:
   * `ae/outputs/e4/grp_summary.json` & `ae/outputs/e4/e4_summary.md`
@@ -203,5 +204,5 @@ python3 ae/plot_e4_ablation_e2e.py \
 To create a sanitized source archive free of local logs, `.venv`, or untracked workspace files:
 
 ```bash
-bash ae/package_for_zenodo.sh --tag HEAD --output ae/outputs/libra-nsdi27-ae.tar.gz
+bash ae/package_for_zenodo.sh --tag HEAD --output ae/outputs/monza-nsdi27-ae.tar.gz
 ```

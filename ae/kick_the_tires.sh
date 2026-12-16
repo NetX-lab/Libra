@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/ae/_env.sh"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 WITH_DRY_RUNS=0
@@ -32,13 +33,18 @@ done
 mkdir -p "$OUT_DIR"
 
 echo "============================================================"
-echo " Libra NSDI '27 AE — Kick-the-Tires Verification"
+echo " Monza NSDI '27 AE — Kick-the-Tires Verification"
 echo "============================================================"
 echo "[1/4] Checking environment & hardware visibility..."
 "$PYTHON_BIN" -c '
 import sys, torch
 print("Python:", sys.version.split()[0])
 print("PyTorch:", torch.__version__, "| CUDA available:", torch.cuda.is_available())
+try:
+    import matplotlib
+    print("Matplotlib:", matplotlib.__version__)
+except Exception:
+    print("Matplotlib: not installed in main python (pass --plot-python if plotting from separate python)")
 if torch.cuda.is_available():
     print("GPU count:", torch.cuda.device_count(), "| Device 0:", torch.cuda.get_device_name(0))
 '
@@ -71,5 +77,5 @@ else
 fi
 
 echo ""
-echo "[PASS] Libra Kick-the-Tires completed successfully."
+echo "[PASS] Monza Kick-the-Tires completed successfully."
 echo "Outputs written to: $OUT_DIR"

@@ -1,4 +1,4 @@
-# NSDI '27 Artifact Evaluation Container for Libra
+# NSDI '27 Artifact Evaluation Container for Monza
 # Target environment: CUDA 12.6+ / PyTorch 2.7.0 / vLLM 0.9.2 / Megatron-Core 0.14.0
 ARG BASE_IMAGE=nvidia/cuda:12.6.3-cudnn-devel-ubuntu22.04
 FROM ${BASE_IMAGE}
@@ -39,7 +39,7 @@ RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
     update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 && \
     python -m pip install --upgrade pip setuptools wheel
 
-WORKDIR /workspace/Libra
+WORKDIR /workspace/Monza
 
 # Copy dependency manifests first for layer caching
 COPY requirements.txt requirements-ci.txt requirements-megatron.txt pyproject.toml ./
@@ -53,16 +53,18 @@ RUN pip install --no-cache-dir \
     pip install --no-cache-dir -r requirements.txt
 
 # Copy repository source
-COPY . /workspace/Libra
+COPY . /workspace/Monza
 
-# Install Libra in editable mode without re-resolving pinned torch/vllm wheels
-RUN pip install --no-cache-dir --no-deps -e .
+# Install Monza in editable mode without re-resolving pinned torch/vllm wheels
+RUN pip install --no-cache-dir --no-deps -e . && \
+    mkdir -p /workspace/Monza/build/pypkg && \
+    ln -sfn /workspace/Monza /workspace/Monza/build/pypkg/RL_Framework
 
 # Apply Megatron-Core deferred DDP grad allocation patch if applicable
 RUN python - <<'PY'
 import pathlib, subprocess, importlib.util
 spec = importlib.util.find_spec("megatron.core")
-patch_file = pathlib.Path("/workspace/Libra/patches/mcore-defer-ddp-grad-allocation.patch")
+patch_file = pathlib.Path("/workspace/Monza/patches/mcore-defer-ddp-grad-allocation.patch")
 if spec and spec.origin and patch_file.exists():
     mcore_root = pathlib.Path(spec.origin).resolve().parents[2]
     res = subprocess.run(
@@ -79,17 +81,17 @@ if spec and spec.origin and patch_file.exists():
 PY
 
 # Pre-build native RDMA verbs & 2-SM decoupled ring host/CUDA shared objects
-RUN mkdir -p /workspace/Libra/build && \
-    gcc -O3 -fPIC -shared -o /workspace/Libra/build/libra_ibverbs.so \
-        /workspace/Libra/infra/elastic/csrc/libra_ibverbs.c -libverbs -lpthread && \
-    g++ -O3 -std=c++17 -fPIC -shared -o /workspace/Libra/build/decoupled_ring_host.so \
-        /workspace/Libra/infra/elastic/csrc/decoupled_ring_host.cpp -lpthread && \
+RUN mkdir -p /workspace/Monza/build && \
+    gcc -O3 -fPIC -shared -o /workspace/Monza/build/libra_ibverbs.so \
+        /workspace/Monza/infra/elastic/csrc/libra_ibverbs.c -libverbs -lpthread && \
+    g++ -O3 -std=c++17 -fPIC -shared -o /workspace/Monza/build/decoupled_ring_host.so \
+        /workspace/Monza/infra/elastic/csrc/decoupled_ring_host.cpp -lpthread && \
     nvcc -O3 -std=c++17 -Xcompiler -fPIC -shared \
         -gencode arch=compute_80,code=sm_80 \
         -gencode arch=compute_90,code=sm_90 \
-        -o /workspace/Libra/build/decoupled_ring_kernel.so \
-        /workspace/Libra/infra/elastic/csrc/decoupled_ring_kernel.cu -lcudart
+        -o /workspace/Monza/build/decoupled_ring_kernel.so \
+        /workspace/Monza/infra/elastic/csrc/decoupled_ring_kernel.cu -lcudart
 
-ENV PYTHONPATH=/workspace/Libra:/workspace
+ENV PYTHONPATH=/workspace/Monza/build/pypkg:/workspace/Monza:/workspace
 
 CMD ["/bin/bash"]

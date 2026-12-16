@@ -18,10 +18,10 @@ Usage:
   python repro/tier2_four_gpu_closed_loop/benchmark_ehp.py --dry-run \\
       --output-dir /tmp/ehp_dry_run
 
-  # Real 8x H20 GPU benchmark:
+  # Real 8x GPU benchmark:
   python repro/tier2_four_gpu_closed_loop/benchmark_ehp.py \\
-      --model /mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B \\
-      --output-dir /workspace/libra-tier2-eval/runs/h20_8gpu_ehp
+      --model Qwen/Qwen3-4B \\
+      --output-dir ./logs/tier2_8gpu_ehp
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ from infra.elastic.hybrid_pool import (
 from infra.elastic.rollout_lending import loan_replica_capacity
 
 DEFAULT_DATASET = REPO_ROOT / "repro" / "tier2_four_gpu_closed_loop" / "sample_data" / "dapo_math_mini.jsonl"
-DEFAULT_MODEL = "/mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B"
+DEFAULT_MODEL = "Qwen/Qwen3-4B"
 
 
 @dataclass(frozen=True)

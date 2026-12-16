@@ -1789,7 +1789,7 @@ def format_markdown_report(
     is_vllm = eval_mode == "vllm"
 
     if is_vllm:
-        title = "# Libra Tier 1 — Live vLLM Real-GPU Scheduling Replay & GRP Benchmark"
+        title = "# Monza Tier 1 — Live vLLM Real-GPU Scheduling Replay & GRP Benchmark"
         eval_desc = (
             "`live_vllm_gpu_replay` (real vLLM engines + physical GPUs; "
             "zero `RolloutCostModel` simulator in evaluation)"
@@ -1812,7 +1812,7 @@ def format_markdown_report(
         )
         table_sep = "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |"
     else:
-        title = "# Libra Tier 1 — 0-GPU Scheduling Replay & GRP Offline Benchmark"
+        title = "# Monza Tier 1 — 0-GPU Scheduling Replay & GRP Offline Benchmark"
         eval_desc = (
             "`analytic_cost_model_replay` (water-filling continuous-batching "
             "`RolloutCostModel`; zero GPU compute)"
@@ -1897,7 +1897,7 @@ def format_markdown_report(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Libra Tier 1 heterogeneous scheduling replay (0-GPU analytic or live vLLM real-GPU)"
+        description="Monza Tier 1 heterogeneous scheduling replay (0-GPU analytic or live vLLM real-GPU)"
     )
     parser.add_argument(
         "--eval-mode",

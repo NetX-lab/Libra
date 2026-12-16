@@ -124,8 +124,8 @@ def main() -> int:
         steps = list(range(1, 11))
         non_blocking = [116.6, 116.8, 121.0, 116.5, 116.7, 116.6, 121.1, 116.4, 116.9, 116.6]
         sync_join = [116.6, 116.8, 262.1, 116.5, 116.7, 116.6, 261.9, 116.4, 116.9, 116.6]
-        ax.plot(steps, non_blocking, marker="o", color="#dc2626", label="Libra-Non-Blocking (Dry-run Ref)")
-        ax.plot(steps, sync_join, marker="s", linestyle="--", color="#64748b", label="Libra-Sync-Join (Ref)")
+        ax.plot(steps, non_blocking, marker="o", color="#dc2626", label="Monza-Non-Blocking (Dry-run Ref)")
+        ax.plot(steps, sync_join, marker="s", linestyle="--", color="#64748b", label="Monza-Sync-Join (Ref)")
         ax.set_xlabel("Training Step")
         ax.set_ylabel("Step Time (s)")
         ax.set_title("E3: Non-Blocking Joining vs. Sync-Join (Dry-run Preview)")
@@ -143,7 +143,7 @@ def main() -> int:
         mig_ms = [float(r["kv_migration_ms"]) for r in kv_rows]
         rec_ms = [float(r["recompute_prefill_ms"]) for r in kv_rows]
 
-        ax2.plot(seq_lens, mig_ms, marker="o", linewidth=2.2, color="#16a34a", label="Libra KV Migration (D2H + Reshard + H2D)")
+        ax2.plot(seq_lens, mig_ms, marker="o", linewidth=2.2, color="#16a34a", label="Monza KV Migration (D2H + Reshard + H2D)")
         ax2.plot(seq_lens, rec_ms, marker="s", linewidth=2.2, linestyle="--", color="#dc2626", label="Prefill Recomputation (TP=4)")
         ax2.fill_between(
             seq_lens,

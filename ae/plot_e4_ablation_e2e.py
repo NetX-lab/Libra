@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+DEFAULT_REFERENCE_CSV = Path(__file__).resolve().parents[1] / "examples" / "r2e_qwen3_14b_waterlevel" / "reference-updates.csv"
+
 STAGE_LABELS = {
     "static_uniform_4t_4r_tp1": "Static-Uniform\n(4T+4R, TP=1)",
     "fixed_4train_4rollout_tp1": "Static-Uniform\n(4T+4R, TP=1)",
@@ -18,8 +20,8 @@ STAGE_LABELS = {
     "planner_homo_1t_7r_tp1": "+Planner (Homo)\n(1T+7R, TP=1)",
     "planner_hetero_1t_7r_kv_lc": "+Planner (Hetero)\n(1T+7R, TP=[1,2,4])",
     "planner_hetero_1t_7r_lc": "+Planner (Hetero)\n(1T+7R, TP=[1,2,4])",
-    "libra_full_1t_7r_cmlfq_cost": "Libra (Full)\n(+Bucket Sched)",
-    "grp_optimal_1train_7rollout_hetero": "Libra (Full)\n(1T+7R, TP=[1,2,4])",
+    "libra_full_1t_7r_cmlfq_cost": "Monza (Full)\n(+Bucket Sched)",
+    "grp_optimal_1train_7rollout_hetero": "Monza (Full)\n(1T+7R, TP=[1,2,4])",
 }
 
 STAGE_SHORT_LABELS = {
@@ -30,8 +32,8 @@ STAGE_SHORT_LABELS = {
     "planner_homo_1t_7r_tp1": "+Planner Homo (1T+7R, TP=1)",
     "planner_hetero_1t_7r_kv_lc": "+Planner Hetero (1T+7R, TP=[1,2,4])",
     "planner_hetero_1t_7r_lc": "+Planner Hetero (1T+7R, TP=[1,2,4])",
-    "libra_full_1t_7r_cmlfq_cost": "Libra Full (+Bucket Sched)",
-    "grp_optimal_1train_7rollout_hetero": "Libra Full (1T+7R, Hetero)",
+    "libra_full_1t_7r_cmlfq_cost": "Monza Full (+Bucket Sched)",
+    "grp_optimal_1train_7rollout_hetero": "Monza Full (1T+7R, Hetero)",
 }
 
 STAGE_COLORS = {
@@ -112,7 +114,7 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--grp-json", type=Path, default=None)
-    parser.add_argument("--reference-csv", type=Path, default=None)
+    parser.add_argument("--reference-csv", type=Path, default=DEFAULT_REFERENCE_CSV)
     parser.add_argument("--no-plot", action="store_true")
     args = parser.parse_args()
 
@@ -340,7 +342,7 @@ def main() -> int:
                 marker="o",
                 color="#dc2626" if is_live_16gpu else "#1d4ed8",
                 linewidth=2.0,
-                label=f"Libra ({source_label})",
+                label=f"Monza ({source_label})",
             )
             ax_r.set_xlabel("Training Update Step")
             ax_r.set_ylabel("Held-out Task Reward")

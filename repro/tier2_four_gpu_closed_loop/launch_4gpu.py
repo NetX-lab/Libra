@@ -26,6 +26,15 @@ def _build_pythonpath(repo_root: Path, existing: str | None) -> str:
     entries: list[str] = []
     if repo_root.name == "RL_Framework":
         entries.append(str(repo_root.parent))
+    else:
+        pypkg = repo_root / "build" / "pypkg"
+        pypkg.mkdir(parents=True, exist_ok=True)
+        link = pypkg / "RL_Framework"
+        if not link.is_symlink() or os.readlink(link) != str(repo_root):
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(repo_root)
+        entries.append(str(pypkg))
     entries.append(str(repo_root))
     if existing:
         for item in existing.split(os.pathsep):

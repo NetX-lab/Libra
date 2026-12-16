@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import statistics
@@ -25,10 +26,35 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT.parent))
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _ensure_rl_framework_importable() -> str:
+    """Ensure RL_Framework is importable even when checkout dir is named Monza/."""
+    pypkg = REPO_ROOT / "build" / "pypkg"
+    pypkg.mkdir(parents=True, exist_ok=True)
+    link = pypkg / "RL_Framework"
+    if not link.is_symlink() or os.readlink(link) != str(REPO_ROOT):
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(REPO_ROOT)
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    if str(pypkg) not in sys.path:
+        sys.path.insert(0, str(pypkg))
+    if importlib.util.find_spec("RL_Framework") is None:
+        spec = importlib.util.spec_from_file_location(
+            "RL_Framework",
+            REPO_ROOT / "__init__.py",
+            submodule_search_locations=[str(REPO_ROOT)],
+        )
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["RL_Framework"] = mod
+            spec.loader.exec_module(mod)
+    return f"{pypkg}{os.pathsep}{REPO_ROOT}"
+
+
+_RL_PYTHONPATH = _ensure_rl_framework_importable()
 
 from RL_Framework.config import HardwareConfig, ModelArchConfig
 from RL_Framework.infra.cost_model.model import (
@@ -419,6 +445,7 @@ if __name__ == "__main__":
     script_path.write_text(worker_code, encoding="utf-8")
     env = dict(
         os.environ,
+        PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
         AE_E2_MODEL=model_path,
         AE_E2_OUT=str(output_path),
         CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(dp)),
@@ -469,6 +496,7 @@ def run_live_gpu_calibration(
             gpu_cursor += tp
             env = dict(
                 os.environ,
+                PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
                 CUDA_VISIBLE_DEVICES=gpu_slice,
                 TOKENIZERS_PARALLELISM="false",
                 VLLM_PORT=str(29510 + idx * 20),
@@ -504,6 +532,7 @@ def run_live_gpu_calibration(
             out_p = calib_dir / f"rollout_calib_tp{tp}.json"
             env = dict(
                 os.environ,
+                PYTHONPATH=f"{_RL_PYTHONPATH}{os.pathsep}{os.environ.get('PYTHONPATH', '')}".rstrip(os.pathsep),
                 CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(tp)),
                 TOKENIZERS_PARALLELISM="false",
             )

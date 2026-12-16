@@ -18,10 +18,10 @@ Usage:
   python repro/tier2_four_gpu_closed_loop/benchmark_grp.py --dry-run \\
       --output-dir /tmp/grp_dry_run
 
-  # Real 8x H20 GPU benchmark:
+  # Real 8x GPU benchmark:
   python repro/tier2_four_gpu_closed_loop/benchmark_grp.py \\
-      --model /mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B \\
-      --output-dir /workspace/libra-tier2-eval/runs/h20_8gpu_grp
+      --model Qwen/Qwen3-4B \\
+      --output-dir ./logs/tier2_8gpu_grp
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ from infra.cost_model.optimizer import (
 from infra.cost_model.preflight_planner import PreflightPlanner
 from repro.tier2_four_gpu_closed_loop import launch_4gpu
 
-DEFAULT_MODEL = "/mnt/tidal-alsh-hilab/dataset/diandian/model/qwen3/Qwen3-4B"
+DEFAULT_MODEL = "Qwen/Qwen3-4B"
 DEFAULT_CONFIG = (
     REPO_ROOT / "repro" / "tier2_four_gpu_closed_loop" / "config_8gpu_qwen3_4b.yaml"
 )

@@ -3,10 +3,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/ae/_env.sh"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
-MODE="${MODE:-16gpu}"
+MODE="${MODE:-8gpu-grp}"
 DRY_RUN=0
 MODEL="${MODEL:-Qwen/Qwen3-14B}"
 TASKS="${TASKS:-}"
@@ -58,6 +59,15 @@ case "$MODE" in
     fi
     echo "[E4] Running 8-GPU ${SUITE} closed-loop benchmark (steps=${STEPS}, sync=${SYNC_INTERVAL}, dry_run=${DRY_RUN})..."
     "${CMD[@]}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[E4] Validating 16-GPU reference configuration (${CONFIG_16GPU})..."
+      "$PYTHON_BIN" -c "
+from RL_Framework.config import AsyncRLConfig
+cfg = AsyncRLConfig.from_yaml('$CONFIG_16GPU')
+assert cfg.n_total_gpus == 16, f'Expected 16-GPU config, got {cfg.n_total_gpus}'
+print('Loaded 16-GPU config OK (train:', cfg.train_gpus, 'rollout:', cfg.rollout_gpus, ')')
+"
+    fi
     ;;
   16gpu|16gpu-slurm)
     if [[ "$DRY_RUN" -eq 1 ]]; then

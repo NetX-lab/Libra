@@ -10,7 +10,9 @@ analytical preview when CUDA is unavailable.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 import statistics
 import sys
 import time
@@ -18,10 +20,27 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT.parent))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+pypkg = REPO_ROOT / "build" / "pypkg"
+pypkg.mkdir(parents=True, exist_ok=True)
+link = pypkg / "RL_Framework"
+if not link.is_symlink() or os.readlink(link) != str(REPO_ROOT):
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(REPO_ROOT)
+if str(pypkg) not in sys.path:
+    sys.path.insert(0, str(pypkg))
+if importlib.util.find_spec("RL_Framework") is None:
+    spec = importlib.util.spec_from_file_location(
+        "RL_Framework",
+        REPO_ROOT / "__init__.py",
+        submodule_search_locations=[str(REPO_ROOT)],
+    )
+    if spec is not None and spec.loader is not None:
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["RL_Framework"] = mod
+        spec.loader.exec_module(mod)
 
 from RL_Framework.config import HardwareConfig, ModelArchConfig
 from RL_Framework.infra.cost_model.model import CostModel, RequestInfo

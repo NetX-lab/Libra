@@ -66,7 +66,7 @@ python3 repro/tier2_four_gpu_closed_loop/launch_4gpu.py --dry-run
 
 Open [colab_quickstart.ipynb](colab_quickstart.ipynb) directly in Google Colab:
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NetX-lab/Libra/blob/main/repro/tier2_four_gpu_closed_loop/colab_quickstart.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/NetX-lab/Monza/blob/main/repro/tier2_four_gpu_closed_loop/colab_quickstart.ipynb)
 
 Or launch locally on any single GPU (`T4` / `L4` / `A100` / `RTX`):
 

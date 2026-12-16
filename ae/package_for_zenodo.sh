@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 REF="HEAD"
-OUT_ARCHIVE="$REPO_ROOT/ae/outputs/libra-nsdi27-ae.tar.gz"
+OUT_ARCHIVE="$REPO_ROOT/ae/outputs/monza-nsdi27-ae.tar.gz"
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -49,5 +49,5 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-git archive --format=tar.gz --prefix=Libra-NSDI27-AE/ -o "$OUT_ARCHIVE" "$REF"
+git archive --format=tar.gz --prefix=Monza-NSDI27-AE/ -o "$OUT_ARCHIVE" "$REF"
 echo "[package] Created clean Zenodo archive: $OUT_ARCHIVE ($(du -h "$OUT_ARCHIVE" | cut -f1))"

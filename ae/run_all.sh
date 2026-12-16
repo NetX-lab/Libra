@@ -3,8 +3,10 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/ae/_env.sh"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
 DRY_RUN=0
 SKIP_KICK_THE_TIRES=0
 MODEL="${MODEL:-Qwen/Qwen3-14B}"
@@ -19,6 +21,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --python)
       PYTHON_BIN="$2"
+      shift 2
+      ;;
+    --plot-python)
+      PLOT_PYTHON_BIN="$2"
       shift 2
       ;;
     --dry-run)
@@ -76,37 +82,68 @@ fi
 
 echo "=== Step 1 (E1): Causality-Guided Bucket Scheduler ==="
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e1_routing.sh" \
+  bash "$REPO_ROOT/ae/run_e1_routing.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
     --eval-mode analytic --output-dir "$OUT_DIR/e1"
 else
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e1_routing.sh" \
+  bash "$REPO_ROOT/ae/run_e1_routing.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
     --eval-mode vllm --model "$MODEL" --gpus "$GPUS" --output-dir "$OUT_DIR/e1"
 fi
 
 echo "=== Step 2 (E2): Global Resource Planner & Cost Evaluator ==="
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" --output-dir "$OUT_DIR/e2"
+  bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
+    --output-dir "$OUT_DIR/e2"
 else
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" \
+  bash "$REPO_ROOT/ae/run_e2_planner_ce.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
     --live-gpu-calibrate --model "$MODEL" --output-dir "$OUT_DIR/e2"
 fi
 
 echo "=== Step 3 (E3): Elastic Hybrid Pool & Non-Blocking Join ==="
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e3_elastic_overhead.sh" \
+  bash "$REPO_ROOT/ae/run_e3_elastic_overhead.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
     --dry-run --output-dir "$OUT_DIR/e3"
 else
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e3_elastic_overhead.sh" \
+  bash "$REPO_ROOT/ae/run_e3_elastic_overhead.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
     --model "$SMALL_MODEL" --steps "$E3_STEPS" --output-dir "$OUT_DIR/e3"
 fi
 
 echo "=== Step 4 (E4): End-to-End & Ablation ==="
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e4_ablation_e2e.sh" \
-    --mode 16gpu --dry-run --output-dir "$OUT_DIR/e4"
+  bash "$REPO_ROOT/ae/run_e4_ablation_e2e.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
+    --mode 8gpu-grp --dry-run --output-dir "$OUT_DIR/e4"
 else
-  PYTHON_BIN="$PYTHON_BIN" bash "$REPO_ROOT/ae/run_e4_ablation_e2e.sh" \
+  bash "$REPO_ROOT/ae/run_e4_ablation_e2e.sh" \
+    --python "$PYTHON_BIN" --plot-python "$PLOT_PYTHON_BIN" \
     --mode 8gpu-grp --model "$SMALL_MODEL" --steps "$E4_STEPS" --sync-interval "$E4_SYNC_INTERVAL" --output-dir "$OUT_DIR/e4"
+fi
+
+MISSING_OUTPUTS=()
+for req_file in \
+  "$OUT_DIR/e1/table2_routing.md" \
+  "$OUT_DIR/e1/fig8_routing_comparison.png" \
+  "$OUT_DIR/e2/e2_summary.md" \
+  "$OUT_DIR/e2/fig10b_planner_search_time.png" \
+  "$OUT_DIR/e2/fig11_ce_fidelity.png" \
+  "$OUT_DIR/e3/table3_ehp_breakdown.md" \
+  "$OUT_DIR/e3/fig10a_kv_migration.png" \
+  "$OUT_DIR/e3/fig12_nonblocking_join.png" \
+  "$OUT_DIR/e4/e4_summary.md" \
+  "$OUT_DIR/e4/fig7_e2e_convergence.png" \
+  "$OUT_DIR/e4/fig9_ablation_waterfall.png"; do
+  if [[ ! -s "$req_file" ]]; then
+    MISSING_OUTPUTS+=("$req_file")
+  fi
+done
+if [[ "${#MISSING_OUTPUTS[@]}" -gt 0 ]]; then
+  echo "[WARN] Missing expected AE output files (check matplotlib availability):" >&2
+  printf '  - %s\n' "${MISSING_OUTPUTS[@]}" >&2
 fi
 
 END_TS=$(date +%s)

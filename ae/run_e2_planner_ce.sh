@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+source "$REPO_ROOT/ae/_env.sh"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
@@ -75,7 +76,8 @@ if "$PLOT_PYTHON_BIN" -c "import matplotlib" >/dev/null 2>&1; then
 elif command -v python3 >/dev/null 2>&1 && python3 -c "import matplotlib" >/dev/null 2>&1; then
   python3 "$REPO_ROOT/ae/plot_e2_planner_ce.py" --input "$OUT_JSON" --output-dir "$OUT_DIR"
 else
-  echo "[E2] matplotlib not available; skipping plot rendering (JSON saved at $OUT_JSON)."
+  echo "[E2] matplotlib not available; generating e2_summary.md (--no-plot)..."
+  "$PYTHON_BIN" "$REPO_ROOT/ae/plot_e2_planner_ce.py" --input "$OUT_JSON" --output-dir "$OUT_DIR" --no-plot
 fi
 
 echo "[PASS] E2 finished. Outputs in $OUT_DIR"

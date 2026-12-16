@@ -6,3 +6,4 @@ PyYAML==6.0.2
 httpx==0.28.1
 fastapi  # Serving lifecycle endpoints share the vLLM runtime API.
 transformers==4.56.2
+matplotlib>=3.8.0,<4.0.0

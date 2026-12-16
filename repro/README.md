@@ -1,6 +1,6 @@
-# Libra Reproduction Suite
+# Monza Reproduction Suite
 
-This directory organizes Libra into **three progressive reproduction tiers** so researchers and engineers can evaluate, adopt, and extend Libra as a clean baseline without hidden cluster dependencies.
+This directory organizes Monza into **three progressive reproduction tiers** so researchers and engineers can evaluate, adopt, and extend Monza as a clean baseline without hidden cluster dependencies.
 
 | Tier | Goal | Hardware Requirement | Runtime | Status |
 | :--- | :--- | :--- | :--- | :--- |
@@ -63,7 +63,7 @@ See [tier1_zero_gpu_replay/README.md](tier1_zero_gpu_replay/README.md) for workl
 
 ## Experimental Setup & Verified Results
 
-Both experiments evaluate Libra's production schedulers (`SchedulerFactory`, `CausalPrefixTree`, `CMLFQOfflineProfiler`) over the same 64-trajectory multi-turn agentic trace ([r2e_agentic_trace.jsonl](tier1_zero_gpu_replay/sample_traces/r2e_agentic_trace.jsonl)): **24 warmup** trajectories (`r2e_task_00..11`) and **40 unseen evaluation** trajectories (`r2e_task_12..31`, prompt tokens `1050–2230`, peak context `<= 23,350 <= 32,768`, `95,890` total eval generated tokens across `33 short_clean`, `2 short_recover`, `3 medium`, `1 long_unambig`, and `1` bimodal `long_cascading` rollouts).
+Both experiments evaluate Monza's production schedulers (`SchedulerFactory`, `CausalPrefixTree`, `CMLFQOfflineProfiler`) over the same 64-trajectory multi-turn agentic trace ([r2e_agentic_trace.jsonl](tier1_zero_gpu_replay/sample_traces/r2e_agentic_trace.jsonl)): **24 warmup** trajectories (`r2e_task_00..11`) and **40 unseen evaluation** trajectories (`r2e_task_12..31`, prompt tokens `1050–2230`, peak context `<= 23,350 <= 32,768`, `95,890` total eval generated tokens across `33 short_clean`, `2 short_recover`, `3 medium`, `1 long_unambig`, and `1` bimodal `long_cascading` rollouts).
 
 ### Experiment 1: Pathway 1 — 0-GPU CPU Analytic Cost-Model Replay (`--eval-mode analytic`)
 

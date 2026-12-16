@@ -65,7 +65,7 @@ def main() -> int:
     x = range(len(gpus))
     w = 0.36
     b1 = ax.bar([i - w / 2 for i in x], without_memo, width=w, label="Without Memo", color="#94a3b8", edgecolor="#1e293b")
-    b2 = ax.bar([i + w / 2 for i in x], with_memo, width=w, label="With Memo (Libra)", color="#16a34a", edgecolor="#1e293b")
+    b2 = ax.bar([i + w / 2 for i in x], with_memo, width=w, label="With Memo (Monza)", color="#16a34a", edgecolor="#1e293b")
     ax.set_xticks(list(x))
     ax.set_xticklabels([f"{g} GPUs" for g in gpus])
     ax.set_xlabel("Cluster Scale (Total GPUs)")

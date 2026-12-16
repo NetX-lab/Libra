@@ -1,6 +1,6 @@
 # Tier 1 — Scheduling Replay (0-GPU Analytic & Real-GPU Live vLLM) & GRP Offline Benchmark
 
-Tier 1 supports two evaluation pathways using Libra's real production schedulers (`SchedulerFactory`), `CausalPrefixTree`, and `GlobalResourcePlanner`:
+Tier 1 supports two evaluation pathways using Monza's real production schedulers (`SchedulerFactory`), `CausalPrefixTree`, and `GlobalResourcePlanner`:
 
 1. **Pathway 1 (`--eval-mode analytic`, default 0-GPU)**: Runs completely on CPU (**0 GPUs required**) in a couple of seconds using `RolloutCostModel`. Because `cmlfq_cost` and the analytic evaluator both rely on `RolloutCostModel` assumptions, Pathway 1 is intended for fast 0-GPU control-plane verification rather than final physical-GPU claims.
 2. **Pathway 2 (`--eval-mode vllm`, Real-GPU Live vLLM Judge)**: Eliminates the simulator circular dependency by dispatching the exact same trace turns and scheduler decisions to live heterogeneous vLLM servers on physical GPUs and measuring real wall-clock makespan and token throughput (`tok/s`).
@@ -137,4 +137,4 @@ python repro/tier1_zero_gpu_replay/run_replay.py --trace logs/history_run1.jsonl
 
 - **`evaluation_mode: "analytic_cost_model_replay"`**: Rollout step makespans, migration recompute/transfer costs, and GRP plan `T_train` / `T_rollout` / `T_global` are **analytic cost-model estimates** (`RolloutCostModel` & `HybridSimulatorCostModel`), not physical GPU wall-clock measurements.
 - **`evaluation_mode: "live_vllm_gpu_replay"`**: Rollout batch makespans (`wall_makespan_s`), token throughput (`throughput_tok_per_s`), and migrated turn timings are **measured wall-clock timings from real vLLM servers on physical GPUs**, with zero `RolloutCostModel` evaluation in scoring.
-- **`Ctrl Avg/P99 (us)` & `GRP Solve Time`**: Directly measured CPU wall-clock execution time of Libra's scheduling and planning controllers (`time.perf_counter_ns()`).
+- **`Ctrl Avg/P99 (us)` & `GRP Solve Time`**: Directly measured CPU wall-clock execution time of Monza's scheduling and planning controllers (`time.perf_counter_ns()`).
