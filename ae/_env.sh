@@ -13,3 +13,8 @@ if [ ! -L "$_AE_REPO_ROOT/build/pypkg/RL_Framework" ] || [ "$(readlink "$_AE_REP
   ln -sfn "$_AE_REPO_ROOT" "$_AE_REPO_ROOT/build/pypkg/RL_Framework"
 fi
 export PYTHONPATH="$_AE_REPO_ROOT/build/pypkg:$_AE_REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
+export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
+export VLLM_USE_V1="${VLLM_USE_V1:-1}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
