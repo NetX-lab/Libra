@@ -167,13 +167,19 @@ ABLATION_4STAGE_ALLOCATIONS: tuple[GRPAllocationSpec, ...] = (
         ),
         policy="cmlfq_cost",
         prefix_affinity=False,
-        description="Libra (+Bucket Scheduler): 1 Train (GPU 0) / TP=[1,2,4] Rollout (GPUs 1-7), cmlfq_cost",
+        description="Monza: 1 Train (GPU 0) / TP=[1,2,4] Rollout (GPUs 1-7), cmlfq_cost",
     ),
+)
+
+E2E_2WAY_ALLOCATIONS: tuple[GRPAllocationSpec, ...] = (
+    ABLATION_4STAGE_ALLOCATIONS[0],
+    ABLATION_4STAGE_ALLOCATIONS[3],
 )
 
 SUITE_MAP: dict[str, tuple[GRPAllocationSpec, ...]] = {
     "grp3": GRP_ALLOCATIONS,
     "ablation4": ABLATION_4STAGE_ALLOCATIONS,
+    "e2e2": E2E_2WAY_ALLOCATIONS,
 }
 
 
@@ -695,7 +701,7 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=None)
     parser.add_argument("--timeout-s", type=float, default=2400.0)
     parser.add_argument("--python-bin", default=None)
-    parser.add_argument("--suite", choices=("grp3", "ablation4"), default="grp3")
+    parser.add_argument("--suite", choices=("grp3", "ablation4", "e2e2"), default="grp3")
     parser.add_argument("--multi-gpu-train", action="store_true")
     parser.add_argument("--plans", nargs="*", default=None)
     parser.add_argument("--force", action="store_true")

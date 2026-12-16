@@ -20,8 +20,8 @@ STAGE_LABELS = {
     "planner_homo_1t_7r_tp1": "+Planner (Homo)\n(1T+7R, TP=1)",
     "planner_hetero_1t_7r_kv_lc": "+Planner (Hetero)\n(1T+7R, TP=[1,2,4])",
     "planner_hetero_1t_7r_lc": "+Planner (Hetero)\n(1T+7R, TP=[1,2,4])",
-    "libra_full_1t_7r_cmlfq_cost": "Monza (Full)\n(+Bucket Sched)",
-    "grp_optimal_1train_7rollout_hetero": "Monza (Full)\n(1T+7R, TP=[1,2,4])",
+    "libra_full_1t_7r_cmlfq_cost": "Monza\n(1T+7R, TP=[1,2,4])",
+    "grp_optimal_1train_7rollout_hetero": "Monza\n(1T+7R, TP=[1,2,4])",
 }
 
 STAGE_SHORT_LABELS = {
@@ -32,8 +32,16 @@ STAGE_SHORT_LABELS = {
     "planner_homo_1t_7r_tp1": "+Planner Homo (1T+7R, TP=1)",
     "planner_hetero_1t_7r_kv_lc": "+Planner Hetero (1T+7R, TP=[1,2,4])",
     "planner_hetero_1t_7r_lc": "+Planner Hetero (1T+7R, TP=[1,2,4])",
-    "libra_full_1t_7r_cmlfq_cost": "Monza Full (+Bucket Sched)",
-    "grp_optimal_1train_7rollout_hetero": "Monza Full (1T+7R, Hetero)",
+    "libra_full_1t_7r_cmlfq_cost": "Monza (1T+7R, TP=[1,2,4])",
+    "grp_optimal_1train_7rollout_hetero": "Monza (1T+7R, TP=[1,2,4])",
+}
+
+INTERMEDIATE_STAGE_KEYS = {
+    "planner_homo_2t_6r_tp2",
+    "planner_homo_1t_7r_tp1",
+    "planner_hetero_1t_7r_kv_lc",
+    "planner_hetero_1t_7r_lc",
+    "fixed_2train_6rollout_tp2",
 }
 
 STAGE_COLORS = {
@@ -115,11 +123,16 @@ def main() -> int:
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--grp-json", type=Path, default=None)
     parser.add_argument("--reference-csv", type=Path, default=DEFAULT_REFERENCE_CSV)
+    parser.add_argument(
+        "--include-intermediate",
+        action="store_true",
+        help="Include intermediate planner ablation stages in addition to Static-Uniform vs Monza.",
+    )
     parser.add_argument("--no-plot", action="store_true")
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    summary_lines = ["# E4: End-to-End & Progressive Ablation Summary (Fig. 7 & Fig. 9)", ""]
+    summary_lines = ["# E4: End-to-End Closed-Loop RL Summary (Fig. 7 & Fig. 9)", ""]
 
     grp_exec: dict[str, Any] = {}
     grp_phase1: dict[str, Any] = {}
@@ -128,9 +141,15 @@ def main() -> int:
         grp_exec = grp_data.get("phase2_execution_results", {}) or {}
         grp_phase1 = (grp_data.get("phase1_preflight_planning", {}) or {}).get("plan_evaluations", {}) or {}
 
+    if not args.include_intermediate:
+        if grp_exec:
+            grp_exec = {k: v for k, v in grp_exec.items() if k not in INTERMEDIATE_STAGE_KEYS}
+        if grp_phase1:
+            grp_phase1 = {k: v for k, v in grp_phase1.items() if k not in INTERMEDIATE_STAGE_KEYS}
+
     if grp_exec:
         summary_lines.extend([
-            "## Live 8-GPU Closed-Loop Progressive Ablation",
+            "## Live 8-GPU End-to-End Closed-Loop Comparison",
             "",
             "| Stage / Plan | Train / Rollout GPUs | TP Layout | Policy | Wall Time (s) | Avg Step (s) | Throughput (tok/s) | Speedup |",
             "| :--- | :---: | :---: | :--- | ---: | ---: | ---: | ---: |",
@@ -243,12 +262,21 @@ def main() -> int:
             else:
                 fig, bar_ax = plt.subplots(figsize=(6.8, 4.3))
 
-            bars = bar_ax.bar(range(len(names)), throughputs, color=colors, edgecolor="#1e293b", linewidth=0.8)
+            bar_width = 0.48 if len(names) == 2 else 0.72
+            bars = bar_ax.bar(range(len(names)), throughputs, width=bar_width, color=colors, edgecolor="#1e293b", linewidth=0.8)
             bar_ax.set_xticks(range(len(names)))
-            bar_ax.set_xticklabels(labels, rotation=12, ha="right", fontsize=8.3)
+            if len(names) == 2:
+                bar_ax.set_xticklabels(labels, rotation=0, ha="center", fontsize=8.8)
+            else:
+                bar_ax.set_xticklabels(labels, rotation=12, ha="right", fontsize=8.3)
             bar_ax.set_ylabel("Average Throughput (tokens/s)")
             panel_prefix = "(b) " if has_per_step else ""
-            bar_ax.set_title(f"{panel_prefix}Progressive Ablation Waterfall (8-GPU Live)")
+            bar_title = (
+                "End-to-End Throughput Comparison (8-GPU Live)"
+                if len(names) == 2
+                else "Progressive Ablation Waterfall (8-GPU Live)"
+            )
+            bar_ax.set_title(f"{panel_prefix}{bar_title}")
             bar_ax.grid(axis="y", linestyle="--", alpha=0.35)
             ymax = max(throughputs) if throughputs else 1.0
             bar_ax.set_ylim(0, ymax * 1.24)
@@ -267,15 +295,23 @@ def main() -> int:
                     fontweight="bold" if idx == len(names) - 1 else "normal",
                 )
         else:
-            # Dry-run Phase-1 analytical ablation waterfall
+            # Dry-run Phase-1 analytical preview
             pred_t = [float(grp_phase1[k].get("predicted_t_global_s") or 1.0) for k in names]
             pred_spd = [float(grp_phase1[k].get("predicted_speedup_vs_4train_4rollout") or 1.0) for k in names]
             fig, bar_ax = plt.subplots(figsize=(6.8, 4.2))
-            bars = bar_ax.bar(range(len(names)), pred_spd, color=colors, edgecolor="#1e293b")
+            bar_width = 0.48 if len(names) == 2 else 0.72
+            bars = bar_ax.bar(range(len(names)), pred_spd, width=bar_width, color=colors, edgecolor="#1e293b")
             bar_ax.set_xticks(range(len(names)))
-            bar_ax.set_xticklabels(labels, rotation=12, ha="right", fontsize=8.3)
+            if len(names) == 2:
+                bar_ax.set_xticklabels(labels, rotation=0, ha="center", fontsize=8.8)
+            else:
+                bar_ax.set_xticklabels(labels, rotation=12, ha="right", fontsize=8.3)
             bar_ax.set_ylabel("Predicted Step Speedup (x)")
-            bar_ax.set_title("E4: GRP Preflight Ablation Preview (Dry-Run Cost Model)")
+            bar_ax.set_title(
+                "E4: End-to-End Preflight Speedup Preview (Dry-Run Cost Model)"
+                if len(names) == 2
+                else "E4: GRP Preflight Ablation Preview (Dry-Run Cost Model)"
+            )
             bar_ax.grid(axis="y", linestyle="--", alpha=0.35)
             ymax = max(pred_spd) if pred_spd else 1.0
             bar_ax.set_ylim(0, ymax * 1.22)

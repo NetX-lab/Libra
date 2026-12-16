@@ -15,7 +15,7 @@ RUN_DIR="${RUN_DIR:-$REPO_ROOT/ae/outputs/e4/run}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/ae/outputs/e4}"
 STEPS="${STEPS:-4}"
 SYNC_INTERVAL="${SYNC_INTERVAL:-2}"
-SUITE="${SUITE:-ablation4}"
+SUITE="${SUITE:-e2e2}"
 DEFAULT_16GPU_CFG="$REPO_ROOT/configs/r2e_qwen3_14b_16gpu_waterlevel.yaml"
 if [[ ! -f "$DEFAULT_16GPU_CFG" ]]; then
   DEFAULT_16GPU_CFG="$REPO_ROOT/configs/r2e_qwen3_14b_16gpu.yaml"

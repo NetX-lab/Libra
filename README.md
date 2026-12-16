@@ -34,8 +34,8 @@ In the paper (§7), full convergence trajectories were trained on a **48× NVIDI
 | **Step 1 (`E1`)** | Live `vLLM` heterogeneous serving (`TP=[1,1,2,4]`, `Qwen3-14B`), all 5 policies (Table 2, Fig. 8) | 64 multi-turn R2E traces on 8 GPUs | **~12 min** |
 | **Step 2 (`E2`)** | Planner DP memoization (`16..128` GPUs) + live `Qwen3-14B` rollout (`vLLM TP=1,2,4`) & training (`DP=4`) CE calibration (Fig. 10b, Fig. 11) | Parallel `TP=1,2,4` (`7 <= 8` GPUs) + `4`-GPU training | **~6 min** |
 | **Step 3 (`E3`)** | Live 8-GPU Elastic Hybrid Pool (`1->2->4` GPUs, `ZERO_SYNC`) + CUDA KV migration `1K..32K` (Table 3, Fig. 10a, Fig. 12) | `--steps 2` (`Qwen3-4B`) | **~3 min** |
-| **Step 4 (`E4`)** | Live 8-GPU 4-stage progressive closed-loop RL + in-place `vLLM` hot-reload (Fig. 7, Fig. 9) | `--mode 8gpu-grp --steps 2 --sync-interval 2` | **~15 min** |
-| **Total (`ae/run_all.sh`)** | **Complete live functional verification (`E1`–`E4` + tests)** | Single `8× H200 (141GB)` node | **~38 min (`< 1 h`)** |
+| **Step 4 (`E4`)** | Live 8-GPU end-to-end closed-loop RL (`Static-Uniform` vs `Monza`) + in-place `vLLM` hot-reload (Fig. 7, Fig. 9) | `--mode 8gpu-grp --steps 2 --sync-interval 2` | **~10 min** |
+| **Total (`ae/run_all.sh`)** | **Complete live functional verification (`E1`–`E4` + tests)** | Single `8× H200 (141GB)` node | **~35 min (`< 1 h`)** |
 
 ---
 
@@ -167,15 +167,15 @@ bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B --steps 2
   * `ae/outputs/e3/table3_ehp_breakdown.md`
   * `ae/outputs/e3/fig10a_kv_migration.png` / `.pdf` & `ae/outputs/e3/fig12_nonblocking_join.png` / `.pdf`
 
-### E4: Closed-Loop RL & 4-Stage Progressive Ablation (Fig. 7 & Fig. 9) — ~15 mins (`8× H200`, 2 steps) / ~22 mins (4 steps)
+### E4: End-to-End Closed-Loop RL Comparison (Fig. 7 & Fig. 9) — ~10 mins (`8× H200`, 2 steps)
 
-Evaluates the 8-GPU 4-stage progressive ablation (`Static-Uniform 4T+4R` -> `+Planner Homo 2T+6R, TP=2` -> `+Planner Hetero 1T+7R, TP=[1,2,4]` -> `Monza Full +Bucket Sched`) in closed-loop RL (including in-place `/dev/shm` weight reload), and optionally includes multi-node 16-GPU `Qwen3-14B` Slurm scripts:
+Evaluates the 8-GPU end-to-end closed-loop RL comparison (`Static-Uniform 4T+4R, TP=1` vs `Monza 1T+7R, TP=[1,2,4]` with causality-guided bucket scheduling and in-place `/dev/shm` weight reload), and optionally includes multi-node 16-GPU `Qwen3-14B` Slurm scripts:
 
 ```bash
-# Dry-run 16-GPU placement & ablation configs (0 GPUs)
+# Dry-run 16-GPU placement & E2E configs (0 GPUs)
 bash ae/run_e4_ablation_e2e.sh --mode 16gpu --dry-run
 
-# Run 8-GPU 4-stage GRP closed-loop progressive ablation (~15 mins on 8x H200)
+# Run 8-GPU E2E closed-loop comparison (~10 mins on 8x H200)
 bash ae/run_e4_ablation_e2e.sh --mode 8gpu-grp --model /path/to/Qwen3-4B --steps 2 --sync-interval 2
 
 # Optional: Run 16-GPU Qwen3-14B end-to-end R2E-Gym (Slurm 4x4 or 2x8 cluster)
@@ -198,12 +198,12 @@ python3 ae/plot_e4_ablation_e2e.py \
 
 ---
 
-## Verified Reference Results (8× NVIDIA H20-3e, Live Suite)
+## Verified Reference Results (`8× NVIDIA H200 SXM 141GB`, Live Suite)
 
-- **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`, 5 policies)**: `Bucket Scheduler (cmlfq_cost)` finishes in **101.36 s** (**946.0 tok/s**, **2.00×** speedup vs. `round_robin` at 203.04 s / 472.3 tok/s), outperforming `least_connections` (187.94 s / 510.2 tok/s, `1.08×`), `length_aware` (175.64 s / 545.9 tok/s, `1.16×`), and `la_mlfq` (140.80 s / 681.0 tok/s, `1.44×`) with **100.0%** long-tail high-TP routing rate.
-- **E2 (`Qwen3-14B`, Real GPU Calibration + Planner Scaling)**: Rollout DP memoization achieves **19.45× / 17.45× / 18.85× / 13.26×** speedup across `16 / 32 / 64 / 128` GPUs (`165.367 s -> 12.467 s` at 128 GPUs); Cost Evaluator achieves **2.36% Mean MAPE** across 39 live rollout points (`TP=1, 2, 4`) and **1.68% Mean MAPE** across 8 live `DP=4` training points.
-- **E3 (`Qwen3-4B` EHP + Live CUDA KV Migration)**: `ehp_borrow_3gpus` reduces steady step time from **8.3531 s** to **2.4683 s** (**3.384×** steady speedup, **0.5425 s** activation, `ZERO_SYNC` safety verified); CUDA KV migration (`D2H + CPU Reshard + H2D`) outperforms prefill recomputation by **13.20×** at `1K` (`4.64 ms` vs `61.19 ms`) up to **20.44×** at `32K` (`146.64 ms` vs `2996.88 ms`).
-- **E4 (8-GPU Live Closed-Loop Progressive Ablation)**: Strictly monotonic progression from `Static-Uniform (4T+4R, TP=1)` (**266.8 tok/s, 1.00×**, 262.07 s) -> `+Planner Homo (2T+6R, TP=2)` (**484.7 tok/s, 1.81×**, 144.39 s) -> `+Planner Hetero (1T+7R, TP=[1,2,4])` (**557.3 tok/s, 2.08×**, 125.78 s) -> `Monza Full (+Bucket Sched)` (**560.3 tok/s, 2.11×**, 124.11 s).
+- **E1 (`Qwen3-14B`, `TP=[1,1,2,4]` live `vLLM 0.9.2`, 5 policies)**: `Bucket Scheduler (cmlfq_cost)` finishes in **82.12 s** (**1167.7 tok/s**, **1.94×** speedup vs. `round_robin` at 159.25 s / 602.1 tok/s), outperforming `least_connections` (152.51 s / 628.8 tok/s, `1.04×`), `length_aware` (148.98 s / 643.6 tok/s, `1.07×`), and `la_mlfq` (105.69 s / 907.3 tok/s, `1.51×`) with **100.0%** long-tail high-TP routing rate.
+- **E2 (`Qwen3-14B`, Real GPU Calibration + Planner Scaling)**: Rollout DP memoization achieves **16.77× / 26.45× / 40.49× / 33.15×** speedup across `16 / 32 / 64 / 128` GPUs (`44.946 s -> 1.356 s` at 128 GPUs); Cost Evaluator achieves **8.25% Mean MAPE** across 39 live rollout points (`TP=1, 2, 4`) and **2.02% Mean MAPE** across 8 live `DP=4` training points.
+- **E3 (`Qwen3-4B` EHP + Live CUDA KV Migration)**: `ehp_borrow_1gpu` reduces steady step time from **3.1762 s** to **1.7329 s** (**1.833×** speedup, **0.2323 s** activation) and `ehp_borrow_3gpus` reaches **1.8151 s** (**1.750×**, `ZERO_SYNC` safety verified); CUDA KV migration (`D2H + CPU Reshard + H2D`) outperforms prefill recomputation by **2.97×** at `1K` (`5.51 ms` vs `16.34 ms`) up to **4.40×** at `32K` (`170.70 ms` vs `751.39 ms`).
+- **E4 (8-GPU Live Closed-Loop E2E Comparison)**: `Static-Uniform (4T+4R, TP=1)` (**254.7 tok/s, 1.00×**, 137.56 s) -> `Monza (1T+7R, TP=[1,2,4])` (**499.0 tok/s, 1.97×** speedup, 69.96 s, **-49.1%** wall time, live in-place `vLLM` reload verified).
 
 ---
 
