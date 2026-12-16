@@ -23,7 +23,7 @@ cmake==3.26.4
 
 # Dataset handling
 datasets>=2.18.0,<3.0.0
-pyarrow>=15.0.0
+pyarrow>=15.0.0,<20.0.0
 
 # GPU monitoring
 pynvml>=11.5.0
