@@ -19,28 +19,34 @@ export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
 export VLLM_USE_V1="${VLLM_USE_V1:-1}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 
-# Stage network/FUSE-mounted virtualenv into local /dev/shm RAM disk once when
-# sufficient /dev/shm headroom exists, avoiding remote metadata latency in
+# Stage network/FUSE-mounted virtualenv into local exec-capable disk (/tmp by default)
+# once when sufficient free space headroom exists, avoiding remote metadata latency in
 # multi-process pytest / vLLM / torchrun runs.
-_stage_net_venv_to_shm() {
-  [ "${MONZA_DISABLE_SHM_STAGE:-0}" != "1" ] || return 0
+_stage_net_venv_to_local() {
+  [ "${MONZA_DISABLE_LOCAL_STAGE:-0}" != "1" ] || return 0
   [ -n "${VIRTUAL_ENV:-}" ] && [ -d "${VIRTUAL_ENV:-}" ] || return 0
-  local shm_root="${MONZA_SHM_ROOT:-/dev/shm/monza_shm_env}"
+  local local_root="${MONZA_LOCAL_ENV_ROOT:-/tmp/monza_local_env}"
+  local local_parent
+  local_parent="$(dirname "$local_root")"
   case "$VIRTUAL_ENV" in
-    "${shm_root}"*) return 0 ;;
+    "${local_root}"*) return 0 ;;
   esac
 
-  if [ "${MONZA_FORCE_SHM_STAGE:-0}" != "1" ]; then
-    [ -d /dev/shm ] && [ -w /dev/shm ] || return 0
-    local fs_type
-    fs_type="$(df -PT "$VIRTUAL_ENV" 2>/dev/null | awk 'NR==2 {print $2}' || true)"
-    case "$fs_type" in
+  if [ "${MONZA_FORCE_LOCAL_STAGE:-0}" != "1" ]; then
+    [ -d "$local_parent" ] && [ -w "$local_parent" ] || return 0
+    local src_fs dst_fs
+    src_fs="$(df -PT "$VIRTUAL_ENV" 2>/dev/null | awk 'NR==2 {print $2}' || true)"
+    case "$src_fs" in
       fuse*|nfs*|cifs*|9p*|lustre*) ;;
       *) return 0 ;;
     esac
-    local shm_avail_kb
-    shm_avail_kb="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
-    [ "${shm_avail_kb:-0}" -ge 26214400 ] || return 0
+    dst_fs="$(df -PT "$local_parent" 2>/dev/null | awk 'NR==2 {print $2}' || true)"
+    case "$dst_fs" in
+      fuse*|nfs*|cifs*|9p*|lustre*) return 0 ;;
+    esac
+    local local_avail_kb
+    local_avail_kb="$(df -Pk "$local_parent" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+    [ "${local_avail_kb:-0}" -ge 20971520 ] || return 0
   fi
 
   local orig_venv="$VIRTUAL_ENV"
@@ -48,37 +54,106 @@ _stage_net_venv_to_shm() {
   [ -x "$orig_py_bin" ] || orig_py_bin="${orig_venv}/bin/python"
   [ -x "$orig_py_bin" ] || return 0
 
-  local ready_file="${shm_root}/.ready"
+  local ready_file="${local_root}/.ready"
   local ready_src=""
   if [ -f "$ready_file" ]; then
     ready_src="$(cat "$ready_file" 2>/dev/null || true)"
   fi
 
-  if [ "$ready_src" != "$orig_venv" ] || [ ! -x "${shm_root}/venv/bin/python3" ]; then
-    echo "[ae/_env] Staging network virtualenv (${orig_venv}) into ${shm_root}..." >&2
-    rm -rf "${shm_root}.tmp" "$shm_root" 2>/dev/null || true
-    if "$orig_py_bin" - "$orig_venv" "${shm_root}.tmp" <<'PY'
+  if [ "$ready_src" != "$orig_venv" ] || [ ! -x "${local_root}/venv/bin/python3" ]; then
+    echo "[ae/_env] Staging network virtualenv (${orig_venv}) into ${local_root}..." >&2
+    rm -rf "${local_root}.tmp" "$local_root" 2>/dev/null || true
+    mkdir -p "$local_parent"
+
+    local staged_ok=0
+    local cache_tar
+    cache_tar="$(dirname "$orig_venv")/.monza_local_env.tar"
+    if [ "${MONZA_IGNORE_ENV_TAR:-0}" != "1" ] && [ "$local_root" = "/tmp/monza_local_env" ] && [ -f "$cache_tar" ]; then
+      mkdir -p "${local_root}.tmp"
+      if tar -xf "$cache_tar" -C "${local_root}.tmp" 2>/dev/null; then
+        "$orig_py_bin" - "$orig_venv" "${local_root}.tmp/venv" <<'PY' || true
+import glob
+import os
+import shutil
+import sys
+
+src_venv, dst_venv = sys.argv[1], sys.argv[2]
+for dst_sp in glob.glob(os.path.join(dst_venv, "lib", "python*", "site-packages")):
+    rel_sp = os.path.relpath(dst_sp, dst_venv)
+    src_sp = os.path.join(src_venv, rel_sp)
+    if not os.path.isdir(src_sp):
+        continue
+    for pat in ("*.pth", "*editable*"):
+        for src_item in glob.glob(os.path.join(src_sp, pat)):
+            dst_item = os.path.join(dst_sp, os.path.basename(src_item))
+            if os.path.isdir(src_item) and not os.path.islink(src_item):
+                shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
+            elif not os.path.islink(src_item):
+                shutil.copy2(src_item, dst_item)
+PY
+        staged_ok=1
+      else
+        rm -rf "${local_root}.tmp" 2>/dev/null || true
+      fi
+    fi
+
+    if [ "$staged_ok" -ne 1 ]; then
+      if "$orig_py_bin" - "$orig_venv" "${local_root}.tmp" <<'PY'
 import concurrent.futures
 import os
 import pathlib
 import shutil
 import sys
 
-orig_venv = os.path.realpath(sys.argv[1])
+raw_venv = sys.argv[1]
+abs_venv = os.path.abspath(raw_venv)
+real_venv = os.path.realpath(raw_venv)
 dst_root = pathlib.Path(sys.argv[2])
 dst_venv = dst_root / "venv"
 dst_py_root = dst_root / "python"
 
-# Detect standalone relocatable Python installation outside system /usr (e.g. uv python)
-py_exe = pathlib.Path(orig_venv) / "bin" / "python"
-resolved_py = os.path.realpath(py_exe)
-orig_py_root = None
-if not resolved_py.startswith(("/usr/", "/lib/", "/bin/", orig_venv + "/")):
-    # Walk up from .../bin/pythonX.Y to find the installation root (parent of bin/)
+def _follow_logical(path_str: str) -> str:
+    cur = os.path.abspath(path_str)
+    seen: set[str] = set()
+    while os.path.islink(cur) and cur not in seen:
+        seen.add(cur)
+        target = os.readlink(cur)
+        cur = target if os.path.isabs(target) else os.path.abspath(os.path.join(os.path.dirname(cur), target))
+    return cur
+
+py_candidates: list[str] = []
+for cand_name in ("python3", "python"):
+    py_exe = os.path.join(abs_venv, "bin", cand_name)
+    if os.path.exists(py_exe) or os.path.islink(py_exe):
+        py_candidates.append(_follow_logical(py_exe))
+        py_candidates.append(os.path.realpath(py_exe))
+
+orig_py_roots: list[str] = []
+for resolved_py in py_candidates:
+    if resolved_py.startswith(("/usr/", "/lib/", "/bin/", abs_venv + "/", real_venv + "/")):
+        continue
     cand = pathlib.Path(resolved_py).parent.parent
-    # If parent dir is sibling python/<flavor> under a shared python dir, stage cand
     if cand.is_dir():
-        orig_py_root = str(cand)
+        for variant in (str(cand), os.path.realpath(cand)):
+            if variant not in orig_py_roots:
+                orig_py_roots.append(variant)
+
+def _build_repls() -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    seen_old: set[str] = set()
+    for py_root in orig_py_roots:
+        for old in (os.path.abspath(py_root), os.path.realpath(py_root)):
+            if old not in seen_old:
+                seen_old.add(old)
+                pairs.append((old, str(dst_py_root)))
+    for old in (abs_venv, real_venv):
+        if old not in seen_old:
+            seen_old.add(old)
+            pairs.append((old, str(dst_venv)))
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    return pairs
+
+repls = _build_repls()
 
 def mirror_tree(src_root: str, dst_dir: pathlib.Path, replacements: list[tuple[str, str]]) -> None:
     src_path = pathlib.Path(src_root)
@@ -114,16 +189,15 @@ def mirror_tree(src_root: str, dst_dir: pathlib.Path, replacements: list[tuple[s
         for old, new in replacements:
             if new_link == old or new_link.startswith(old + "/"):
                 new_link = new + new_link[len(old):]
+                break
         if tp.exists() or tp.is_symlink():
             tp.unlink()
         os.symlink(new_link, tp)
 
-repls = [(orig_venv, str(dst_venv))]
-if orig_py_root:
-    repls.insert(0, (orig_py_root, str(dst_py_root)))
-    mirror_tree(orig_py_root, dst_py_root, repls)
+if orig_py_roots:
+    mirror_tree(orig_py_roots[0], dst_py_root, repls)
 
-mirror_tree(orig_venv, dst_venv, repls)
+mirror_tree(real_venv, dst_venv, repls)
 
 cfg = dst_venv / "pyvenv.cfg"
 if cfg.is_file():
@@ -141,35 +215,46 @@ if bin_dir.is_dir():
             raw = entry.read_bytes()
         except OSError:
             continue
-        if raw.startswith(b"#!") and orig_venv.encode("utf-8") in raw.splitlines()[0]:
-            first, sep, rest = raw.partition(b"\n")
-            updated = first.replace(orig_venv.encode("utf-8"), str(dst_venv).encode("utf-8")) + sep + rest
+        if not raw.startswith(b"#!"):
+            continue
+        first, sep, rest = raw.partition(b"\n")
+        updated = first
+        for old, new in repls:
+            old_b = old.encode("utf-8")
+            if old_b in updated:
+                updated = updated.replace(old_b, new.encode("utf-8"))
+        if updated != first:
             st_mode = entry.stat().st_mode
-            entry.write_bytes(updated)
+            entry.write_bytes(updated + sep + rest)
             os.chmod(entry, st_mode)
 PY
-    then
-      if [ -x "${shm_root}.tmp/venv/bin/python3" ] && \
-         "${shm_root}.tmp/venv/bin/python3" -c "import sys; assert sys.prefix.startswith('${shm_root}')" >/dev/null 2>&1; then
-        mv "${shm_root}.tmp" "$shm_root"
-        printf '%s\n' "$orig_venv" > "$ready_file"
+      then
+        staged_ok=1
       else
-        rm -rf "${shm_root}.tmp" 2>/dev/null || true
-        return 0
+        rm -rf "${local_root}.tmp" 2>/dev/null || true
       fi
+    fi
+
+    local local_tmp_py="${local_root}.tmp/venv/bin/python3"
+    [ -x "$local_tmp_py" ] || local_tmp_py="${local_root}.tmp/venv/bin/python"
+    if [ "$staged_ok" -eq 1 ] && [ -x "$local_tmp_py" ] && \
+       "$local_tmp_py" -c "import os, sys, torch; assert os.path.realpath(sys.prefix).startswith(os.path.realpath('${local_root}'))" >/dev/null 2>&1; then
+      mv "${local_root}.tmp" "$local_root"
+      printf '%s\n' "$orig_venv" > "$ready_file"
     else
-      rm -rf "${shm_root}.tmp" 2>/dev/null || true
+      echo "[ae/_env] Local venv staging failed or target not exec-capable; falling back to ${orig_venv}" >&2
+      rm -rf "${local_root}.tmp" 2>/dev/null || true
       return 0
     fi
   fi
 
-  if [ -f "$ready_file" ] && [ -x "${shm_root}/venv/bin/python3" ]; then
-    export VIRTUAL_ENV="${shm_root}/venv"
-    export PATH="${shm_root}/venv/bin:${PATH}"
+  if [ -f "$ready_file" ] && [ -x "${local_root}/venv/bin/python3" ]; then
+    export VIRTUAL_ENV="${local_root}/venv"
+    export PATH="${local_root}/venv/bin:${PATH}"
     if [ "${PYTHON_BIN:-}" = "${orig_venv}/bin/python" ] || [ "${PYTHON_BIN:-}" = "${orig_venv}/bin/python3" ]; then
-      export PYTHON_BIN="${shm_root}/venv/bin/python3"
+      export PYTHON_BIN="${local_root}/venv/bin/python3"
     fi
   fi
 }
 
-_stage_net_venv_to_shm
+_stage_net_venv_to_local
