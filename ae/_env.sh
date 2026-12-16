@@ -98,7 +98,7 @@ PY
     fi
 
     if [ "$staged_ok" -ne 1 ]; then
-      if "$orig_py_bin" - "$orig_venv" "${local_root}.tmp" <<'PY'
+      if "$orig_py_bin" - "$orig_venv" "${local_root}.tmp" "$local_root" <<'PY'
 import concurrent.futures
 import os
 import pathlib
@@ -111,6 +111,9 @@ real_venv = os.path.realpath(raw_venv)
 dst_root = pathlib.Path(sys.argv[2])
 dst_venv = dst_root / "venv"
 dst_py_root = dst_root / "python"
+final_root = pathlib.Path(sys.argv[3])
+final_venv = final_root / "venv"
+final_py_root = final_root / "python"
 
 def _follow_logical(path_str: str) -> str:
     cur = os.path.abspath(path_str)
@@ -145,11 +148,11 @@ def _build_repls() -> list[tuple[str, str]]:
         for old in (os.path.abspath(py_root), os.path.realpath(py_root)):
             if old not in seen_old:
                 seen_old.add(old)
-                pairs.append((old, str(dst_py_root)))
+                pairs.append((old, str(final_py_root)))
     for old in (abs_venv, real_venv):
         if old not in seen_old:
             seen_old.add(old)
-            pairs.append((old, str(dst_venv)))
+            pairs.append((old, str(final_venv)))
     pairs.sort(key=lambda item: len(item[0]), reverse=True)
     return pairs
 
@@ -235,14 +238,20 @@ PY
       fi
     fi
 
-    local local_tmp_py="${local_root}.tmp/venv/bin/python3"
-    [ -x "$local_tmp_py" ] || local_tmp_py="${local_root}.tmp/venv/bin/python"
-    if [ "$staged_ok" -eq 1 ] && [ -x "$local_tmp_py" ] && \
-       "$local_tmp_py" -c "import os, sys, torch; assert os.path.realpath(sys.prefix).startswith(os.path.realpath('${local_root}'))" >/dev/null 2>&1; then
+    if [ "$staged_ok" -eq 1 ] && [ -d "${local_root}.tmp/venv" ]; then
       mv "${local_root}.tmp" "$local_root"
-      printf '%s\n' "$orig_venv" > "$ready_file"
+      local local_py="${local_root}/venv/bin/python3"
+      [ -x "$local_py" ] || local_py="${local_root}/venv/bin/python"
+      if [ -x "$local_py" ] && \
+         "$local_py" -c "import os, sys, torch; assert os.path.realpath(sys.prefix).startswith(os.path.realpath('${local_root}'))" >/dev/null 2>&1; then
+        printf '%s\n' "$orig_venv" > "$ready_file"
+      else
+        echo "[ae/_env] Local venv staging failed or target not exec-capable; falling back to ${orig_venv}" >&2
+        rm -rf "$local_root" 2>/dev/null || true
+        return 0
+      fi
     else
-      echo "[ae/_env] Local venv staging failed or target not exec-capable; falling back to ${orig_venv}" >&2
+      echo "[ae/_env] Local venv staging failed; falling back to ${orig_venv}" >&2
       rm -rf "${local_root}.tmp" 2>/dev/null || true
       return 0
     fi
