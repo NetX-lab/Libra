@@ -36,7 +36,6 @@ dynamic = ["dependencies"]
 [project.urls]
 Homepage = "https://github.com/NetX-lab/Monza"
 Repository = "https://github.com/NetX-lab/Monza"
-Paper = "https://arxiv.org/abs/2606.03077"
 
 [tool.setuptools]
 package-dir = {"RL_Framework" = "."}
