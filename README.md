@@ -5,7 +5,6 @@ This repository hosts **Monza**, an adaptive runtime for disaggregated, asynchro
 > **Monza: Efficient Resource Management for Agentic RL Post-Training**  
 > Kaiwen Chen, Xin Tan, Jingzong Li, Zhi Zhou, Cen Li, Jiang Liu, Jie Meng, Jiazhi Jiang, Hong Xu
 
-* **Paper PDF**: Submitted directly via the USENIX NSDI '27 Artifact Evaluation HotCRP portal (not hosted in this public Git repository).
 * **Badges Claimed**:
   1. **Artifacts Available** — Source code permanently archived via GitHub Release + Zenodo DOI (`MIT` License).
   2. **Artifacts Functional** — Containerized environment (`docker/Dockerfile` & `docker/apptainer.def`), comprehensive documentation, a ~3-minute CPU/0-GPU kick-the-tires check (`bash ae/kick_the_tires.sh`), and a **< 1-hour (~38-minute) single-node `8× NVIDIA H200 (141GB)` live GPU suite** (`bash ae/run_all.sh`) exercising all core Monza modules end-to-end (`E1`–`E4`).
