@@ -333,6 +333,7 @@ class RolloutCostModel:
         self.polynomial_profiles: dict[str, dict[str, Any] | RolloutOperatorPolynomialProfile] = {
             str(k): v for k, v in (polynomial_profiles or {}).items()
         }
+        self._prefill_seq_cache: dict[tuple[Any, ...], float] = {}
 
     # ========================================================================
 
@@ -636,18 +637,62 @@ class RolloutCostModel:
         """Accumulate per-request O(L^2) prefill and finite-cohort decode work."""
         if not requests:
             return 0.0
-        total_prompt_tokens = sum(r.prompt_length for r in requests)
-        total_prefill_time = sum(
-            self.compute_prefill_sequence_time(r.prompt_length, tp)
-            for r in requests
+        tp_int = int(tp)
+        poly = self.get_operator_polynomial(tp_int)
+        cal_tp = self.calibration.get(str(tp_int), {})
+        decode_scale = float(cal_tp.get("decode_scale", 1.0)) if isinstance(cal_tp, dict) else 1.0
+        prefill_scale = float(cal_tp.get("prefill_scale", 1.0)) if isinstance(cal_tp, dict) else 1.0
+        l_chunk = int(self.L_chunk)
+        prefill_cache = self._prefill_seq_cache
+        prefill_sig = (
+            tp_int,
+            l_chunk,
+            prefill_scale,
+            poly.eta_linear_prefill,
+            poly.theta_linear_prefill,
+            poly.gamma_attn_prefill,
+            poly.eta_attn_prefill,
+            poly.theta_attn_prefill,
+            poly.eta_norm_prefill,
+            poly.theta_norm_prefill,
+            poly.eta_comm_prefill,
+            poly.theta_comm_prefill,
         )
-        decoding = [request for request in requests if request.gen_length > 0]
+
+        total_prompt_tokens = 0
+        total_prefill_time = 0.0
+        total_gen_tokens = 0
+        decoding = []
+        for r in requests:
+            total_prompt_tokens += r.prompt_length
+            total_gen_tokens += r.gen_length
+            if r.gen_length > 0:
+                decoding.append(r)
+            ckey = (*prefill_sig, int(r.prompt_length))
+            cached_pre = prefill_cache.get(ckey)
+            if cached_pre is None:
+                cached_pre = self.compute_prefill_sequence_time(r.prompt_length, tp_int)
+                prefill_cache[ckey] = cached_pre
+            total_prefill_time += cached_pre
+
         if not decoding:
             return total_prefill_time
         capacity = max(1, min(len(decoding), int(self.compute_steady_state_batch(
-            tp, total_prompt_tokens / len(requests),
-            sum(request.gen_length for request in requests) / len(requests),
+            tp_int, total_prompt_tokens / len(requests),
+            total_gen_tokens / len(requests),
         ))))
+        decode_mult = float(self.n_layers) * decode_scale
+        eta_lin_d = poly.eta_linear_decode
+        theta_lin_d = poly.theta_linear_decode
+        eta_attn_d = poly.eta_attn_decode
+        beta_attn_d = poly.beta_attn_decode
+        theta_attn_d = poly.theta_attn_decode
+        eta_norm_d = poly.eta_norm_decode
+        theta_norm_d = poly.theta_norm_decode
+        eta_comm_d = poly.eta_comm_decode
+        theta_comm_d = poly.theta_comm_decode
+        has_tp_comm = tp_int > 1
+
         # Decode-step cost is affine in active KV tokens and active batch size.
         # Integrate at each completion interval's midpoint, retaining long tails.
         active = []
@@ -664,11 +709,15 @@ class RolloutCostModel:
             finish_steps = active[0][0]
             steps = finish_steps - elapsed_steps
             midpoint_tokens = active_tokens + len(active) * steps / 2.0
-            total_decode_time += steps * self.compute_decode_step_time(
-                int(max(0.0, midpoint_tokens)),
-                tp,
-                batch_size=len(active),
-            )
+            n_kv_step = float(max(0, int(max(0.0, midpoint_tokens))))
+            b_dec_step = float(max(1, len(active)))
+            step_s = (
+                eta_lin_d * b_dec_step + theta_lin_d
+                + (eta_attn_d * n_kv_step + beta_attn_d * b_dec_step + theta_attn_d)
+                + (eta_norm_d * b_dec_step + theta_norm_d)
+                + ((eta_comm_d * b_dec_step + theta_comm_d) if has_tp_comm else 0.0)
+            ) * decode_mult
+            total_decode_time += steps * step_s
             active_tokens += len(active) * steps
             elapsed_steps = finish_steps
             while active and active[0][0] <= elapsed_steps:
