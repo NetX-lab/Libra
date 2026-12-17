@@ -12,6 +12,9 @@ This repository hosts **Monza**, an adaptive runtime for disaggregated, asynchro
 ## Quick Start
 
 ```bash
+cd /workspace/Monza
+source /workspace/venv/bin/activate
+
 # 1. Environment & Kick-the-Tires (~2–3 mins on CPU or GPU)
 bash ae/kick_the_tires.sh
 
@@ -19,7 +22,10 @@ bash ae/kick_the_tires.sh
 bash ae/run_all.sh --dry-run
 
 # 3. Full live 8× H200 functional verification suite (~35 mins, < 1 hour)
-bash ae/run_all.sh --model /path/to/Qwen3-14B --small-model /path/to/Qwen3-4B --gpus 0,1,2,3,4,5,6,7
+bash ae/run_all.sh \
+  --model /workspace/models/Qwen3-14B \
+  --small-model /workspace/models/Qwen3-4B \
+  --gpus 0,1,2,3,4,5,6,7
 ```
 
 ---
@@ -57,26 +63,28 @@ In the paper (§7), full convergence trajectories were trained on a **48× NVIDI
 
 ### Step 1.1: Environment Setup
 
-**Option A — Pre-built Docker / Apptainer Container (Recommended):**
+**Option A — Docker / Apptainer Container Build (Recommended):**
 
 ```bash
-# Build (or pull) the AE Docker image
+# Build the AE Docker image locally
 bash docker/build_and_verify.sh --tag monza-nsdi27-ae:latest
 
 # Start an interactive GPU container
 docker run --gpus all --ipc=host --net=host -it --rm \
-  -v /path/to/models:/models \
+  -v "${HF_HOME:-$HOME/.cache/huggingface}:/root/.cache/huggingface" \
   monza-nsdi27-ae:latest
 ```
 
-**Option B — Existing Conda / Virtual Environment:**
+**Option B — Pre-installed Virtual Environment (Provided Runpod `8× H200` Environment):**
 
 ```bash
-source /path/to/venv/bin/activate
-pip install --no-build-isolation --no-deps -e .
+cd /workspace/Monza
+source /workspace/venv/bin/activate
 # Verify Python plotting & test dependencies:
 python -c "import torch, pytest, matplotlib; print('Env OK')"
 ```
+
+*(On a fresh external machine without `/workspace/venv`, create a Python 3.11 `.venv` and install `torch==2.7.0`, `requirements.txt`, and `pip install --no-build-isolation --no-deps -e .`.)*
 
 ### Step 1.2: Kick-the-Tires Smoke Test (5–20 Minutes)
 
@@ -108,7 +116,10 @@ You can run each experiment individually below, or execute the turnkey end-to-en
 bash ae/run_all.sh --dry-run
 
 # Run full AE functional suite (< 1 hour on 8x H200)
-bash ae/run_all.sh --model /path/to/Qwen3-14B --small-model /path/to/Qwen3-4B --gpus 0,1,2,3,4,5,6,7
+bash ae/run_all.sh \
+  --model /workspace/models/Qwen3-14B \
+  --small-model /workspace/models/Qwen3-4B \
+  --gpus 0,1,2,3,4,5,6,7
 ```
 
 *(Pass `--e3-steps 3 --e4-steps 4` if you wish to extend E3/E4 step counts beyond the `< 1h` defaults.)*
@@ -120,7 +131,7 @@ Launches heterogeneous `vLLM` servers (`TP=[1, 1, 2, 4]`) serving **`Qwen3-14B`*
 ```bash
 bash ae/run_e1_routing.sh \
   --eval-mode vllm \
-  --model /path/to/Qwen3-14B \
+  --model /workspace/models/Qwen3-14B \
   --gpus 0,1,2,3,4,5,6,7
 ```
 
@@ -142,7 +153,7 @@ bash ae/run_e2_planner_ce.sh
 # Option B: Parallel live GPU calibration + CE fidelity validation (~6 mins on 8x H200)
 bash ae/run_e2_planner_ce.sh \
   --live-gpu-calibrate \
-  --model /path/to/Qwen3-14B
+  --model /workspace/models/Qwen3-14B
 ```
 
 * **Outputs**:
@@ -159,7 +170,7 @@ Measures Elastic Hybrid Pool activation, RDMA/IPC gradient equivalence, non-bloc
 bash ae/run_e3_elastic_overhead.sh --dry-run
 
 # Fast live 8-GPU functional run + CUDA KV-migration benchmark (~3 mins with --steps 2)
-bash ae/run_e3_elastic_overhead.sh --model /path/to/Qwen3-4B --steps 2
+bash ae/run_e3_elastic_overhead.sh --model /workspace/models/Qwen3-4B --steps 2
 ```
 
 * **Outputs**:
@@ -176,15 +187,13 @@ Evaluates the 8-GPU end-to-end closed-loop RL comparison (`Static-Uniform 4T+4R,
 bash ae/run_e4_ablation_e2e.sh --mode 16gpu --dry-run
 
 # Run 8-GPU E2E closed-loop comparison (~10 mins on 8x H200)
-bash ae/run_e4_ablation_e2e.sh --mode 8gpu-grp --model /path/to/Qwen3-4B --steps 2 --sync-interval 2
+bash ae/run_e4_ablation_e2e.sh \
+  --mode 8gpu-grp \
+  --model /workspace/models/Qwen3-4B \
+  --steps 2 \
+  --sync-interval 2
 
-# Optional: Run 16-GPU Qwen3-14B end-to-end R2E-Gym (Slurm 4x4 or 2x8 cluster)
-bash ae/run_e4_ablation_e2e.sh --mode 16gpu-slurm \
-  --model /path/to/Qwen3-14B \
-  --tasks /path/to/r2e-tasks.jsonl \
-  --run-dir /shared/runs/ae_e4_16gpu
-
-# Re-plot Fig. 7 & Fig. 9 directly from the 8-GPU outputs (and optional 16-GPU eval dir)
+# Re-plot Fig. 7 & Fig. 9 directly from the 8-GPU outputs
 python3 ae/plot_e4_ablation_e2e.py \
   --grp-json ae/outputs/e4/grp_summary.json \
   --output-dir ae/outputs/e4

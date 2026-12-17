@@ -9,7 +9,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
 MODE="${MODE:-8gpu-grp}"
 DRY_RUN=0
-MODEL="${MODEL:-Qwen/Qwen3-14B}"
+MODEL="${MODEL:-}"
 TASKS="${TASKS:-}"
 RUN_DIR="${RUN_DIR:-$REPO_ROOT/ae/outputs/e4/run}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/ae/outputs/e4}"
@@ -40,6 +40,14 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -z "$MODEL" ]]; then
+  if [[ "$MODE" == "8gpu-grp" ]]; then
+    MODEL="$MONZA_DEFAULT_MODEL_4B"
+  else
+    MODEL="$MONZA_DEFAULT_MODEL_14B"
+  fi
+fi
 
 mkdir -p "$OUT_DIR"
 

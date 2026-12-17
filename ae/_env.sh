@@ -273,4 +273,29 @@ PY
   fi
 }
 
+_resolve_default_model() {
+  local name="$1"
+  local hf_id="$2"
+  local cand
+  for cand in "$_AE_REPO_ROOT/models/$name" "/workspace/models/$name" "/models/$name"; do
+    if [ -d "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo "$hf_id"
+}
+export MONZA_DEFAULT_MODEL_14B="${MONZA_DEFAULT_MODEL_14B:-$(_resolve_default_model Qwen3-14B Qwen/Qwen3-14B)}"
+export MONZA_DEFAULT_MODEL_4B="${MONZA_DEFAULT_MODEL_4B:-$(_resolve_default_model Qwen3-4B Qwen/Qwen3-4B)}"
+
+if [ -z "${VIRTUAL_ENV:-}" ]; then
+  for _ae_venv in "$_AE_REPO_ROOT/.venv" "/workspace/venv"; do
+    if [ -f "${_ae_venv}/bin/activate" ]; then
+      # shellcheck disable=SC1090
+      source "${_ae_venv}/bin/activate"
+      break
+    fi
+  done
+fi
+
 _stage_net_venv_to_local
